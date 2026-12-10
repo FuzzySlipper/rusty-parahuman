@@ -1,0 +1,504 @@
+//! Pure-Rust MPFB2 macro + detail morph evaluator and Low/Medium LOD mesh builder.
+
+use crate::aspack::{EyeAnchorSpec, LowProxyPack, MeshPack, TargetBank};
+use crate::recipe::{CharacterRecipe, Lod};
+
+#[derive(Debug, Clone, Copy)]
+pub struct EyePlacement {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FaceLandmarks {
+    pub crown: [f32; 3],
+    pub jaw: [f32; 3],
+    pub nose_tip: [f32; 3],
+    pub eye_l: EyePlacement,
+    pub eye_r: EyePlacement,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub head_size_m: [f32; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct MorphOutput {
+    /// Morphed skin positions in Y-up metres (`skin_verts * 3`), grounded at Y = 0.
+    pub skin_positions: Vec<f32>,
+    /// Scale factor applied relative to unmorphed base mesh bounds `[sx, sy, sz]`.
+    pub scale_xyz: [f32; 3],
+    pub landmarks: FaceLandmarks,
+    pub gender_scalar: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BodyMeshData {
+    pub lod: Lod,
+    /// Render-space vertex positions (`render_verts * 3`), Y-up metres.
+    pub positions: Vec<f32>,
+    /// Smooth per-vertex normals (`render_verts * 3`).
+    pub normals: Vec<f32>,
+    /// Canonical MPFB2 UV coordinates (`render_verts * 2`).
+    pub uvs: Vec<f32>,
+    /// Triangle index buffer (`triangles * 3`).
+    pub indices: Vec<u32>,
+    /// Mapping from render vertex index -> MPFB2 skin vertex index (used for skinning quantization).
+    pub uv_map: Vec<u16>,
+    /// Per-render-vertex MPFB2 anatomical region ID (for clothing occlusion culling).
+    pub regions: Vec<u8>,
+}
+
+#[inline]
+fn clamp01(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+fn apply_target(pos: &mut [f64], bank: &TargetBank, id: &str, weight: f32) {
+    if weight.abs() < 1e-6 {
+        return;
+    }
+    let Some(slice) = bank.targets.get(id) else {
+        return;
+    };
+    let f = f64::from(weight) * f64::from(bank.unit);
+    for j in 0..slice.count {
+        let off = slice.offset + j;
+        let vi = (bank.idx[off] as usize) * 3;
+        let di = off * 3;
+        if vi + 2 < pos.len() && di + 2 < bank.deltas.len() {
+            pos[vi] += f * f64::from(bank.deltas[di]);
+            pos[vi + 1] += f * f64::from(bank.deltas[di + 1]);
+            pos[vi + 2] += f * f64::from(bank.deltas[di + 2]);
+        }
+    }
+}
+
+fn push_bipolar(out: &mut Vec<(String, f32)>, decr: &str, incr: &str, signed: f32) {
+    let s = signed.clamp(-1.25, 1.25);
+    if s < -1e-4 {
+        out.push((decr.to_owned(), -s));
+    } else if s > 1e-4 {
+        out.push((incr.to_owned(), s));
+    }
+}
+
+fn centroid_of(pos: &[f32], indices: &[usize]) -> [f32; 3] {
+    if indices.is_empty() {
+        return [0.0; 3];
+    }
+    let mut sum = [0.0f64; 3];
+    let mut n = 0usize;
+    for &idx in indices {
+        let o = idx * 3;
+        if o + 2 < pos.len() {
+            sum[0] += f64::from(pos[o]);
+            sum[1] += f64::from(pos[o + 1]);
+            sum[2] += f64::from(pos[o + 2]);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return [0.0; 3];
+    }
+    let inv = 1.0 / (n as f64);
+    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+}
+
+fn measure_eye(pos: &[f32], spec: &EyeAnchorSpec, scale_y: f32) -> EyePlacement {
+    let anchor = centroid_of(pos, &spec.anchors);
+    let center = [
+        anchor[0] + spec.offset[0] * scale_y,
+        anchor[1] + spec.offset[1] * scale_y,
+        anchor[2] + spec.offset[2] * scale_y,
+    ];
+    EyePlacement {
+        center,
+        radius: (spec.radius * scale_y).max(0.010),
+    }
+}
+
+/// Evaluate MPFB2 base + macro + breast + key facial detail morphs in pure Rust.
+pub fn evaluate_morph(
+    mesh: &MeshPack,
+    macro_bank: &TargetBank,
+    detail_bank: &TargetBank,
+    recipe: &CharacterRecipe,
+) -> MorphOutput {
+    let mut pos: Vec<f64> = mesh.base.iter().map(|&v| f64::from(v)).collect();
+
+    let g = recipe.gender_scalar();
+    let age = clamp01(recipe.param_f32("body.age", 0.35)).max(0.1875);
+    let muscle = clamp01(recipe.param_f32("body.muscle", 0.50));
+    let weight = clamp01(recipe.param_f32("body.weight", 0.45));
+    let target_height_m = recipe.param_f32("body.height", 1.72).clamp(1.35, 2.25);
+    let height_ratio = clamp01((target_height_m - 1.45) / 0.55);
+    let proportions = clamp01(recipe.param_f32("body.proportions", 0.50));
+
+    let gender_parts = [("female", 1.0 - g), ("male", g)];
+    let age_parts: [(&str, f32); 2] = if age < 0.5 {
+        let t = (age - 0.1875) / 0.3125;
+        [("child", 1.0 - t), ("young", t)]
+    } else {
+        let t = (age - 0.5) / 0.5;
+        [("young", 1.0 - t), ("old", t)]
+    };
+    let muscle_parts: [(&str, f32); 2] = if muscle < 0.5 {
+        [("minmuscle", 1.0 - 2.0 * muscle), ("averagemuscle", 2.0 * muscle)]
+    } else {
+        [("averagemuscle", 2.0 - 2.0 * muscle), ("maxmuscle", 2.0 * muscle - 1.0)]
+    };
+    let weight_parts: [(&str, f32); 2] = if weight < 0.5 {
+        [("minweight", 1.0 - 2.0 * weight), ("averageweight", 2.0 * weight)]
+    } else {
+        [("averageweight", 2.0 - 2.0 * weight), ("maxweight", 2.0 * weight - 1.0)]
+    };
+    let height_parts = [
+        ("minheight", (1.0 - 2.0 * height_ratio).max(0.0)),
+        ("maxheight", (2.0 * height_ratio - 1.0).max(0.0)),
+    ];
+    let prop_parts = [
+        ("uncommonproportions", (1.0 - 2.0 * proportions).max(0.0)),
+        ("idealproportions", (2.0 * proportions - 1.0).max(0.0)),
+    ];
+
+    for (gn, gw) in gender_parts {
+        if gw <= 1e-6 {
+            continue;
+        }
+        for (an, aw) in age_parts {
+            if aw <= 1e-6 {
+                continue;
+            }
+            apply_target(&mut pos, macro_bank, &format!("race-{gn}-{an}"), gw * aw);
+            for (mn, mw) in muscle_parts {
+                if mw <= 1e-6 {
+                    continue;
+                }
+                for (wn, ww) in weight_parts {
+                    let b = gw * aw * mw * ww;
+                    if b <= 1e-6 {
+                        continue;
+                    }
+                    apply_target(
+                        &mut pos,
+                        macro_bank,
+                        &format!("universal-{gn}-{an}-{mn}-{wn}"),
+                        b,
+                    );
+                    for (hn, hw) in height_parts {
+                        if b * hw > 1e-6 {
+                            apply_target(
+                                &mut pos,
+                                macro_bank,
+                                &format!("height-{gn}-{an}-{mn}-{wn}-{hn}"),
+                                b * hw,
+                            );
+                        }
+                    }
+                    for (pn, pw) in prop_parts {
+                        if b * pw > 1e-6 {
+                            apply_target(
+                                &mut pos,
+                                macro_bank,
+                                &format!("proportions-{gn}-{an}-{mn}-{wn}-{pn}"),
+                                b * pw,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Female breast targets (strictly gated off for male builds)
+    let bust = clamp01(recipe.param_f32("body.chestShape", if g < 0.5 { 0.45 } else { 0.10 }));
+    let female_w = (1.0 - g).max(if bust > 0.25 { ((bust - 0.25) / 0.45).min(1.0) } else { 0.0 });
+    if female_w > 0.05 && g < 0.5 {
+        let cup_parts: [(&str, f32); 2] = if bust < 0.5 {
+            [("mincup", 1.0 - 2.0 * bust), ("averagecup", 2.0 * bust)]
+        } else {
+            [("averagecup", 2.0 - 2.0 * bust), ("maxcup", 2.0 * bust - 1.0)]
+        };
+        let firm = clamp01(recipe.param_f32("body.breastFirmness", 0.55));
+        let firm_parts: [(&str, f32); 2] = if firm < 0.5 {
+            [("minfirmness", 1.0 - 2.0 * firm), ("averagefirmness", 2.0 * firm)]
+        } else {
+            [("averagefirmness", 2.0 - 2.0 * firm), ("maxfirmness", 2.0 * firm - 1.0)]
+        };
+        for (an, aw) in age_parts {
+            if an == "child" || aw <= 1e-6 {
+                continue;
+            }
+            for (mn, mw) in muscle_parts {
+                for (wn, ww) in weight_parts {
+                    for (cn, cw) in cup_parts {
+                        for (fnm, fw) in firm_parts {
+                            if cn == "averagecup" && fnm == "averagefirmness" {
+                                continue;
+                            }
+                            let wt = female_w * aw * mw * ww * cw * fw;
+                            if wt > 1e-6 {
+                                apply_target(
+                                    &mut pos,
+                                    macro_bank,
+                                    &format!("breast-{an}-{mn}-{wn}-{cn}-{fnm}"),
+                                    wt,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Detail facial & body targets
+    let mut detail = Vec::new();
+    push_bipolar(&mut detail, "head.jaw.width.decr", "head.jaw.width.incr", recipe.param_f32("head.jawWidth", 0.0));
+    push_bipolar(&mut detail, "head.cheekbones.decr", "head.cheekbones.incr", recipe.param_f32("head.cheekbones", 0.0));
+    push_bipolar(&mut detail, "nose.length.decr", "nose.length.incr", recipe.param_f32("head.noseLength", 0.0));
+    push_bipolar(&mut detail, "nose.width.decr", "nose.width.incr", recipe.param_f32("head.noseWidth", 0.0));
+    push_bipolar(&mut detail, "mouth.width.decr", "mouth.width.incr", recipe.param_f32("head.mouthWidth", 0.0));
+    push_bipolar(&mut detail, "eyes.size.decr", "eyes.size.incr", recipe.param_f32("head.eyeSize", 0.0));
+    for (id, w) in detail {
+        apply_target(&mut pos, detail_bank, &id, w);
+    }
+
+    // Measure bounds and ground soles cleanly at Y = 0, scaling height to target_height_m
+    let mut min_b = [f64::INFINITY; 3];
+    let mut max_b = [f64::NEG_INFINITY; 3];
+    for c in pos.chunks_exact(3) {
+        for a in 0..3 {
+            if c[a] < min_b[a] { min_b[a] = c[a]; }
+            if c[a] > max_b[a] { max_b[a] = c[a]; }
+        }
+    }
+    let raw_h = (max_b[1] - min_b[1]).max(0.5);
+    let h_scale = f64::from(target_height_m) / raw_h;
+    let mut skin_positions = Vec::with_capacity(pos.len());
+    for c in pos.chunks_exact(3) {
+        skin_positions.push((c[0] * h_scale) as f32);
+        skin_positions.push(((c[1] - min_b[1]) * h_scale) as f32);
+        skin_positions.push((c[2] * h_scale) as f32);
+    }
+
+    let mut base_min = [f32::INFINITY; 3];
+    let mut base_max = [f32::NEG_INFINITY; 3];
+    for c in mesh.base.chunks_exact(3) {
+        for a in 0..3 {
+            if c[a] < base_min[a] { base_min[a] = c[a]; }
+            if c[a] > base_max[a] { base_max[a] = c[a]; }
+        }
+    }
+    let mut cur_min = [f32::INFINITY; 3];
+    let mut cur_max = [f32::NEG_INFINITY; 3];
+    for c in skin_positions.chunks_exact(3) {
+        for a in 0..3 {
+            if c[a] < cur_min[a] { cur_min[a] = c[a]; }
+            if c[a] > cur_max[a] { cur_max[a] = c[a]; }
+        }
+    }
+    let scale_xyz = [
+        (cur_max[0] - cur_min[0]) / (base_max[0] - base_min[0]).max(1e-4),
+        (cur_max[1] - cur_min[1]) / (base_max[1] - base_min[1]).max(1e-4),
+        (cur_max[2] - cur_min[2]) / (base_max[2] - base_min[2]).max(1e-4),
+    ];
+
+    let crown = mesh
+        .landmarks
+        .get("crown")
+        .map(|ids| centroid_of(&skin_positions, ids))
+        .unwrap_or([0.0, cur_max[1], 0.0]);
+    let jaw = mesh
+        .landmarks
+        .get("jaw")
+        .map(|ids| centroid_of(&skin_positions, ids))
+        .unwrap_or([0.0, cur_max[1] - 0.21, 0.02]);
+    let nose_tip = mesh
+        .landmarks
+        .get("noseTip")
+        .map(|ids| centroid_of(&skin_positions, ids))
+        .unwrap_or([0.0, cur_max[1] - 0.13, 0.04]);
+
+    let eye_l = measure_eye(&skin_positions, &mesh.eye_l, scale_xyz[1]);
+    let eye_r = measure_eye(&skin_positions, &mesh.eye_r, scale_xyz[1]);
+
+    // Measure head bounding dimensions above jaw for wardrobe hair/helmet fitting
+    let mut hx = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut hy = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut hz = [f32::INFINITY, f32::NEG_INFINITY];
+    let jaw_cut = jaw[1] - 0.015;
+    for c in skin_positions.chunks_exact(3) {
+        if c[1] >= jaw_cut {
+            hx[0] = hx[0].min(c[0]); hx[1] = hx[1].max(c[0]);
+            hy[0] = hy[0].min(c[1]); hy[1] = hy[1].max(c[1]);
+            hz[0] = hz[0].min(c[2]); hz[1] = hz[1].max(c[2]);
+        }
+    }
+    let head_size_m = [
+        (hx[1] - hx[0]).max(0.14),
+        (hy[1] - hy[0]).max(0.18),
+        (hz[1] - hz[0]).max(0.16),
+    ];
+
+    MorphOutput {
+        skin_positions,
+        scale_xyz,
+        landmarks: FaceLandmarks {
+            crown,
+            jaw,
+            nose_tip,
+            eye_l,
+            eye_r,
+            bounds_min: cur_min,
+            bounds_max: cur_max,
+            head_size_m,
+        },
+        gender_scalar: g,
+    }
+}
+
+/// Build GPU-ready render mesh (`positions`, `normals`, `uvs`, `indices`, `uv_map`, `regions`)
+/// for either `Lod::Medium` (~26k tris) or `Lod::Low` (~3k tris via `proxy-low.aspack` transfer).
+pub fn build_body_mesh(
+    mesh: &MeshPack,
+    low_proxy: Option<&LowProxyPack>,
+    morph: &MorphOutput,
+    lod: Lod,
+) -> BodyMeshData {
+    match (lod, low_proxy) {
+        (Lod::Low, Some(lp)) => build_low_lod_mesh(mesh, lp, morph),
+        _ => build_medium_lod_mesh(mesh, morph),
+    }
+}
+
+fn build_medium_lod_mesh(mesh: &MeshPack, morph: &MorphOutput) -> BodyMeshData {
+    let mut positions = Vec::with_capacity(mesh.render_verts * 3);
+    let mut regions = Vec::with_capacity(mesh.render_verts);
+    for &sv in &mesh.uv_map {
+        let o = (sv as usize) * 3;
+        positions.push(morph.skin_positions[o]);
+        positions.push(morph.skin_positions[o + 1]);
+        positions.push(morph.skin_positions[o + 2]);
+        regions.push(mesh.regions.get(sv as usize).copied().unwrap_or(0));
+    }
+    let indices: Vec<u32> = mesh.tri.iter().map(|&i| u32::from(i)).collect();
+    let normals = compute_smooth_normals(&positions, &indices);
+    BodyMeshData {
+        lod: Lod::Medium,
+        positions,
+        normals,
+        uvs: mesh.uv.clone(),
+        indices,
+        uv_map: mesh.uv_map.clone(),
+        regions,
+    }
+}
+
+fn build_low_lod_mesh(mesh: &MeshPack, lp: &LowProxyPack, morph: &MorphOutput) -> BodyMeshData {
+    let v = if morph.gender_scalar >= 0.5 {
+        &lp.male
+    } else {
+        &lp.female
+    };
+    let axis_scale = |spec: (usize, usize, f32), axis: usize| -> f32 {
+        let a = spec.0 * 3 + axis;
+        let b = spec.1 * 3 + axis;
+        let cur = (morph.skin_positions[a] - morph.skin_positions[b]).abs();
+        let ref_d = spec.2.max(1e-4);
+        (cur / ref_d).clamp(0.6, 1.6)
+    };
+    let _ = mesh;
+    let sx = axis_scale(v.x_scale, 0);
+    let sy = axis_scale(v.y_scale, 1);
+    let sz = axis_scale(v.z_scale, 2);
+
+    // Barycentric transfer from morphed medium skin vertices to low-LOD skin vertices
+    let mut low_skin = vec![0.0f32; v.skin_verts * 3];
+    for i in 0..v.skin_verts {
+        let base3 = i * 3;
+        let mut px = 0.0f32;
+        let mut py = 0.0f32;
+        let mut pz = 0.0f32;
+        for k in 0..3 {
+            let sv = (v.src_v[base3 + k] as usize) * 3;
+            let w = v.src_w[base3 + k];
+            px += morph.skin_positions[sv] * w;
+            py += morph.skin_positions[sv + 1] * w;
+            pz += morph.skin_positions[sv + 2] * w;
+        }
+        low_skin[base3] = px + v.offset[base3] * sx;
+        low_skin[base3 + 1] = py + v.offset[base3 + 1] * sy;
+        low_skin[base3 + 2] = pz + v.offset[base3 + 2] * sz;
+    }
+
+    let mut positions = Vec::with_capacity(v.render_verts * 3);
+    let mut uv_map_to_mpfb = Vec::with_capacity(v.render_verts);
+    let mut regions = Vec::with_capacity(v.render_verts);
+    for &lsv in &v.uv_map {
+        let o = (lsv as usize) * 3;
+        positions.push(low_skin[o]);
+        positions.push(low_skin[o + 1]);
+        positions.push(low_skin[o + 2]);
+        // Pick highest-weight source MPFB skin vertex for clean skin-weight inheritance
+        let mut best_sv = v.src_v[o];
+        let mut best_w = v.src_w[o];
+        for k in 1..3 {
+            if v.src_w[o + k] > best_w {
+                best_w = v.src_w[o + k];
+                best_sv = v.src_v[o + k];
+            }
+        }
+        uv_map_to_mpfb.push(best_sv);
+        regions.push(v.regions.get(lsv as usize).copied().unwrap_or(0));
+    }
+
+    let indices: Vec<u32> = v.tri.iter().map(|&i| u32::from(i)).collect();
+    let normals = compute_smooth_normals(&positions, &indices);
+    BodyMeshData {
+        lod: Lod::Low,
+        positions,
+        normals,
+        uvs: v.uv.clone(),
+        indices,
+        uv_map: uv_map_to_mpfb,
+        regions,
+    }
+}
+
+pub fn compute_smooth_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
+    let mut normals = vec![0.0f32; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let i0 = (tri[0] as usize) * 3;
+        let i1 = (tri[1] as usize) * 3;
+        let i2 = (tri[2] as usize) * 3;
+        if i0 + 2 >= positions.len() || i1 + 2 >= positions.len() || i2 + 2 >= positions.len() {
+            continue;
+        }
+        let ux = positions[i1] - positions[i0];
+        let uy = positions[i1 + 1] - positions[i0 + 1];
+        let uz = positions[i1 + 2] - positions[i0 + 2];
+        let vx = positions[i2] - positions[i0];
+        let vy = positions[i2 + 1] - positions[i0 + 1];
+        let vz = positions[i2 + 2] - positions[i0 + 2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        for idx in [i0, i1, i2] {
+            normals[idx] += nx;
+            normals[idx + 1] += ny;
+            normals[idx + 2] += nz;
+        }
+    }
+    for n in normals.chunks_exact_mut(3) {
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 1e-8 {
+            n[0] /= len;
+            n[1] /= len;
+            n[2] /= len;
+        } else {
+            n[1] = 1.0;
+        }
+    }
+    normals
+}
