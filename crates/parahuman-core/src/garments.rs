@@ -153,6 +153,7 @@ pub fn fit_garments(
             pack.bind_k,
             template.skin_clearance,
             template.solidified,
+            slot,
             skin_positions,
             &skin_normals,
         );
@@ -254,7 +255,7 @@ pub fn fit_garments(
                 attachments,
             });
         } else {
-            let joints_4: Vec<[u16; 4]> = lod_mesh
+            let mut joints_4: Vec<[u16; 4]> = lod_mesh
                 .joints
                 .as_chunks::<4>()
                 .0
@@ -268,13 +269,20 @@ pub fn fit_garments(
                     ]
                 })
                 .collect();
-            let weights_4: Vec<[f32; 4]> = lod_mesh
+            let mut weights_4: Vec<[f32; 4]> = lod_mesh
                 .weights
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|w| [w[0], w[1], w[2], w[3]])
                 .collect();
+            // Rigid cloaks must never skin to arm/shoulder/leg joints: lifting
+            // arms from A-pose to T-pose (or swinging them in walk clips)
+            // otherwise drags the cloak sides outward like wings. Keep only
+            // spine/torso joints (`Hips`, `Spine`, `Spine1`, `Spine2`, `Neck`).
+            if slot == "cloak" {
+                restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
+            }
             out.rigid.push(FittedGarment {
                 id: template.id.clone(),
                 garment: template.garment.clone(),
@@ -438,11 +446,58 @@ fn resolve_slot_garment<'a>(
     Some((template, tex_entry, color_srgb))
 }
 
+/// Strips non-torso joint influences from rigid cloak skinning so arm rest
+/// re-posing (A-pose -> T-pose) and arm swing never drag cloak sides outward.
+fn restrict_to_torso_joints(
+    joints_4: &mut [[u16; 4]],
+    weights_4: &mut [[f32; 4]],
+    joint_ids: &[String],
+) {
+    let is_torso = |j: u16| -> bool {
+        joint_ids.get(usize::from(j)).is_some_and(|id| {
+            matches!(
+                id.as_str(),
+                "mixamorig:Hips"
+                    | "mixamorig:Spine"
+                    | "mixamorig:Spine1"
+                    | "mixamorig:Spine2"
+                    | "mixamorig:Neck"
+            )
+        })
+    };
+    let fallback = joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:Spine2")
+        .or_else(|| joint_ids.iter().position(|id| id == "mixamorig:Spine1"))
+        .unwrap_or(0) as u16;
+    for (js, ws) in joints_4.iter_mut().zip(weights_4.iter_mut()) {
+        let mut sum = 0.0f32;
+        for k in 0..4 {
+            if ws[k] > 0.0 && is_torso(js[k]) {
+                sum += ws[k];
+            } else {
+                js[k] = 0;
+                ws[k] = 0.0;
+            }
+        }
+        if sum > 1e-6 {
+            for w in ws.iter_mut() {
+                *w /= sum;
+            }
+        } else {
+            *js = [fallback, 0, 0, 0];
+            *ws = [1.0, 0.0, 0.0, 0.0];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn refit_shell_positions(
     lod_mesh: &GarmentLodMesh,
     bind_k: usize,
     skin_clearance: bool,
     solidified: bool,
+    slot: &str,
     skin_positions: &[f32],
     skin_normals: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {
@@ -469,9 +524,10 @@ fn refit_shell_positions(
         let mut pz = lod_mesh.offset[o + 2] + sz;
 
         if skin_clearance {
-            // Match Asset Studio `transferWardrobeToMorph` clearance thresholds:
-            // solidified plate armor keeps outer >= 5.8 mm and inner >= 2.2 mm
-            // so inner & outer shells never collapse and z-fight.
+            // Layer-ordered skin clearance: solidified plate armor keeps outer
+            // >= 5.8 mm and inner >= 2.2 mm; tops sit slightly outside bottoms
+            // (`8.5 mm` vs `4.5 mm`) so trouser waistbands never poke through
+            // tunics/shirts under morph variations.
             let is_outer = (lod_mesh.flags.get(v).copied().unwrap_or(FLAG_OUTER_SHELL)
                 & FLAG_OUTER_SHELL)
                 != 0;
@@ -481,8 +537,10 @@ fn refit_shell_positions(
                 } else {
                     0.0022
                 }
+            } else if slot == "top" {
+                0.0085
             } else {
-                0.0055
+                0.0045
             };
             let s0 = usize::from(lod_mesh.src_v[base_k]) * 3;
             if s0 + 2 < skin_positions.len() && s0 + 2 < skin_normals.len() {

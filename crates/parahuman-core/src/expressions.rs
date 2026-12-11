@@ -441,12 +441,23 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
 }
 
 /// Ported from Asset Studio `packages/parahuman/src/kernel/expressions.ts::attachBeardExpressions`.
+///
+/// Departs from Asset Studio in two ways verified on `dwarf-braided` at
+/// `mouth_open = 1.0`:
+/// - `below_slit` transitions across `[local_slit - 0.002, local_slit - 0.016]`
+///   instead of `[local_slit + 0.002, local_slit - 0.004]` so a thick 3D
+///   mustache straddling the mouth slit is not split vertically across the open
+///   mouth;
+/// - the TMJ rotation vertical lever arm is clamped at `jaw_y - tmj_y` so long
+///   hanging braids below the chin drop smoothly with the chin instead of
+///   swinging backward into the chest.
 fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; pos.len()];
     let jaw_span_x = a.eye_x * 2.45;
     let y_slit = a.mouth_slit_y;
     let m_half_w = a.mouth_half_w.max(0.012);
     let max_ang = deg.to_radians();
+    let min_ry = a.jaw_y - a.tmj_y;
 
     for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = (c[0], c[1], c[2]);
@@ -456,7 +467,7 @@ fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -
         }
         let x_norm = (ax / m_half_w).clamp(0.0, 1.4);
         let local_slit = y_slit + 0.0014 * x_norm * x_norm;
-        let below_slit = smoothstep(local_slit + 0.002, local_slit - 0.004, y);
+        let below_slit = smoothstep(local_slit - 0.002, local_slit - 0.016, y);
         let front_mask = smoothstep(a.tmj_z, a.mouth_z - 0.055, z);
         let lat_falloff = 1.0 - smoothstep(m_half_w * 0.85, jaw_span_x, ax);
         let jaw_w = below_slit * front_mask * (0.35 + 0.65 * lat_falloff);
@@ -464,11 +475,11 @@ fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -
         let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
         if jaw_w > 1e-4 && deg.abs() > 1e-4 {
             let (sa, ca) = (max_ang * jaw_w).sin_cos();
-            let ry = y - a.tmj_y;
+            let ry = (y - a.tmj_y).max(min_ry);
             let rz = z - a.tmj_z;
             let ny = a.tmj_y + ry * ca - rz * sa;
             let nz = a.tmj_z + ry * sa + rz * ca;
-            dy = ny - y;
+            dy = ny - (a.tmj_y + ry);
             dz = nz - z;
         }
 
