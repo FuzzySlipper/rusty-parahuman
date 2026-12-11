@@ -385,3 +385,179 @@ fn unpack_low_variant(
         regions: pack.read_u8(&format!("{key}.regions"))?,
     })
 }
+
+/// One LOD mesh of a canonical garment template in `packs/garments.aspack`.
+#[derive(Debug, Clone)]
+pub struct GarmentLodMesh {
+    pub verts: usize,
+    pub triangles: usize,
+    pub outer_verts: usize,
+    /// Garment texture UV coordinates (`verts * 2`, `flipY = false`).
+    pub uv: Vec<f32>,
+    /// Triangle index buffer (`triangles * 3`).
+    pub tri: Vec<u16>,
+    /// Skin-cage source skin vertex indices (`verts * bind_k`).
+    pub src_v: Vec<u16>,
+    /// Skin-cage normalized weights (`verts * bind_k`).
+    pub src_w: Vec<f32>,
+    /// Rest-pose offset relative to weighted skin cage (`verts * 3`).
+    pub offset: Vec<f32>,
+    /// Top-4 Mixamo joint indices (`verts * 4`).
+    pub joints: Vec<u8>,
+    /// Top-4 normalized Mixamo skin weights (`verts * 4`).
+    pub weights: Vec<f32>,
+    /// Per-vertex region flags (`SLEEVE_L`, `SLEEVE_R`, `WAIST_BAND`, `OUTER_SHELL`).
+    pub flags: Vec<u8>,
+    /// Optional per-vertex soft-body pin weights (`0.0..=1.0`, present when `soft_capable`).
+    pub pin_weights: Option<Vec<f32>>,
+    /// Optional per-vertex soft-body anchor joint index (present when `soft_capable`).
+    pub pin_joints: Option<Vec<u8>>,
+}
+
+/// One canonical garment style/variant in `packs/garments.aspack`.
+#[derive(Debug, Clone)]
+pub struct GarmentTemplate {
+    pub id: String,
+    pub garment: String,
+    pub slot: String,
+    pub variant: String,
+    pub skin_clearance: bool,
+    pub solidified: bool,
+    pub soft_capable: bool,
+    pub low: GarmentLodMesh,
+    pub medium: GarmentLodMesh,
+}
+
+/// Canonical garment shell pack (`packs/garments.aspack`, Den #11512).
+#[derive(Debug, Clone, Default)]
+pub struct GarmentsPack {
+    pub bind_k: usize,
+    pub garments: std::collections::BTreeMap<String, GarmentTemplate>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GarmentLodMeta {
+    verts: usize,
+    triangles: usize,
+    #[serde(rename = "outerVerts")]
+    outer_verts: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct GarmentTemplateMeta {
+    id: String,
+    garment: String,
+    slot: String,
+    variant: String,
+    #[serde(rename = "skinClearance", default = "default_true_meta")]
+    skin_clearance: bool,
+    #[serde(default)]
+    solidified: bool,
+    #[serde(rename = "softCapable", default)]
+    soft_capable: bool,
+    lods: HashMap<String, GarmentLodMeta>,
+}
+
+fn default_true_meta() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct GarmentsPackMeta {
+    schema: String,
+    #[serde(rename = "bindK")]
+    bind_k: usize,
+    garments: std::collections::BTreeMap<String, GarmentTemplateMeta>,
+}
+
+impl GarmentsPack {
+    #[cfg(feature = "fs")]
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
+        let meta: GarmentsPackMeta = serde_json::from_value(pack.meta.clone())?;
+        if meta.schema != "parahuman-garments-pack/1" {
+            return Err(Error::InvalidAspack(format!(
+                "unsupported garments pack schema {:?}",
+                meta.schema
+            )));
+        }
+        let mut garments = std::collections::BTreeMap::new();
+        for (id, gm) in meta.garments {
+            let low = unpack_garment_lod(&pack, &id, "low", &gm)?;
+            let medium = unpack_garment_lod(&pack, &id, "medium", &gm)?;
+            garments.insert(
+                id,
+                GarmentTemplate {
+                    id: gm.id,
+                    garment: gm.garment,
+                    slot: gm.slot,
+                    variant: gm.variant,
+                    skin_clearance: gm.skin_clearance,
+                    solidified: gm.solidified,
+                    soft_capable: gm.soft_capable,
+                    low,
+                    medium,
+                },
+            );
+        }
+        Ok(Self {
+            bind_k: meta.bind_k,
+            garments,
+        })
+    }
+
+    /// Resolve a garment template by `(garment, variant)` (trying `"{garment}:{variant}"`
+    /// first, then `garment`).
+    pub fn resolve(&self, garment: &str, variant: &str) -> Option<&GarmentTemplate> {
+        if !variant.is_empty() && variant != "crew" && variant != "default" && variant != "long" {
+            let keyed = format!("{garment}:{variant}");
+            if let Some(t) = self.garments.get(&keyed) {
+                return Some(t);
+            }
+        }
+        self.garments.get(garment)
+    }
+}
+
+fn unpack_garment_lod(
+    pack: &ParsedAspack,
+    id: &str,
+    lod_key: &str,
+    gm: &GarmentTemplateMeta,
+) -> Result<GarmentLodMesh> {
+    let lm = gm.lods.get(lod_key).ok_or_else(|| {
+        Error::InvalidAspack(format!("missing LOD {lod_key:?} on garment {id:?}"))
+    })?;
+    let p = format!("{id}.{lod_key}");
+    let (pin_weights, pin_joints) = if gm.soft_capable {
+        (
+            Some(pack.read_f32(&format!("{p}.pinW"))?),
+            Some(pack.read_u8(&format!("{p}.pinJ"))?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(GarmentLodMesh {
+        verts: lm.verts,
+        triangles: lm.triangles,
+        outer_verts: lm.outer_verts,
+        uv: pack.read_f32(&format!("{p}.uv"))?,
+        tri: pack.read_u16(&format!("{p}.tri"))?,
+        src_v: pack.read_u16(&format!("{p}.srcV"))?,
+        src_w: pack.read_f32(&format!("{p}.srcW"))?,
+        offset: pack.read_f32(&format!("{p}.offset"))?,
+        joints: pack.read_u8(&format!("{p}.joints"))?,
+        weights: pack.read_f32(&format!("{p}.weights"))?,
+        flags: pack.read_u8(&format!("{p}.flags"))?,
+        pin_weights,
+        pin_joints,
+    })
+}

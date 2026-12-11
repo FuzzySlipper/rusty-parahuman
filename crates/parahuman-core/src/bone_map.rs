@@ -15,6 +15,8 @@ pub struct RuntimeJointSpec {
     pub id: String,
     pub parent: Option<String>,
     pub mpfb: Vec<String>,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,6 +80,11 @@ impl BoneMap {
             )));
         }
         Ok(map)
+    }
+
+    /// Return the target joint index for `id`, if present in this bone map.
+    pub fn joint_index(&self, id: &str) -> Option<u16> {
+        self.joints.iter().find(|j| j.id == id).map(|j| j.index)
     }
 
     /// Resolve every MPFB2 bone index (`0..bones.len()`) to its target Mixamo joint index
@@ -208,6 +215,8 @@ pub struct JointRegions {
     base: Vec<[f32; 3]>,
     /// Skin vertex and weight, normalized per joint.
     regions: Vec<Vec<(u32, f32)>>,
+    left_eye_joint: Option<usize>,
+    right_eye_joint: Option<usize>,
 }
 
 impl JointRegions {
@@ -285,7 +294,20 @@ impl JointRegions {
                     .map_or([0.0; 3], |b| [b.world[12], b.world[13], b.world[14]])
             })
             .collect();
-        Self { base, regions }
+        let left_eye_joint = map
+            .joints
+            .iter()
+            .position(|j| j.id == "mixamorig:LeftEye" || j.mpfb.iter().any(|m| m == "eye.L"));
+        let right_eye_joint = map
+            .joints
+            .iter()
+            .position(|j| j.id == "mixamorig:RightEye" || j.mpfb.iter().any(|m| m == "eye.R"));
+        Self {
+            base,
+            regions,
+            left_eye_joint,
+            right_eye_joint,
+        }
     }
 
     /// Each joint's rest position on a morphed body: its position on the
@@ -306,5 +328,29 @@ impl JointRegions {
                 moved
             })
             .collect()
+    }
+
+    /// Like [`Self::refit`], additionally snapping optional eye joints
+    /// (`mixamorig:LeftEye` / `mixamorig:RightEye`) to the exact morphed
+    /// eyeball centers so gaze rotations pivot cleanly around each eyeball.
+    pub fn refit_for_morph(
+        &self,
+        skin_positions: &[f32],
+        points: &[f32],
+        eye_l: [f32; 3],
+        eye_r: [f32; 3],
+    ) -> Vec<[f32; 3]> {
+        let mut joints = self.refit(skin_positions, points);
+        if let Some(idx) = self.left_eye_joint {
+            if idx < joints.len() {
+                joints[idx] = eye_l;
+            }
+        }
+        if let Some(idx) = self.right_eye_joint {
+            if idx < joints.len() {
+                joints[idx] = eye_r;
+            }
+        }
+        joints
     }
 }

@@ -108,6 +108,11 @@ pub struct CharacterRecipe {
     pub garment_textures: BTreeMap<String, String>,
     #[serde(default)]
     pub wardrobe: BTreeMap<String, String>,
+    /// Optional cloth-capable slots (`"cloak"`, `"skirt"`, `"robe"`, `"tunic"`)
+    /// opted into soft-body simulation instead of rigid Mixamo baking.
+    /// Empty by default (every slot bakes rigidly with full Mixamo-22 skinning).
+    #[serde(rename = "softSlots", default)]
+    pub soft_slots: Vec<String>,
 }
 
 fn default_schema() -> String {
@@ -137,6 +142,7 @@ impl Default for CharacterRecipe {
             face_layers: FaceLayerSelection::default(),
             garment_textures: BTreeMap::new(),
             wardrobe: BTreeMap::new(),
+            soft_slots: Vec::new(),
         }
     }
 }
@@ -409,5 +415,6 @@ pub fn generate_npc(
         face_layers,
         garment_textures,
         wardrobe: eq_wardrobe,
+        soft_slots: Vec::new(),
     }
 }

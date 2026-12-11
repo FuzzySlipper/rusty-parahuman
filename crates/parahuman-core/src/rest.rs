@@ -64,6 +64,8 @@ pub struct FittedRig {
     pub inverse_binds: Vec<[f32; 16]>,
     /// Each joint's rest position in model space.
     pub world_translations: Vec<[f32; 3]>,
+    /// Each joint's rest orientation in model space (`[x, y, z, w]`).
+    pub world_rotations: Vec<[f32; 4]>,
     /// Each joint's rest in the body's own (MPFB2) rest, and the turn that
     /// carried its bone from there into this rest.
     body_rest: Vec<[f32; 3]>,
@@ -74,6 +76,58 @@ impl FittedRig {
     /// The rest height of the root joint (`mixamorig:Hips`).
     pub fn root_height(&self) -> f32 {
         self.world_translations.first().map_or(0.0, |t| t[1])
+    }
+
+    /// Re-poses fitted garments (both rigid-baked and opted-in soft-body
+    /// meshes) into this rest, updating each soft attachment's `joint_offset`
+    /// into its anchor joint's rotated local frame.
+    pub fn repose_garments(&self, garments: &mut crate::garments::FittedGarments) {
+        for g in &mut garments.rigid {
+            self.repose(&mut g.positions, &mut g.normals, &g.joints_4, &g.weights_4);
+        }
+        for soft in &mut garments.soft {
+            let n = soft.positions.len() / 3;
+            let joints_4: Vec<[u16; 4]> = soft.pin_joints.iter().map(|&j| [j, 0, 0, 0]).collect();
+            let weights_4 = vec![[1.0, 0.0, 0.0, 0.0]; n];
+            self.repose(
+                &mut soft.positions,
+                &mut soft.normals,
+                &joints_4,
+                &weights_4,
+            );
+            for att in &mut soft.attachments {
+                let v = att.vertex as usize;
+                let j = usize::from(att.joint);
+                if v * 3 + 2 < soft.positions.len()
+                    && j < self.world_translations.len()
+                    && j < self.world_rotations.len()
+                {
+                    let p = [
+                        soft.positions[v * 3],
+                        soft.positions[v * 3 + 1],
+                        soft.positions[v * 3 + 2],
+                    ];
+                    let inv_q = conjugate(self.world_rotations[j]);
+                    att.joint_offset = rotate(inv_q, sub(p, self.world_translations[j]));
+                }
+            }
+        }
+    }
+
+    /// Re-poses procedural eyeballs (sclera and iris) into this rest.
+    pub fn repose_eyeballs(&self, eyes: &mut crate::eyes::Eyeballs) {
+        self.repose(
+            &mut eyes.sclera.positions,
+            &mut eyes.sclera.normals,
+            &eyes.sclera.joints_4,
+            &eyes.sclera.weights_4,
+        );
+        self.repose(
+            &mut eyes.iris.positions,
+            &mut eyes.iris.normals,
+            &eyes.iris.joints_4,
+            &eyes.iris.weights_4,
+        );
     }
 
     /// Re-poses every part of `worn` (and any morph target deltas on it, such
@@ -292,6 +346,7 @@ pub fn fit_rest(
         local_rotations,
         inverse_binds,
         world_translations: posed,
+        world_rotations,
         body_rest: rest.clone(),
         turns: turn,
     })

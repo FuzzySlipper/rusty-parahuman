@@ -81,8 +81,26 @@ fn bundle_end_to_end_when_present() {
         let verified = bundle.verify_checksums(&dir).expect("verify sha256s");
         assert!(verified >= 6);
     }
-    assert_eq!(bundle.bone_map.joints.len(), 22);
+    assert!(
+        bundle.bone_map.joints.len() >= 22,
+        "expected at least 22 Mixamo joints, got {}",
+        bundle.bone_map.joints.len()
+    );
     assert_eq!(bundle.bone_map.joints[0].id, "mixamorig:Hips");
+    assert!(
+        bundle.bone_map.joint_index("mixamorig:LeftEye").is_some()
+            && bundle.bone_map.joint_index("mixamorig:RightEye").is_some(),
+        "fresh export should carry optional eye joints"
+    );
+    let gpack = bundle
+        .garments_pack
+        .as_ref()
+        .expect("fresh export should include packs/garments.aspack");
+    assert!(
+        gpack.garments.len() >= 15,
+        "expected canonical garment templates, got {}",
+        gpack.garments.len()
+    );
 
     let recipe = generate_npc(
         42,
@@ -99,8 +117,17 @@ fn bundle_end_to_end_when_present() {
         .expect("assemble medium");
     assert_eq!(med.body.lod, Lod::Medium);
     assert_eq!(med.body.positions.len() / 3, bundle.mesh.render_verts);
-    assert_eq!(med.skinning.joint_ids.len(), 22);
+    assert_eq!(med.skinning.joint_ids.len(), bundle.bone_map.joints.len());
     assert_eq!(med.skinning.joints_4.len(), bundle.mesh.render_verts);
+    assert!(med.eyes.sclera.vertex_count() > 0 && med.eyes.iris.vertex_count() > 0);
+    let iris_tex = med.iris_texture.as_ref().expect("iris texture composited");
+    assert_eq!(iris_tex.width, 128);
+    assert_eq!(iris_tex.height, 128);
+    assert!(
+        !med.garments.rigid.is_empty(),
+        "NPC recipe with garment_textures should fit rigid garments by default"
+    );
+    assert!(med.garments.soft.is_empty());
     for w in &med.skinning.weights_4 {
         let sum = w[0] + w[1] + w[2] + w[3];
         assert!(
@@ -156,6 +183,29 @@ fn bundle_end_to_end_when_present() {
         assert_eq!(beard_part.tint_srgb, Some([0x7a, 0x3b, 0x1e]));
         assert_eq!(beard_part.morph_targets.len(), 8);
     }
+
+    // Exercise cuirass + cloak rigid-by-default vs opt-in soft-slot extraction on live bundle
+    let mut hero = recipe.clone();
+    hero.garment_textures
+        .insert("armor".to_owned(), "amiga-fluted-steel".to_owned());
+    hero.garment_textures
+        .insert("cloak".to_owned(), "amiga-nordic-fur".to_owned());
+    let hero_rigid = bundle
+        .assemble(&hero, AssembleOptions::default())
+        .expect("assemble hero with armor + cloak rigid");
+    assert!(hero_rigid.garments.rigid.iter().any(|g| g.id == "cuirass"));
+    assert!(hero_rigid.garments.rigid.iter().any(|g| g.id == "cloak"));
+    assert!(hero_rigid.garments.soft.is_empty());
+    assert!(!hero_rigid.garments.waist_surface.is_empty());
+
+    hero.soft_slots = vec!["cloak".to_owned()];
+    let hero_soft = bundle
+        .assemble(&hero, AssembleOptions::default())
+        .expect("assemble hero with soft cloak");
+    assert!(!hero_soft.garments.rigid.iter().any(|g| g.id == "cloak"));
+    assert_eq!(hero_soft.garments.soft.len(), 1);
+    assert_eq!(hero_soft.garments.soft[0].id, "cloak");
+    assert!(!hero_soft.garments.soft[0].attachments.is_empty());
 
     // Low LOD crowd assembly
     let low = bundle

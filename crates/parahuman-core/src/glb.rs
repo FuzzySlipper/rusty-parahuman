@@ -1,8 +1,12 @@
 //! A fitted body as a skinned glTF 2.0 binary.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::bone_map::QuantizedSkinning;
+use crate::eyes::{Eyeballs, SCLERA_COLOR_LINEAR};
+use crate::garments::FittedGarments;
 use crate::morph::BodyMeshData;
 use crate::rest::{Face, FittedRig};
 use crate::wardrobe::{WardrobePiece, Worn};
@@ -62,6 +66,22 @@ pub fn srgb_to_linear_rgb(rgb: [u8; 3]) -> [f32; 3] {
     })
 }
 
+/// Optional extra skinned surfaces merged into a body GLB by [`write_character_glb`].
+#[derive(Default)]
+pub struct GlbExtras<'a> {
+    /// Procedural 3D eyeballs (sclera + iris) re-posed into the target rig rest.
+    pub eyes: Option<&'a Eyeballs>,
+    /// Optional PNG-encoded iris texture for the iris primitive.
+    pub iris_png: Option<&'a [u8]>,
+    /// Nearest-neighbor filtering for the iris texture.
+    pub iris_nearest: bool,
+    /// Fitted rigid garment shells (re-posed into the target rig rest).
+    /// Opted-in soft garments in `garments.soft` are omitted from the GLB.
+    pub garments: Option<&'a FittedGarments>,
+    /// Optional garment texture PNG bytes keyed by garments-index `file`.
+    pub garment_textures: Option<&'a BTreeMap<String, Vec<u8>>>,
+}
+
 /// Writes `body` and its `worn` wardrobe (re-posed into `rig`'s rest),
 /// skinned by `skinning` to `rig`, as GLB bytes: the joints as nodes under
 /// their parents with the root at the scene's top, then a `body` node
@@ -81,6 +101,33 @@ pub fn write_body_glb(
     pieces: &[WardrobePiece],
     piece_textures: bool,
     face: Option<&Face>,
+) -> Vec<u8> {
+    write_character_glb(
+        body,
+        skinning,
+        rig,
+        surface,
+        worn,
+        pieces,
+        piece_textures,
+        face,
+        GlbExtras::default(),
+    )
+}
+
+/// Like [`write_body_glb`], additionally emitting procedural eyeballs (sclera
+/// + iris) and rigid-baked canonical garment shells from `extras`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_character_glb(
+    body: &BodyMeshData,
+    skinning: &QuantizedSkinning,
+    rig: &FittedRig,
+    surface: BodySurface<'_>,
+    worn: &Worn,
+    pieces: &[WardrobePiece],
+    piece_textures: bool,
+    face: Option<&Face>,
+    extras: GlbExtras<'_>,
 ) -> Vec<u8> {
     let mut bin = Binary::default();
     let mut body_primitive = bin.primitive(
@@ -152,7 +199,7 @@ pub fn write_body_glb(
         }
     }
 
-    let mouth_slot = 1 + material_entries.len();
+    let mut next_slot = 1 + material_entries.len();
     if let Some(face) = face {
         let mouth = &face.mouth;
         static_primitives.push(bin.primitive(
@@ -162,9 +209,55 @@ pub fn write_body_glb(
             &mouth.joints_4,
             &mouth.weights_4,
             &mouth.indices,
-            mouth_slot,
+            next_slot,
         ));
+        next_slot += 1;
     }
+    let eyes_slots = if let Some(eyes) = extras.eyes {
+        let sclera_slot = next_slot;
+        let iris_slot = next_slot + 1;
+        next_slot += 2;
+        static_primitives.push(bin.primitive(
+            &eyes.sclera.positions,
+            &eyes.sclera.normals,
+            &eyes.sclera.uvs,
+            &eyes.sclera.joints_4,
+            &eyes.sclera.weights_4,
+            &eyes.sclera.indices,
+            sclera_slot,
+        ));
+        static_primitives.push(bin.primitive(
+            &eyes.iris.positions,
+            &eyes.iris.normals,
+            &eyes.iris.uvs,
+            &eyes.iris.joints_4,
+            &eyes.iris.weights_4,
+            &eyes.iris.indices,
+            iris_slot,
+        ));
+        Some((sclera_slot, iris_slot))
+    } else {
+        None
+    };
+    let garment_first_slot = next_slot;
+    if let Some(garments) = extras.garments {
+        for g in &garments.rigid {
+            if g.indices.is_empty() {
+                continue;
+            }
+            static_primitives.push(bin.primitive(
+                &g.positions,
+                &g.normals,
+                &g.uvs,
+                &g.joints_4,
+                &g.weights_4,
+                &g.indices,
+                next_slot,
+            ));
+            next_slot += 1;
+        }
+    }
+    let _ = (eyes_slots, garment_first_slot);
     let inverse_binds: Vec<f32> = rig.inverse_binds.iter().flatten().copied().collect();
     let inverse_binds = bin.accessor(
         f32_bytes(&inverse_binds),
@@ -307,6 +400,76 @@ pub fn write_body_glb(
                 "roughnessFactor": 1.0,
             },
         }));
+    }
+    if extras.eyes.is_some() {
+        materials.push(json!({
+            "name": "eye/sclera",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": SCLERA_COLOR_LINEAR,
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.15,
+            },
+        }));
+        let mut iris_pbr = json!({
+            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.12,
+        });
+        if let Some(png) = extras.iris_png {
+            let filter = if extras.iris_nearest { NEAREST } else { LINEAR };
+            let index = texture(
+                &mut bin,
+                png,
+                "image/png",
+                json!({
+                    "magFilter": filter,
+                    "minFilter": filter,
+                    "wrapS": CLAMP_TO_EDGE,
+                    "wrapT": CLAMP_TO_EDGE,
+                }),
+            );
+            iris_pbr["baseColorTexture"] = json!({ "index": index });
+        }
+        materials.push(json!({
+            "name": "eye/iris",
+            "pbrMetallicRoughness": iris_pbr,
+        }));
+    }
+    if let Some(garments) = extras.garments {
+        for g in &garments.rigid {
+            if g.indices.is_empty() {
+                continue;
+            }
+            let lin = srgb_to_linear_rgb(g.color_srgb);
+            let is_armor = g.slot == "armor";
+            let mut pbr = json!({
+                "baseColorFactor": [lin[0], lin[1], lin[2], 1.0],
+                "metallicFactor": if is_armor { 0.65 } else { 0.0 },
+                "roughnessFactor": if is_armor { 0.35 } else { 0.85 },
+            });
+            if let (Some(file), Some(tex_map)) = (&g.texture_file, extras.garment_textures) {
+                if let Some(bytes) = tex_map.get(file) {
+                    let filter = if g.nearest { NEAREST } else { LINEAR };
+                    let index = texture(
+                        &mut bin,
+                        bytes,
+                        "image/png",
+                        json!({
+                            "magFilter": filter,
+                            "minFilter": filter,
+                            "wrapS": CLAMP_TO_EDGE,
+                            "wrapT": CLAMP_TO_EDGE,
+                        }),
+                    );
+                    pbr["baseColorTexture"] = json!({ "index": index });
+                }
+            }
+            materials.push(json!({
+                "name": format!("garment/{}", g.id),
+                "pbrMetallicRoughness": pbr,
+                "doubleSided": !is_armor,
+            }));
+        }
     }
     document["materials"] = Value::Array(materials);
     if !images.is_empty() {

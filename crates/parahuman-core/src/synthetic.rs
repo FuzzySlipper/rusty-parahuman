@@ -112,7 +112,7 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             ("regions", vec![0u8; n]),
         ],
     );
-    let bones: Vec<_> = JOINTS
+    let mut bones: Vec<_> = JOINTS
         .iter()
         .enumerate()
         .map(|(j, (_, parent, p))| {
@@ -124,6 +124,18 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             })
         })
         .collect();
+    bones.push(json!({
+        "name": "eye.L",
+        "parent": 5,
+        "kind": "eye",
+        "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0.03, 1.60, 0.08, 1],
+    }));
+    bones.push(json!({
+        "name": "eye.R",
+        "parent": 5,
+        "kind": "eye",
+        "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, -0.03, 1.60, 0.08, 1],
+    }));
     let skeleton = aspack(
         json!({ "bones": bones, "k": 1 }),
         &[
@@ -136,19 +148,77 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         json!({ "unit": 0.001, "targets": [] }),
         &[("idx", Vec::new()), ("d", Vec::new())],
     );
+    let mut map_joints: Vec<_> = JOINTS
+        .iter()
+        .enumerate()
+        .map(|(j, (name, parent, _))| {
+            json!({
+                "index": j,
+                "id": mixamo(name),
+                "parent": parent.map(|p| mixamo(JOINTS[p].0)),
+                "mpfb": [format!("mpfb{j}")],
+            })
+        })
+        .collect();
+    map_joints.push(json!({
+        "index": n,
+        "id": "mixamorig:LeftEye",
+        "parent": "mixamorig:Head",
+        "mpfb": ["eye.L"],
+        "optional": true,
+    }));
+    map_joints.push(json!({
+        "index": n + 1,
+        "id": "mixamorig:RightEye",
+        "parent": "mixamorig:Head",
+        "mpfb": ["eye.R"],
+        "optional": true,
+    }));
     let bone_map = json!({
         "schema": "parahuman-bone-map/1",
         "sourceProfile": "synthetic",
-        "targetProfile": "mixamo-22",
+        "targetProfile": "mixamo-22+eyes",
         "maxWeightsPerVertex": 4,
-        "joints": JOINTS.iter().enumerate().map(|(j, (name, parent, _))| json!({
-            "index": j,
-            "id": mixamo(name),
-            "parent": parent.map(|p| mixamo(JOINTS[p].0)),
-            "mpfb": [format!("mpfb{j}")],
-        })).collect::<Vec<_>>(),
+        "joints": map_joints,
         "expressions": [],
         "eyeLookLimitsDeg": { "yawMin": -26.0, "yawMax": 26.0, "pitchMin": -16.0, "pitchMax": 16.0 },
+    });
+    let garments_pack = synthetic_garments_pack();
+    let garments_index = json!({
+        "schema": "parahuman-garments-index/1",
+        "textures": [
+            {
+                "id": "synth-tunic",
+                "garment": "tunic",
+                "slot": "top",
+                "label": "Synthetic Tunic",
+                "file": "tunic/synth-tunic.png",
+                "pixelated": true,
+                "tags": ["tunic"],
+            },
+            {
+                "id": "synth-cloak",
+                "garment": "cloak",
+                "slot": "cloak",
+                "label": "Synthetic Cloak",
+                "file": "cloak/synth-cloak.png",
+                "pixelated": true,
+                "tags": ["cloak"],
+            },
+        ],
+    });
+    let faces_index = json!({
+        "schema": "parahuman-faces-index/1",
+        "layers": [
+            {
+                "id": "synth-iris",
+                "slot": "irises",
+                "label": "Synthetic Iris",
+                "file": "irises/synth-iris.png",
+                "blendMode": "iris-tint",
+                "defaultTint": "#4d78b0",
+            }
+        ],
     });
     let wardrobe = json!({
         "schema": "parahuman-wardrobe-index/1",
@@ -171,11 +241,15 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         "exportedAt": "2026-12-10T00:00:00Z",
         "boneMap": "bone-map.json",
         "packsDir": "packs",
+        "garmentsPack": "packs/garments.aspack",
+        "facesIndex": "faces/index.json",
+        "garmentsIndex": "garments/index.json",
         "wardrobeIndex": "wardrobe/index.json",
         "totalBytes": 0,
         "fileCount": 0,
         "files": [],
     });
+    let tiny_png = solid_png_2x2([140, 160, 180]);
     [
         (
             "manifest.json".to_owned(),
@@ -192,6 +266,21 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             empty_targets.clone(),
         ),
         ("packs/targets-detail.aspack".to_owned(), empty_targets),
+        ("packs/garments.aspack".to_owned(), garments_pack),
+        (
+            "faces/index.json".to_owned(),
+            serde_json::to_vec(&faces_index).unwrap(),
+        ),
+        ("faces/irises/synth-iris.png".to_owned(), tiny_png.clone()),
+        (
+            "garments/index.json".to_owned(),
+            serde_json::to_vec(&garments_index).unwrap(),
+        ),
+        (
+            "garments/tunic/synth-tunic.png".to_owned(),
+            tiny_png.clone(),
+        ),
+        ("garments/cloak/synth-cloak.png".to_owned(), tiny_png),
         (
             "wardrobe/index.json".to_owned(),
             serde_json::to_vec(&wardrobe).unwrap(),
@@ -289,6 +378,112 @@ fn box_glb() -> Vec<u8> {
     glb.extend(b"BIN\0");
     glb.extend(bin);
     glb
+}
+
+fn solid_png_2x2(rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let pixels = [
+        rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2], rgb[0], rgb[1],
+        rgb[2],
+    ];
+    writer.write_image_data(&pixels).unwrap();
+    drop(writer);
+    png
+}
+
+/// Minimal synthetic `packs/garments.aspack` carrying `tunic` and `cloak`
+/// (both `softCapable: true`) at `low` and `medium` LODs.
+fn synthetic_garments_pack() -> Vec<u8> {
+    let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut garments_meta = serde_json::Map::new();
+
+    // 4-vertex quad bound to torso/spine skin vertices (indices 1, 2, 3)
+    for (id, slot, z_off, pin_w, flags) in [
+        (
+            "tunic",
+            "top",
+            0.03f32,
+            [1.0f32, 1.0, 0.25, 0.0],
+            [
+                crate::garments::FLAG_WAIST_BAND | crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_SLEEVE_L | crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_WAIST_BAND | crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_OUTER_SHELL,
+            ],
+        ),
+        (
+            "cloak",
+            "cloak",
+            -0.06f32,
+            [1.0f32, 1.0, 0.0, 0.0],
+            [crate::garments::FLAG_OUTER_SHELL; 4],
+        ),
+    ] {
+        let mut lods = serde_json::Map::new();
+        for lod in ["low", "medium"] {
+            let p = format!("{id}.{lod}");
+            chunks.push((
+                format!("{p}.uv"),
+                f32s([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            ));
+            chunks.push((format!("{p}.tri"), u16s([0, 2, 1, 1, 2, 3])));
+            chunks.push((format!("{p}.srcV"), u16s([3, 2, 1, 0])));
+            chunks.push((format!("{p}.srcW"), f32s([1.0, 1.0, 1.0, 1.0])));
+            chunks.push((
+                format!("{p}.offset"),
+                f32s([
+                    -0.12, 0.0, z_off, 0.12, 0.0, z_off, -0.14, -0.25, z_off, 0.14, -0.25, z_off,
+                ]),
+            ));
+            chunks.push((
+                format!("{p}.joints"),
+                vec![3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            ));
+            chunks.push((
+                format!("{p}.weights"),
+                f32s([
+                    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                ]),
+            ));
+            chunks.push((format!("{p}.flags"), flags.to_vec()));
+            chunks.push((format!("{p}.pinW"), f32s(pin_w)));
+            chunks.push((format!("{p}.pinJ"), vec![3, 3, 1, 1]));
+            lods.insert(
+                lod.to_owned(),
+                json!({ "verts": 4, "triangles": 2, "outerVerts": 4 }),
+            );
+        }
+        garments_meta.insert(
+            id.to_owned(),
+            json!({
+                "id": id,
+                "garment": id,
+                "slot": slot,
+                "variant": if slot == "cloak" { "long" } else { "crew" },
+                "skinClearance": slot != "cloak",
+                "solidified": false,
+                "softCapable": true,
+                "lods": lods,
+            }),
+        );
+    }
+
+    let chunk_refs: Vec<(&str, Vec<u8>)> = chunks
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    aspack(
+        json!({
+            "schema": "parahuman-garments-pack/1",
+            "bindK": 1,
+            "garments": garments_meta,
+        }),
+        &chunk_refs,
+    )
 }
 
 /// A rig resting in a T-pose: the arms straight out along ±X, every joint

@@ -227,6 +227,135 @@ pub fn skin_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
     crate::recipe::fnv1a(inputs.to_string().as_bytes())
 }
 
+/// The compositor's inputs for `recipe`'s iris texture at `size`.
+pub fn iris_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
+    let inputs = serde_json::json!({
+        "size": size,
+        "eyeColor": recipe.param_str("style.eyeColor", "#4d78b0"),
+        "irises": recipe.face_layers.irises,
+        "nearest": recipe.face_layers.nearest,
+    });
+    crate::recipe::fnv1a(inputs.to_string().as_bytes())
+}
+
+/// Composite a tinted `size x size` RGBA8 iris texture for the 3D eyeballs
+/// (Den #11511), matching Asset Studio's `applyFaceLayersLive` (`parahuman-faces.ts`):
+/// - When `recipe.face_layers.irises` resolves in `faces`, decodes that 128²
+///   grayscale iris map, preserves pure-white specular glints (`lum > 0.92`),
+///   and tints the iris body by `style.eyeColor * 1.35`.
+/// - When `irises` is empty or unavailable, synthesizes an equivalent radial
+///   iris + limbal ring + pupil + specular glint map in the `(u=0.25, v=0.5)`
+///   front-pole UV layout.
+pub fn compose_iris_texture(
+    layers: &BTreeMap<String, Vec<u8>>,
+    faces: &FacesIndex,
+    recipe: &CharacterRecipe,
+    size: u32,
+    cache: Option<&FaceLayerCache>,
+) -> Result<RgbaTexture> {
+    let size = size.max(16);
+    let eye_rgb = parse_hex_rgb(
+        recipe.param_str("style.eyeColor", "#4d78b0"),
+        [77, 120, 176],
+    );
+    let nearest = recipe.face_layers.nearest;
+
+    let mut rgba = vec![255u8; (size * size * 4) as usize];
+
+    if let Some(entry) = (!recipe.face_layers.irises.is_empty())
+        .then(|| faces.find("irises", &recipe.face_layers.irises))
+        .flatten()
+    {
+        if let Some(png) = layers.get(&entry.file) {
+            let src = match cache {
+                Some(cache) => cache.get_or_decode(&entry.file, png, size, nearest)?,
+                None => Arc::new(decode_layer_rgba(&entry.file, png, size, nearest)?),
+            };
+            for (d, s) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let lum = (f32::from(s[0]) + f32::from(s[1]) + f32::from(s[2])) / (3.0 * 255.0);
+                if lum > 0.92 {
+                    *d = [248, 250, 255, 255];
+                } else {
+                    d[0] = ((f32::from(s[0]) / 255.0) * f32::from(eye_rgb[0]) * 1.35)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    d[1] = ((f32::from(s[1]) / 255.0) * f32::from(eye_rgb[1]) * 1.35)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    d[2] = ((f32::from(s[2]) / 255.0) * f32::from(eye_rgb[2]) * 1.35)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    d[3] = 255;
+                }
+            }
+            return Ok(RgbaTexture {
+                width: size,
+                height: size,
+                rgba,
+                nearest,
+            });
+        }
+    }
+
+    // Procedural radial iris fallback matching `face_layers.py` front pole (u=0.25, v=0.5).
+    let denom = (size - 1).max(1) as f32;
+    for y in 0..size {
+        let v = y as f32 / denom;
+        let lat = (0.5 - v) * std::f32::consts::PI;
+        let cos_lat = lat.cos();
+        let sin_lat = lat.sin();
+        for x in 0..size {
+            let u = x as f32 / denom;
+            let lon = (u - 0.25) * std::f32::consts::TAU;
+            let dx = cos_lat * lon.sin();
+            let dy = sin_lat;
+            let dz = cos_lat * lon.cos();
+            let r_front = (dx * dx + dy * dy).sqrt();
+            let ang = dy.atan2(dx);
+            let fibers = 0.5 + 0.5 * (ang * 14.0 + (ang * 5.0).sin() * 0.6).cos();
+            let base = if dz > 0.0 {
+                0.60 + 0.28 * fibers * (1.0 - (r_front - 0.56).abs() * 1.3)
+            } else {
+                0.22
+            };
+            let limbal = ((0.92 - r_front) / 0.16).clamp(0.16, 1.0);
+            let inner = 0.82 + 0.22 * (-((r_front - 0.44) / 0.14).powi(2)).exp();
+            let pupil = ((r_front - 0.24) / 0.06).clamp(0.06, 1.0);
+            let val = (base * limbal * inner * pupil).clamp(0.05, 0.90);
+            let glint = dz > 0.0
+                && (((dx + 0.24).powi(2) + (dy - 0.24).powi(2) < 0.11_f32.powi(2))
+                    || ((dx - 0.20).powi(2) + (dy + 0.20).powi(2) < 0.055_f32.powi(2)));
+            let o = ((y * size + x) * 4) as usize;
+            if glint {
+                rgba[o..o + 4].copy_from_slice(&[248, 250, 255, 255]);
+            } else {
+                rgba[o] = (val * f32::from(eye_rgb[0]) * 1.35)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                rgba[o + 1] = (val * f32::from(eye_rgb[1]) * 1.35)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                rgba[o + 2] = (val * f32::from(eye_rgb[2]) * 1.35)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                rgba[o + 3] = 255;
+            }
+        }
+    }
+
+    Ok(RgbaTexture {
+        width: size,
+        height: size,
+        rgba,
+        nearest,
+    })
+}
+
 /// Composite a canonical MPFB2 skin + modular face texture (`size x size`
 /// RGBA8) for `recipe`. `layers` holds the face layer PNGs by their index
 /// `file`; `cache` keeps decoded layers for later characters.

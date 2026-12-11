@@ -53,7 +53,7 @@ fn main() {
             println!(
                 "OK {} — {} files verified ({:.2} MB) | load: {:.1} ms | sha256: {:.1} ms\n  \
                  mesh: {} verts / {} tris | low-proxy: {} | skeleton: {} MPFB -> {} {} joints\n  \
-                 targets: {} macro, {} detail | catalogs: {} faces, {} garments, {} wardrobe",
+                 targets: {} macro, {} detail | garment shells: {} | catalogs: {} faces, {} garments, {} wardrobe",
                 bundle.manifest.schema,
                 count,
                 bundle.manifest.total_bytes as f64 / (1024.0 * 1024.0),
@@ -67,6 +67,11 @@ fn main() {
                 bundle.bone_map.target_profile,
                 bundle.targets_macro.targets.len(),
                 bundle.targets_detail.targets.len(),
+                bundle
+                    .garments_pack
+                    .as_ref()
+                    .map(|g| g.garments.len())
+                    .unwrap_or(0),
                 bundle.faces.layers.len(),
                 bundle.garments.textures.len(),
                 bundle.wardrobe.pieces.len(),
@@ -111,7 +116,8 @@ fn main() {
                 "Assembled character (hash {:016x}) in {:.2} ms:\n  \
                  LOD: {:?} | verts: {} | tris: {} | height: {:.3} m\n  \
                  skinning: {} joints (4 weights/vert) | morph targets: {}\n  \
-                 skin texture: {} | wardrobe mounts: {}\n  \
+                 eyeballs: {} sclera / {} iris verts | iris tex: {}\n  \
+                 garments: {} rigid, {} soft | skin texture: {} | wardrobe mounts: {}\n  \
                  sample portrait tick: smile={:.2}, mouth_open={:.2}, eye_yaw={:.1}deg",
                 assembled.recipe_hash,
                 ms,
@@ -125,6 +131,15 @@ fn main() {
                     .as_ref()
                     .map(|e| e.targets.len())
                     .unwrap_or(0),
+                assembled.eyes.sclera.vertex_count(),
+                assembled.eyes.iris.vertex_count(),
+                assembled
+                    .iris_texture
+                    .as_ref()
+                    .map(|t| format!("{}x{} RGBA8", t.width, t.height))
+                    .unwrap_or_else(|| "none".to_owned()),
+                assembled.garments.rigid.len(),
+                assembled.garments.soft.len(),
                 assembled
                     .skin_texture
                     .as_ref()

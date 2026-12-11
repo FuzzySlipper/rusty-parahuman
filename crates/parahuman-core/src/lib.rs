@@ -15,7 +15,9 @@ pub mod bundle;
 pub mod catalogs;
 pub mod error;
 pub mod expressions;
+pub mod eyes;
 pub mod face_compose;
+pub mod garments;
 pub mod glb;
 pub mod morph;
 pub mod portrait;
@@ -25,6 +27,7 @@ pub mod rest;
 pub mod synthetic;
 pub mod wardrobe;
 
+pub use aspack::GarmentsPack;
 pub use bone_map::{BoneMap, JointRegions, QuantizedSkinning};
 pub use bundle::{AssembleOptions, AssembledCharacter, BundleManifest, ParahumanBundle};
 pub use catalogs::{FacesIndex, GarmentsIndex, WardrobeFitSpec, WardrobeIndex};
@@ -33,8 +36,19 @@ pub use expressions::{
     build_beard_morph_deltas, build_expression_rig, ExpressionRigData, EyeLookState,
     MorphTargetDeltas, MouthInteriorSpec, EXPRESSION_NAMES,
 };
-pub use face_compose::{compose_skin_texture, skin_texture_key, RgbaTexture};
-pub use glb::{worn_material_pieces, write_body_glb, BodySurface, WornMaterialEntry};
+pub use eyes::{build_eyeballs, EyeballMesh, Eyeballs, LEFT_EYE_JOINT, RIGHT_EYE_JOINT};
+pub use face_compose::{
+    compose_iris_texture, compose_skin_texture, iris_texture_key, skin_texture_key, RgbaTexture,
+};
+pub use garments::{
+    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, FittedGarment, FittedGarments,
+    SoftGarmentMesh, SoftJointAttachment, FLAG_OUTER_SHELL, FLAG_SLEEVE_L, FLAG_SLEEVE_R,
+    FLAG_WAIST_BAND,
+};
+pub use glb::{
+    worn_material_pieces, write_body_glb, write_character_glb, BodySurface, GlbExtras,
+    WornMaterialEntry,
+};
 pub use morph::{BodyMeshData, FaceLandmarks};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};

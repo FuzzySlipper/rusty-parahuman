@@ -6,12 +6,18 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::aspack::{LowProxyPack, MeshPack, SkeletonPack, TargetBank};
+use crate::aspack::{GarmentsPack, LowProxyPack, MeshPack, SkeletonPack, TargetBank};
 use crate::bone_map::{BoneMap, JointRegions, QuantizedSkinning};
 use crate::catalogs::{FacesIndex, GarmentsIndex, WardrobeIndex};
 use crate::error::{Error, Result};
 use crate::expressions::{build_expression_rig, ExpressionRigData};
-use crate::face_compose::{compose_skin_texture, FaceLayerCache, RgbaTexture};
+use crate::eyes::{build_eyeballs, Eyeballs};
+use crate::face_compose::{
+    compose_iris_texture, compose_skin_texture, FaceLayerCache, RgbaTexture,
+};
+use crate::garments::{
+    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, FittedGarments,
+};
 use crate::morph::{build_body_mesh, evaluate_morph, BodyMeshData, FaceLandmarks};
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
 use crate::wardrobe::{cut_below, fit_wardrobe, BodyRest, WardrobePiece, Worn};
@@ -33,6 +39,8 @@ pub struct BundleManifest {
     pub bone_map: String,
     #[serde(rename = "packsDir")]
     pub packs_dir: String,
+    #[serde(rename = "garmentsPack")]
+    pub garments_pack: Option<String>,
     #[serde(rename = "facesIndex")]
     pub faces_index: Option<String>,
     #[serde(rename = "garmentsIndex")]
@@ -57,6 +65,13 @@ pub struct AssembledCharacter {
     pub expressions: Option<ExpressionRigData>,
     /// The composited skin and face texture, when requested.
     pub skin_texture: Option<RgbaTexture>,
+    /// Procedural UV-mapped eyeballs skinned 100% to `mixamorig:LeftEye` / `RightEye`.
+    pub eyes: Eyeballs,
+    /// The composited tinted iris texture (128x128 RGBA8), when requested.
+    pub iris_texture: Option<RgbaTexture>,
+    /// Fitted canonical garment shells (rigid-baked by default; opted-in cloth
+    /// slots extracted into `garments.soft`).
+    pub garments: FittedGarments,
     /// The recipe's wardrobe, fitted to the body and skinned to its joints.
     /// The body's triangles under boots are already cut.
     pub wardrobe: Worn,
@@ -89,6 +104,8 @@ pub struct ParahumanBundle {
     pub skeleton: SkeletonPack,
     pub targets_macro: TargetBank,
     pub targets_detail: TargetBank,
+    /// Canonical garment shell templates (`packs/garments.aspack`), when present.
+    pub garments_pack: Option<GarmentsPack>,
     pub faces: FacesIndex,
     pub garments: GarmentsIndex,
     pub wardrobe: WardrobeIndex,
@@ -97,6 +114,8 @@ pub struct ParahumanBundle {
     joint_regions: JointRegions,
     /// Face layer PNGs by their faces-index `file`.
     face_layers: BTreeMap<String, Vec<u8>>,
+    /// Garment texture PNGs by their garments-index `file`.
+    garment_textures: BTreeMap<String, Vec<u8>>,
     face_layer_cache: FaceLayerCache,
 }
 
@@ -130,6 +149,14 @@ impl ParahumanBundle {
         let targets_macro = TargetBank::from_bytes(file(&pack("targets-macro.aspack"))?.as_ref())?;
         let targets_detail =
             TargetBank::from_bytes(file(&pack("targets-detail.aspack"))?.as_ref())?;
+        let garments_pack_path = manifest
+            .garments_pack
+            .clone()
+            .unwrap_or_else(|| pack("garments.aspack"));
+        let garments_pack = match file(&garments_pack_path) {
+            Ok(bytes) => Some(GarmentsPack::from_bytes(bytes.as_ref())?),
+            Err(_) => None,
+        };
 
         let (faces, face_layers) = match &manifest.faces_index {
             Some(index) => {
@@ -145,9 +172,19 @@ impl ParahumanBundle {
             }
             None => (FacesIndex::default(), BTreeMap::new()),
         };
-        let garments = match &manifest.garments_index {
-            Some(index) => GarmentsIndex::from_bytes(file(index)?.as_ref())?,
-            None => GarmentsIndex::default(),
+        let (garments, garment_textures) = match &manifest.garments_index {
+            Some(index) => {
+                let garments = GarmentsIndex::from_bytes(file(index)?.as_ref())?;
+                let dir = parent(index);
+                let mut textures = BTreeMap::new();
+                for tex in &garments.textures {
+                    if let Ok(bytes) = file(&join(dir, &tex.file)) {
+                        textures.insert(tex.file.clone(), bytes.as_ref().to_vec());
+                    }
+                }
+                (garments, textures)
+            }
+            None => (GarmentsIndex::default(), BTreeMap::new()),
         };
         let (wardrobe, wardrobe_pieces) = match &manifest.wardrobe_index {
             Some(index) => {
@@ -176,12 +213,14 @@ impl ParahumanBundle {
             skeleton,
             targets_macro,
             targets_detail,
+            garments_pack,
             faces,
             garments,
             wardrobe,
             wardrobe_pieces,
             joint_regions,
             face_layers,
+            garment_textures,
             face_layer_cache: FaceLayerCache::default(),
         })
     }
@@ -237,6 +276,27 @@ impl ParahumanBundle {
         )
     }
 
+    /// The composited tinted iris texture of `recipe` at `size` (typically 128).
+    pub fn compose_iris(&self, recipe: &CharacterRecipe, size: u32) -> Result<RgbaTexture> {
+        compose_iris_texture(
+            &self.face_layers,
+            &self.faces,
+            recipe,
+            size,
+            Some(&self.face_layer_cache),
+        )
+    }
+
+    /// Raw garment texture bytes by garments-index `file`, when present in the bundle.
+    pub fn garment_texture_bytes(&self, file: &str) -> Option<&[u8]> {
+        self.garment_textures.get(file).map(Vec::as_slice)
+    }
+
+    /// All loaded garment texture PNGs keyed by garments-index `file`.
+    pub fn garment_textures(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.garment_textures
+    }
+
     /// Assemble a complete runtime character from a ~1 KB `CharacterRecipe`.
     pub fn assemble(
         &self,
@@ -250,9 +310,12 @@ impl ParahumanBundle {
             recipe,
         );
         let mut body = build_body_mesh(&self.mesh, self.low_proxy.as_ref(), &morph, opts.lod);
-        let joints = self
-            .joint_regions
-            .refit(&morph.skin_positions, &self.skeleton.points);
+        let joints = self.joint_regions.refit_for_morph(
+            &morph.skin_positions,
+            &self.skeleton.points,
+            morph.landmarks.eye_l.center,
+            morph.landmarks.eye_r.center,
+        );
         let skinning = self
             .bone_map
             .quantize_skin_weights(&self.skeleton, &body.uv_map, joints);
@@ -264,6 +327,24 @@ impl ParahumanBundle {
             Some(size) if size > 0 => Some(self.compose_skin(recipe, size)?),
             _ => None,
         };
+        let eyes = build_eyeballs(&morph.landmarks, &skinning, opts.lod);
+        let iris_texture = match opts.compose_skin_size {
+            Some(size) if size > 0 => Some(self.compose_iris(recipe, 128)?),
+            _ => None,
+        };
+        let mut garments = match &self.garments_pack {
+            Some(pack) => fit_garments(
+                pack,
+                &self.garments,
+                &self.mesh,
+                &morph.skin_positions,
+                &skinning,
+                recipe,
+                opts.lod,
+                &recipe.soft_slots,
+            ),
+            None => FittedGarments::default(),
+        };
         let equipped: Vec<usize> = recipe
             .wardrobe
             .iter()
@@ -274,22 +355,28 @@ impl ParahumanBundle {
                     .position(|piece| &piece.slot == slot && &piece.id == id)
             })
             .collect();
+        let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
         let wardrobe = fit_wardrobe(
             &BodyRest {
                 skin: &morph.skin_positions,
                 joint_ids: &skinning.joint_ids,
                 joint_rest: &skinning.joint_rest_positions,
-                height: morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1],
+                height,
                 landmarks: Some(&morph.landmarks),
                 beard_color_hex: recipe.beard_color_hex(),
                 build_expressions: opts.build_expressions,
-                waist_surface: None,
+                waist_surface: (!garments.waist_surface.is_empty())
+                    .then_some(&garments.waist_surface),
             },
             &self.wardrobe_pieces,
             &equipped,
         );
+        if let Some(bracer) = &wardrobe.bracer_fit {
+            tuck_garment_sleeves(&mut garments, bracer, height);
+        }
         if let Some(y) = wardrobe.skin_cut_y {
             cut_below(&mut body.indices, &body.positions, y);
+            cut_trousers_under_boots(&mut garments, y);
         }
 
         Ok(AssembledCharacter {
@@ -299,6 +386,9 @@ impl ParahumanBundle {
             landmarks: morph.landmarks,
             expressions,
             skin_texture,
+            eyes,
+            iris_texture,
+            garments,
             wardrobe,
         })
     }

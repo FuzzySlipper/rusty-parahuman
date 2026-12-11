@@ -29,7 +29,7 @@ fn options() -> AssembleOptions {
 #[test]
 fn a_bundle_loads_through_its_reader_and_names_a_missing_file() {
     let bundle = load();
-    assert_eq!(bundle.bone_map.joints.len(), 22);
+    assert_eq!(bundle.bone_map.joints.len(), 24);
     let mut files = bundle_files();
     files.remove("packs/skeleton.aspack");
     let error = ParahumanBundle::load(|path| files.get(path).cloned())
@@ -97,37 +97,28 @@ fn fit_rest_allows_optional_eye_joints_absent_from_22_joint_clip_pack() {
     let mut body = bundle
         .assemble(&CharacterRecipe::default(), options())
         .unwrap();
-    // Append optional mixamorig:LeftEye and mixamorig:RightEye under mixamorig:Head (index 5).
+    // Synthetic bundle includes optional mixamorig:LeftEye (22) and RightEye (23)
+    // under mixamorig:Head; standard 22-joint target pack has no eye joints.
     let head_idx = body
         .skinning
         .joint_ids
         .iter()
         .position(|id| id == "mixamorig:Head")
-        .unwrap() as u16;
-    let head_pos = body.skinning.joint_rest_positions[head_idx as usize];
-    body.skinning.joint_ids.push("mixamorig:LeftEye".to_owned());
-    body.skinning.joint_parents.push(Some(head_idx));
-    body.skinning.joint_rest_positions.push([
-        head_pos[0] + 0.032,
-        head_pos[1] + 0.05,
-        head_pos[2] + 0.08,
-    ]);
-    body.skinning
-        .joint_ids
-        .push("mixamorig:RightEye".to_owned());
-    body.skinning.joint_parents.push(Some(head_idx));
-    body.skinning.joint_rest_positions.push([
-        head_pos[0] - 0.032,
-        head_pos[1] + 0.05,
-        head_pos[2] + 0.08,
-    ]);
+        .unwrap();
+    let head_pos = body.skinning.joint_rest_positions[head_idx];
+    let expected_offsets: Vec<[f32; 3]> = [22usize, 23usize]
+        .iter()
+        .map(|&i| {
+            let p = body.skinning.joint_rest_positions[i];
+            [p[0] - head_pos[0], p[1] - head_pos[1], p[2] - head_pos[2]]
+        })
+        .collect();
 
-    // Standard 22-joint target pack has no eye joints.
     let target = t_pose();
     let rig = fit_rest(&mut body.body, &body.skinning, &target)
         .expect("optional eye joints missing from target pack must inherit parent orientation");
     assert_eq!(rig.joint_ids.len(), 24);
-    for eye_idx in [22usize, 23usize] {
+    for (k, eye_idx) in [22usize, 23usize].into_iter().enumerate() {
         // Local rotation relative to Head must be identity.
         let r = rig.local_rotations[eye_idx];
         assert!(
@@ -139,9 +130,12 @@ fn fit_rest_allows_optional_eye_joints_absent_from_22_joint_clip_pack() {
         );
         // Local translation preserves parent-relative offset from Head.
         let t = rig.local_translations[eye_idx];
+        let exp = expected_offsets[k];
         assert!(
-            (t[1] - 0.05).abs() < 1e-4 && (t[2] - 0.08).abs() < 1e-4,
-            "{t:?}"
+            (t[0] - exp[0]).abs() < 1e-4
+                && (t[1] - exp[1]).abs() < 1e-4
+                && (t[2] - exp[2]).abs() < 1e-4,
+            "{t:?} vs {exp:?}"
         );
     }
 }
@@ -186,7 +180,7 @@ fn a_seeded_body_writes_the_same_glb_bytes_every_time() {
     );
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let document: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
-    assert_eq!(document["skins"][0]["joints"].as_array().unwrap().len(), 22);
+    assert_eq!(document["skins"][0]["joints"].as_array().unwrap().len(), 24);
     assert_eq!(document["nodes"][0]["name"], "mixamorig:Hips");
 }
 
@@ -562,7 +556,7 @@ fn worn_pieces_write_their_own_primitives_and_materials() {
     };
     assert_eq!(materials(0), [0]);
     assert_eq!(materials(1), [1, 1, 2]);
-    assert_eq!(textured["nodes"][23]["skin"], 0);
+    assert_eq!(textured["nodes"][rig.joint_ids.len() + 1]["skin"], 0);
     assert_eq!(textured["materials"][1]["name"], "boots/box");
     assert_eq!(textured["images"].as_array().unwrap().len(), 2);
     let plain = document(false);
@@ -672,4 +666,174 @@ fn a_face_turns_its_expressions_with_the_body_and_writes_them_as_named_targets()
     let worn = document["meshes"][1]["primitives"].as_array().unwrap();
     let mouth_material = worn.last().unwrap()["material"].as_u64().unwrap() as usize;
     assert_eq!(document["materials"][mouth_material]["name"], "mouth");
+}
+
+#[test]
+fn eyeballs_skin_to_optional_eye_joints_and_fit_22_joint_t_pose() {
+    let bundle = load();
+    assert_eq!(bundle.bone_map.joints.len(), 24);
+    assert!(bundle.bone_map.joints[22].optional);
+    assert!(bundle.bone_map.joints[23].optional);
+
+    let mut recipe = CharacterRecipe::default();
+    recipe.face_layers.irises = "synth-iris".to_owned();
+    recipe
+        .params
+        .insert("style.eyeColor".to_owned(), serde_json::json!("#2b6cb0"));
+
+    let mut body = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: Some(64),
+            },
+        )
+        .unwrap();
+
+    // Eye joints rest at exact morphed eyeball centers
+    assert_eq!(
+        body.skinning.joint_rest_positions[22],
+        body.landmarks.eye_l.center
+    );
+    assert_eq!(
+        body.skinning.joint_rest_positions[23],
+        body.landmarks.eye_r.center
+    );
+    assert_eq!(body.eyes.left_joint, 22);
+    assert_eq!(body.eyes.right_joint, 23);
+    assert!(body.iris_texture.is_some());
+
+    // Fitting against standard 22-joint t_pose() (NO eye joints) succeeds and
+    // preserves eye offsets relative to Head.
+    let target = t_pose();
+    assert_eq!(target.len(), 22);
+    let rig = fit_rest(&mut body.body, &body.skinning, &target).expect("22-joint clip pack fits");
+    rig.repose_eyeballs(&mut body.eyes);
+    assert_eq!(rig.joint_ids.len(), 24);
+    assert_eq!(rig.local_rotations[22], [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(rig.local_rotations[23], [0.0, 0.0, 0.0, 1.0]);
+
+    let iris_tex = body.iris_texture.as_ref().unwrap();
+    let iris_png = encode_png_rgba(iris_tex.width, iris_tex.height, &iris_tex.rgba);
+    let glb = parahuman_core::write_character_glb(
+        &body.body,
+        &body.skinning,
+        &rig,
+        BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+        &body.wardrobe,
+        &bundle.wardrobe_pieces,
+        false,
+        None,
+        parahuman_core::GlbExtras {
+            eyes: Some(&body.eyes),
+            iris_png: Some(&iris_png),
+            iris_nearest: true,
+            garments: None,
+            garment_textures: None,
+        },
+    );
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mat_names: Vec<&str> = doc["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(mat_names.contains(&"eye/sclera"), "materials={mat_names:?}");
+    assert!(mat_names.contains(&"eye/iris"), "materials={mat_names:?}");
+}
+
+#[test]
+fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
+    let bundle = load();
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .garment_textures
+        .insert("top".to_owned(), "synth-tunic".to_owned());
+    recipe
+        .garment_textures
+        .insert("cloak".to_owned(), "synth-cloak".to_owned());
+
+    // Default: rigid-baked for ALL slots (including softCapable cloak)
+    let mut rigid_char = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(rigid_char.garments.rigid.len(), 2);
+    assert!(rigid_char.garments.soft.is_empty());
+    assert!(!rigid_char.garments.waist_surface.is_empty());
+
+    let rig = fit_rest(&mut rigid_char.body, &rigid_char.skinning, &t_pose()).unwrap();
+    rig.repose_garments(&mut rigid_char.garments);
+    let glb = parahuman_core::write_character_glb(
+        &rigid_char.body,
+        &rigid_char.skinning,
+        &rig,
+        BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+        &rigid_char.wardrobe,
+        &bundle.wardrobe_pieces,
+        false,
+        None,
+        parahuman_core::GlbExtras {
+            eyes: Some(&rigid_char.eyes),
+            iris_png: None,
+            iris_nearest: true,
+            garments: Some(&rigid_char.garments),
+            garment_textures: Some(bundle.garment_textures()),
+        },
+    );
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mat_names: Vec<&str> = doc["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        mat_names.contains(&"garment/tunic"),
+        "materials={mat_names:?}"
+    );
+    assert!(
+        mat_names.contains(&"garment/cloak"),
+        "materials={mat_names:?}"
+    );
+
+    // Opt-in: request cloak as a soft slot
+    let mut soft_recipe = recipe.clone();
+    soft_recipe.soft_slots = vec!["cloak".to_owned()];
+    let mut soft_char = bundle
+        .assemble(
+            &soft_recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(soft_char.garments.rigid.len(), 1);
+    assert_eq!(soft_char.garments.rigid[0].id, "tunic");
+    assert_eq!(soft_char.garments.soft.len(), 1);
+    let soft_cloak = &soft_char.garments.soft[0];
+    assert_eq!(soft_cloak.id, "cloak");
+    assert_eq!(soft_cloak.pin_weights.len(), 4);
+    assert_eq!(soft_cloak.attachments.len(), 2);
+    assert_eq!(soft_cloak.attachments[0].joint_id, "mixamorig:Spine2");
+
+    let rig2 = fit_rest(&mut soft_char.body, &soft_char.skinning, &t_pose()).unwrap();
+    rig2.repose_garments(&mut soft_char.garments);
+    assert!(soft_char.garments.soft[0].attachments[0]
+        .joint_offset
+        .iter()
+        .all(|v| v.is_finite()));
 }

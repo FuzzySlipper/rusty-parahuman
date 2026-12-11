@@ -13,14 +13,15 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 
 ## Required Bundle Files
 
-- `manifest.json` (`schema: "parahuman-data/1"`): lists every file in the bundle with byte size and SHA-256 checksum.
-- `bone-map.json` (`schema: "parahuman-bone-map/1"`): canonical mapping from MPFB2-123 bones to Mixamo runtime joints (`mixamorig:Hips` through `mixamorig:RightToeBase`, plus optional joints such as `mixamorig:LeftEye`/`mixamorig:RightEye` for #11511) with top-4 weight renormalization and walk-parent-chain roll-up.
-- `packs/mesh.aspack`: MPFB2 medium body topology (`13,380` skin verts / `15,794` render verts / `26,756` tris), canonical UVs, anatomical region IDs, eye anchors, and head landmarks (with midline `noseTip` fallback when not explicitly listed).
+- `manifest.json` (`schema: "parahuman-data/1"`): lists every file in the bundle with byte size and SHA-256 checksum, plus catalog pointers (`boneMap`, `packsDir`, `garmentsPack`, `facesIndex`, `garmentsIndex`, `wardrobeIndex`).
+- `bone-map.json` (`schema: "parahuman-bone-map/1"`): canonical mapping from MPFB2-125 bones to the 22 Mixamo body joints (`mixamorig:Hips` through `mixamorig:RightToeBase`) plus 2 optional eye gaze joints (`mixamorig:LeftEye`, `mixamorig:RightEye`, parent `mixamorig:Head`, `"optional": true`) with top-4 weight renormalization and walk-parent-chain roll-up.
+- `packs/mesh.aspack`: MPFB2 medium body topology (`13,380` skin verts / `15,794` render verts / `26,756` tris), canonical UVs, anatomical region IDs, eye anchors (`eyeL`/`eyeR`), and head landmarks (with midline `noseTip` fallback when not explicitly listed).
 - `packs/proxy-low.aspack`: male & female ~3k-tri crowd proxy meshes transferred barycentrically from morphed medium skin.
-- `packs/skeleton.aspack`: 121-bone MPFB2 rest hierarchy and 8-weight skinning buffers.
+- `packs/skeleton.aspack`: 123-bone MPFB2 rest hierarchy (`121` MeshTailor game bones + `eye.L` / `eye.R` parented to `head` facing `+Z`) and 8-weight skinning buffers.
 - `packs/targets-macro.aspack` & `packs/targets-detail.aspack`: sparse quantized (`i16 * unit`) morph target delta banks.
+- `packs/garments.aspack` (`schema: "parahuman-garments-pack/1"`): canonical garment shell templates (`tunic`, `tunic:v-neck`, `tunic:mandarin`, `shirt`, `shirt:mandarin`, `shirt:v-neck`, `robe`, `robe:mandarin`, `robe:v-neck`, `jerkin`, `trousers`, `breeches`, `skirt`, `cuirass`, `cloak`, `cloak:short`, `cloak:tabard`) at both `low` and `medium` LODs, with garment texture UVs, `K = 4` skin-cage refit bindings, full Mixamo-22 top-4 skin weights, region flags (`SLEEVE_L`, `SLEEVE_R`, `WAIST_BAND`, `OUTER_SHELL`), and optional `softCapable` pin weights & anchor joints.
 - `faces/index.json` + PNGs: canonical-UV modular face layers (`complexion`, `facial_hair`, `nose`, `eyes`, `brows`, `lips`, `irises`).
-- `garments/index.json` + PNGs: canonical garment textures (`top`, `bottom`, `cloak`).
+- `garments/index.json` + PNGs: canonical garment textures (`top`, `bottom`, `armor`, `cloak`).
 - `wardrobe/index.json` + GLB/JSONs: fitted equipment, sculpted hair wigs, and 3D beards (`boots`, `pauldrons`, `bracers`, `belt`, `helmet`, `hair`, `beard`).
 
 ## Face Compositor (`face_compose`)
@@ -40,6 +41,20 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 - **`JointRegions`**: Refits each Mixamo joint's MPFB2 rest position by the weighted displacement of its top 64 shared skin vertices (where joint weight meets parent weight) rather than naive global bounding-box scaling.
 - **`fit_rest`**: Converts an assembled MPFB2 A-pose body, its worn wardrobe, expression morph target deltas, and mouth interior into a target clip pack's rest pose while preserving the body's own bone lengths.
   - **Optional / missing joints (#11511):** Only the root joint (`mixamorig:Hips`) is required in the target rig. Non-root joints present in `bone-map.json` but absent from a standard 22-joint clip pack (such as `mixamorig:LeftEye`/`mixamorig:RightEye`) cleanly inherit their parent joint's rest orientation and parent-relative local offset, and are skipped when selecting a parent's primary swing child.
+
+## Procedural Eyeballs & Gaze Joints (`eyes`, `face_compose`, `bone_map`, #11511)
+
+- **Joints:** `skeleton.aspack` carries `eye.L` and `eye.R` parented to `head` with forward (`+Z`) rest frames; `bone-map.json` maps them to optional runtime joints `mixamorig:LeftEye` (index 22) and `mixamorig:RightEye` (index 23), parent `mixamorig:Head`, `"optional": true`.
+- **Morphed pivot placement:** `JointRegions::refit_for_morph` snaps `mixamorig:LeftEye` and `mixamorig:RightEye` directly to the morphed `eye_l.center` / `eye_r.center` landmarks so gaze rotations pivot accurately around each morphed eyeball.
+- **Procedural eyeball meshes (`eyes::build_eyeballs`):** Generates paired sclera spheres (`r = placement.radius * 0.96`) and flattened iris domes (`r * 0.48`, Z scale `0.38`, offset `+Z = r * 0.88`) with LOD-scaled segment counts (`Low` vs `Medium`), 100% skinned to `mixamorig:LeftEye` / `mixamorig:RightEye`. Iris UVs match Asset Studio's spherical projection (`lon = (u - 0.25) * 2π`, `lat = (0.5 - v) * π`, `+Z` front pole at `(0.25, 0.5)`, `flipY = false`).
+- **Iris compositing (`face_compose::compose_iris_texture`):** Decodes `faces/irises/*.png` (or synthesizes a matching radial iris + limbal ring + pupil + specular glint map when unset), preserves white specular glints (`lum > 0.92`), and tints the iris body by `style.eyeColor * 1.35`.
+
+## Canonical Garment Shells & Soft-Body Opt-In (`garments`, #11512)
+
+- **Skin-cage refitting (`packs/garments.aspack`):** Each vertex stores `K = 4` allowed-region MPFB skin vertex indices (`srcV`), normalized Gaussian weights (`srcW`), and its rest offset (`offset = p_draped - Σ w * skin_ref`). At runtime on any morphed body, `p(v) = offset(v) + Σ w_k * skin_morphed[srcV_k]`, followed by normal-aligned skin-clearance pushout (`5.5 mm` single-shell cloth; `5.8 mm` outer / `2.2 mm` inner for solidified plate cuirass) and smooth normal recomputation.
+- **Rigid-baked by default for ALL slots:** Every garment shell carries pre-rolled Mixamo-22 top-4 skin weights (respecting Asset Studio's `legSplit` for trousers/breeches and `torso` binding for cloaks/tabards/cuirass) and is emitted in `AssembledCharacter.garments.rigid` and merged into the body GLB by `write_character_glb`.
+- **Opt-in soft-body extraction (`recipe.softSlots`):** Cloth-capable shells (`softCapable: true`: `cloak`, `cloak:short`, `cloak:tabard`, `skirt`, `robe*`, `tunic*`) carry per-vertex `pinW` (`0.0..=1.0`) and `pinJ` (Mixamo anchor joint). When a caller lists a slot/garment in `recipe.soft_slots`, `fit_garments` omits it from `rigid` and emits a `SoftGarmentMesh` in `garments.soft` with `positions`, `normals`, `uvs`, `indices`, `pin_weights`, `pin_joints`, and `attachments` (joint-local rest offsets updated by `FittedRig::repose_garments`).
+- **Wardrobe interoperability:** Forearm sleeve vertices (`FLAG_SLEEVE_L` / `FLAG_SLEEVE_R`) automatically tuck inside equipped bracers via `tuck_garment_sleeves`; waist-band vertices (`FLAG_WAIST_BAND`) populate `BodyRest.waist_surface` so belts wrap cleanly outside cuirass and garments; trousers trim below equipped boot cuffs via `cut_trousers_under_boots`.
 
 ## Wardrobe Fitting (`wardrobe`)
 
