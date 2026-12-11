@@ -198,7 +198,9 @@ pub fn fit_garments(
                 .unwrap_or_else(|| {
                     lod_mesh
                         .joints
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|j| u16::from(j[0]))
                         .collect()
                 });
@@ -254,7 +256,9 @@ pub fn fit_garments(
         } else {
             let joints_4: Vec<[u16; 4]> = lod_mesh
                 .joints
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|j| {
                     [
                         u16::from(j[0]),
@@ -266,7 +270,9 @@ pub fn fit_garments(
                 .collect();
             let weights_4: Vec<[f32; 4]> = lod_mesh
                 .weights
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|w| [w[0], w[1], w[2], w[3]])
                 .collect();
             out.rigid.push(FittedGarment {
