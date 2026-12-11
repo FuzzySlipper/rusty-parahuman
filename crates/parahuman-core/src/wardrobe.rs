@@ -360,7 +360,7 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
     let y_hi = fallback.1[1] + 0.015;
     let trunk_max_x = fallback.0[0].abs().max(fallback.1[0].abs()) + 0.045 * hs;
 
-    let sample_surface = |verts: &[f32]| -> Option<([f32; 3], [f32; 3])> {
+    let sample_surface = |verts: &[f32], outer_garment: bool| -> Option<([f32; 3], [f32; 3])> {
         let mut xs = Vec::new();
         let mut zs = Vec::new();
         for p in verts.as_chunks::<3>().0 {
@@ -372,11 +372,17 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         if xs.len() < 12 {
             return None;
         }
-        let margin = 0.004 * hs;
-        let min_x = percentile(&mut xs, 0.02)?;
-        let max_x = percentile(&mut xs, 0.98)?;
-        let min_z = percentile(&mut zs, 0.02)?;
-        let max_z = percentile(&mut zs, 0.98)?;
+        // Draped tunic folds and cuirass rims need wider clearance than bare
+        // skin so outer cloth wrinkles never graze the belt buckle.
+        let (lo_q, hi_q, margin) = if outer_garment {
+            (0.005, 0.995, 0.012 * hs)
+        } else {
+            (0.02, 0.98, 0.004 * hs)
+        };
+        let min_x = percentile(&mut xs, lo_q)?;
+        let max_x = percentile(&mut xs, hi_q)?;
+        let min_z = percentile(&mut zs, lo_q)?;
+        let max_z = percentile(&mut zs, hi_q)?;
         Some((
             [min_x - margin, fallback.0[1], min_z - margin],
             [max_x + margin, fallback.1[1], max_z + margin],
@@ -384,8 +390,8 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
     };
 
     body.waist_surface
-        .and_then(sample_surface)
-        .or_else(|| sample_surface(body.skin))
+        .and_then(|s| sample_surface(s, true))
+        .or_else(|| sample_surface(body.skin, false))
         .unwrap_or(fallback)
 }
 
