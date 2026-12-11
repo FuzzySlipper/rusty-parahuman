@@ -16,7 +16,8 @@ use crate::face_compose::{
     compose_iris_texture, compose_skin_texture, FaceLayerCache, RgbaTexture,
 };
 use crate::garments::{
-    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, FittedGarments,
+    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, tuck_garment_waist_under_belt,
+    FittedGarments,
 };
 use crate::morph::{build_body_mesh, evaluate_morph, BodyMeshData, FaceLandmarks};
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
@@ -420,6 +421,9 @@ impl ParahumanBundle {
         );
         if let Some(bracer) = &wardrobe.bracer_fit {
             tuck_garment_sleeves(&mut garments, bracer, height);
+        }
+        if let Some(belt) = &wardrobe.belt_fit {
+            tuck_garment_waist_under_belt(&mut garments, belt, height);
         }
         if let Some(y) = wardrobe.skin_cut_y {
             cut_below(&mut body.indices, &body.positions, y);

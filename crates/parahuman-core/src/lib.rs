@@ -41,9 +41,9 @@ pub use face_compose::{
     compose_iris_texture, compose_skin_texture, iris_texture_key, skin_texture_key, RgbaTexture,
 };
 pub use garments::{
-    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, FittedGarment, FittedGarments,
-    SoftGarmentMesh, SoftJointAttachment, FLAG_OUTER_SHELL, FLAG_SLEEVE_L, FLAG_SLEEVE_R,
-    FLAG_WAIST_BAND,
+    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, tuck_garment_waist_under_belt,
+    FittedGarment, FittedGarments, SoftGarmentMesh, SoftJointAttachment, FLAG_OUTER_SHELL,
+    FLAG_SLEEVE_L, FLAG_SLEEVE_R, FLAG_WAIST_BAND,
 };
 pub use glb::{
     build_character_glb, worn_material_pieces, write_body_glb, BodySurface, BuiltGlb,
@@ -53,4 +53,4 @@ pub use morph::{BodyMeshData, FaceLandmarks};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, Face, FacePart, FittedRig, TargetJoint};
-pub use wardrobe::{Side, WardrobePiece, Worn, WornPart};
+pub use wardrobe::{BeltFitInfo, BracerFitInfo, Side, WardrobePiece, Worn, WornPart};

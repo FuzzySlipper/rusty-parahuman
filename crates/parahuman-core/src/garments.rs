@@ -17,7 +17,7 @@ use crate::catalogs::{GarmentTextureEntry, GarmentsIndex};
 use crate::face_compose::parse_hex_rgb;
 use crate::morph::compute_smooth_normals;
 use crate::recipe::{CharacterRecipe, Lod};
-use crate::wardrobe::{cut_below, tuck_inside_bracers, BracerFitInfo};
+use crate::wardrobe::{cut_below, tuck_inside_bracers, BeltFitInfo, BracerFitInfo};
 
 /// Per-vertex region flag: left forearm sleeve (tucked inside left bracer).
 pub const FLAG_SLEEVE_L: u8 = 1 << 0;
@@ -333,6 +333,59 @@ pub fn tuck_garment_sleeves(garments: &mut FittedGarments, bracer: &BracerFitInf
             garment.positions[o..o + 3].copy_from_slice(&sub_pos[i * 3..i * 3 + 3]);
         }
         garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+    }
+}
+
+/// Smoothly cinches cloth garment (`top`/`bottom`) waist vertices inside a
+/// fitted belt's inner elliptical ring so belts sit snugly on the garment with
+/// zero cloth folds poking through the strap or buckle. Rigid armor (`cuirass`)
+/// and `cloak` shells are left untouched.
+pub fn tuck_garment_waist_under_belt(
+    garments: &mut FittedGarments,
+    belt: &BeltFitInfo,
+    height: f32,
+) {
+    let hs = height / 1.68;
+    let pad = 0.032 * hs;
+    let y0 = belt.y_min - pad;
+    let y1 = belt.y_max + pad;
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for garment in &mut garments.rigid {
+        if garment.slot != "top" && garment.slot != "bottom" {
+            continue;
+        }
+        let mut changed = false;
+        for p in garment.positions.as_chunks_mut::<3>().0 {
+            let y = p[1];
+            if y < y0 || y > y1 {
+                continue;
+            }
+            let wy = if y < belt.y_min {
+                smoothstep(y0, belt.y_min, y)
+            } else if y > belt.y_max {
+                1.0 - smoothstep(belt.y_max, y1, y)
+            } else {
+                1.0
+            };
+            if wy <= 1e-4 {
+                continue;
+            }
+            let dx = p[0] - belt.center_x;
+            let dz = p[2] - belt.center_z;
+            let r = (dx / belt.inner_rx).hypot(dz / belt.inner_rz);
+            if r > 1.0 {
+                let scale = 1.0 + (1.0 / r - 1.0) * wy;
+                p[0] = belt.center_x + dx * scale;
+                p[2] = belt.center_z + dz * scale;
+                changed = true;
+            }
+        }
+        if changed {
+            garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+        }
     }
 }
 
