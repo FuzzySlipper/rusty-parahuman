@@ -99,7 +99,11 @@ impl PortraitAnimController {
                 if elapsed >= dur {
                     self.blink_start_at = None;
                     let double_blink = self.rand01() < 0.16;
-                    self.next_blink_at = t + if double_blink { 0.18 } else { 2.4 + self.rand01() * 2.2 };
+                    self.next_blink_at = t + if double_blink {
+                        0.18
+                    } else {
+                        2.4 + self.rand01() * 2.2
+                    };
                 } else {
                     let u = elapsed / dur;
                     let b = if u < 0.4 {
@@ -144,8 +148,10 @@ impl PortraitAnimController {
                 }
             }
             let alpha = 1.0 - (-dt * 14.0).exp();
-            self.dart_current.yaw_deg += (self.dart_target.yaw_deg - self.dart_current.yaw_deg) * alpha;
-            self.dart_current.pitch_deg += (self.dart_target.pitch_deg - self.dart_current.pitch_deg) * alpha;
+            self.dart_current.yaw_deg +=
+                (self.dart_target.yaw_deg - self.dart_current.yaw_deg) * alpha;
+            self.dart_current.pitch_deg +=
+                (self.dart_target.pitch_deg - self.dart_current.pitch_deg) * alpha;
         } else {
             self.dart_current = EyeLookState::default();
         }

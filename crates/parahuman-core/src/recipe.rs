@@ -1,13 +1,16 @@
 //! Compact (~1 KB) `parahuman/1` Character DNA recipe and deterministic seeded NPC generator.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "fs")]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalogs::{FacesIndex, GarmentsIndex, WardrobeIndex};
-use crate::error::{Error, Result};
+#[cfg(feature = "fs")]
+use crate::error::Error;
+use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +40,8 @@ pub struct FaceLayerSelection {
     pub nose: String,
     #[serde(default)]
     pub complexion: String,
+    #[serde(rename = "facialHair", default)]
+    pub facial_hair: String,
     #[serde(default)]
     pub irises: String,
     #[serde(rename = "browColor", default)]
@@ -45,6 +50,8 @@ pub struct FaceLayerSelection {
     pub lip_color: String,
     #[serde(rename = "complexionColor", default)]
     pub complexion_color: String,
+    #[serde(rename = "facialHairColor", default)]
+    pub facial_hair_color: String,
     #[serde(default = "default_true")]
     pub nearest: bool,
 }
@@ -65,10 +72,12 @@ impl Default for FaceLayerSelection {
             lips: String::new(),
             nose: String::new(),
             complexion: String::new(),
+            facial_hair: String::new(),
             irises: String::new(),
             brow_color: String::new(),
             lip_color: String::new(),
             complexion_color: String::new(),
+            facial_hair_color: String::new(),
             nearest: true,
         }
     }
@@ -133,12 +142,17 @@ impl Default for CharacterRecipe {
 }
 
 impl CharacterRecipe {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Ok(serde_json::from_slice(&raw)?)
+        Self::from_bytes(&raw)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(raw)?)
     }
 
     pub fn param_f32(&self, key: &str, default: f32) -> f32 {
@@ -163,21 +177,43 @@ impl CharacterRecipe {
             Some(Gender::Male) => 1.0,
             None => {
                 let raw = self.param_f32("body.gender", 0.5);
-                if raw < 0.5 { 0.0 } else { 1.0 }
+                if raw < 0.5 {
+                    0.0
+                } else {
+                    1.0
+                }
             }
         }
     }
 
+    /// Effective hex color string for tintable beards (`faceLayers.facialHairColor`,
+    /// falling back to `params["style.beardColor"]`, then `params["style.hairColor"]`).
+    pub fn beard_color_hex(&self) -> Option<&str> {
+        let candidates = [
+            self.face_layers.facial_hair_color.as_str(),
+            self.param_str("style.beardColor", ""),
+            self.param_str("style.hairColor", ""),
+        ];
+        candidates
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+
     /// Stable FNV-1a 64-bit hash of the canonical recipe JSON for runtime mesh/texture caching.
     pub fn cache_key(&self) -> u64 {
-        let json = serde_json::to_string(self).unwrap_or_default();
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in json.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h
+        fnv1a(serde_json::to_string(self).unwrap_or_default().as_bytes())
     }
+}
+
+/// FNV-1a 64-bit.
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Archetype profile constraining random NPC generation for townsfolk, guards, adventurers, etc.
@@ -320,7 +356,11 @@ pub fn generate_npc(
 
     // Pick garments + wardrobe pieces appropriate to archetype
     let mut garment_textures = BTreeMap::new();
-    let tops: Vec<_> = garments.textures.iter().filter(|t| t.slot == "top").collect();
+    let tops: Vec<_> = garments
+        .textures
+        .iter()
+        .filter(|t| t.slot == "top")
+        .collect();
     if let Some(t) = rng.pick(&tops) {
         garment_textures.insert("top".to_owned(), t.id.clone());
     }

@@ -39,13 +39,13 @@ fn main() {
         "verify" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
             let t0 = Instant::now();
-            let bundle = ParahumanBundle::load(&dir).unwrap_or_else(|e| {
+            let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
-            let count = bundle.verify_checksums().unwrap_or_else(|e| {
+            let count = bundle.verify_checksums(&dir).unwrap_or_else(|e| {
                 eprintln!("checksum error: {e}");
                 std::process::exit(1);
             });
@@ -74,7 +74,7 @@ fn main() {
         }
         "inspect" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
-            let bundle = ParahumanBundle::load(&dir).unwrap_or_else(|e| {
+            let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
@@ -120,13 +120,17 @@ fn main() {
                 assembled.body.indices.len() / 3,
                 assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1],
                 assembled.skinning.joint_ids.len(),
-                assembled.expressions.as_ref().map(|e| e.targets.len()).unwrap_or(0),
+                assembled
+                    .expressions
+                    .as_ref()
+                    .map(|e| e.targets.len())
+                    .unwrap_or(0),
                 assembled
                     .skin_texture
                     .as_ref()
                     .map(|t| format!("{}x{} RGBA8 (nearest={})", t.width, t.height, t.nearest))
                     .unwrap_or_else(|| "none".to_owned()),
-                assembled.wardrobe_mounts.len(),
+                assembled.wardrobe.parts.len(),
                 frame.weights[4],
                 frame.weights[2],
                 frame.eye_look.yaw_deg,
@@ -136,7 +140,7 @@ fn main() {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
             let seed: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
             let role = args.get(3).map(String::as_str).unwrap_or("townsfolk");
-            let bundle = ParahumanBundle::load(&dir).unwrap_or_else(|e| {
+            let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
@@ -153,7 +157,7 @@ fn main() {
         "bench" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
             let count: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
-            let bundle = ParahumanBundle::load(&dir).unwrap_or_else(|e| {
+            let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
@@ -215,7 +219,9 @@ fn main() {
                 &bundle.garments,
                 &bundle.wardrobe,
             );
-            let _ = bundle.assemble(&warm_r, AssembleOptions::default()).unwrap();
+            let _ = bundle
+                .assemble(&warm_r, AssembleOptions::default())
+                .unwrap();
             let t_full = Instant::now();
             for i in 0..count {
                 let r = generate_npc(

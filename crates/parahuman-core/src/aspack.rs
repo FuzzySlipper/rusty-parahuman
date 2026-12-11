@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+#[cfg(feature = "fs")]
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
@@ -34,6 +35,7 @@ pub struct ParsedAspack {
 }
 
 impl ParsedAspack {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
@@ -87,30 +89,36 @@ impl ParsedAspack {
 
     pub fn read_u16(&self, key: &str) -> Result<Vec<u16>> {
         let b = self.chunk_bytes(key)?;
-        if b.len() % 2 != 0 {
+        if !b.len().is_multiple_of(2) {
             return Err(Error::InvalidAspack(format!("chunk {key:?} unaligned u16")));
         }
-        Ok(b.chunks_exact(2)
+        Ok(b.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
 
     pub fn read_i16(&self, key: &str) -> Result<Vec<i16>> {
         let b = self.chunk_bytes(key)?;
-        if b.len() % 2 != 0 {
+        if !b.len().is_multiple_of(2) {
             return Err(Error::InvalidAspack(format!("chunk {key:?} unaligned i16")));
         }
-        Ok(b.chunks_exact(2)
+        Ok(b.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
 
     pub fn read_f32(&self, key: &str) -> Result<Vec<f32>> {
         let b = self.chunk_bytes(key)?;
-        if b.len() % 4 != 0 {
+        if !b.len().is_multiple_of(4) {
             return Err(Error::InvalidAspack(format!("chunk {key:?} unaligned f32")));
         }
-        Ok(b.chunks_exact(4)
+        Ok(b.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
     }
@@ -155,8 +163,17 @@ struct MeshMeta {
 }
 
 impl MeshPack {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
-        let pack = ParsedAspack::from_file(path)?;
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
         let meta: MeshMeta = serde_json::from_value(pack.meta.clone())?;
         Ok(Self {
             skin_verts: meta.skin_verts,
@@ -196,8 +213,17 @@ struct TargetBankMeta {
 }
 
 impl TargetBank {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
-        let pack = ParsedAspack::from_file(path)?;
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
         let meta: TargetBankMeta = serde_json::from_value(pack.meta.clone())?;
         let mut targets = HashMap::with_capacity(meta.targets.len());
         let mut offset = 0usize;
@@ -240,8 +266,17 @@ struct SkeletonMeta {
 }
 
 impl SkeletonPack {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
-        let pack = ParsedAspack::from_file(path)?;
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
         let meta: SkeletonMeta = serde_json::from_value(pack.meta.clone())?;
         let idx_u8 = pack.read_u8("idx")?;
         let w_u16 = pack.read_u16("w")?;
@@ -304,8 +339,17 @@ struct LowProxyMeta {
 }
 
 impl LowProxyPack {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
-        let pack = ParsedAspack::from_file(path)?;
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
         let meta: LowProxyMeta = serde_json::from_value(pack.meta.clone())?;
         Ok(Self {
             male: unpack_low_variant(&pack, &meta, "male")?,
@@ -319,9 +363,10 @@ fn unpack_low_variant(
     meta: &LowProxyMeta,
     key: &str,
 ) -> Result<LowProxyVariant> {
-    let raw = meta.variants.get(key).ok_or_else(|| {
-        Error::InvalidAspack(format!("proxy-low.aspack missing variant {key:?}"))
-    })?;
+    let raw = meta
+        .variants
+        .get(key)
+        .ok_or_else(|| Error::InvalidAspack(format!("proxy-low.aspack missing variant {key:?}")))?;
     Ok(LowProxyVariant {
         id: raw.id.clone(),
         skin_verts: raw.skin_verts,

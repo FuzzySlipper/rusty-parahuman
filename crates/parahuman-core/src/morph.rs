@@ -82,6 +82,19 @@ fn push_bipolar(out: &mut Vec<(String, f32)>, decr: &str, incr: &str, signed: f3
     }
 }
 
+/// The front-most (largest z) vertex within 1 cm of the midline whose
+/// height is between `low` and `high`.
+fn front_on_midline(positions: &[f32], low: f32, high: f32) -> Option<[f32; 3]> {
+    const MIDLINE: f32 = 0.01;
+    positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|p| p[0].abs() < MIDLINE && p[1] > low && p[1] < high)
+        .max_by(|a, b| a[2].total_cmp(&b[2]))
+        .copied()
+}
+
 fn centroid_of(pos: &[f32], indices: &[usize]) -> [f32; 3] {
     if indices.is_empty() {
         return [0.0; 3];
@@ -101,7 +114,11 @@ fn centroid_of(pos: &[f32], indices: &[usize]) -> [f32; 3] {
         return [0.0; 3];
     }
     let inv = 1.0 / (n as f64);
-    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+    [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ]
 }
 
 fn measure_eye(pos: &[f32], spec: &EyeAnchorSpec, scale_y: f32) -> EyePlacement {
@@ -143,14 +160,26 @@ pub fn evaluate_morph(
         [("young", 1.0 - t), ("old", t)]
     };
     let muscle_parts: [(&str, f32); 2] = if muscle < 0.5 {
-        [("minmuscle", 1.0 - 2.0 * muscle), ("averagemuscle", 2.0 * muscle)]
+        [
+            ("minmuscle", 1.0 - 2.0 * muscle),
+            ("averagemuscle", 2.0 * muscle),
+        ]
     } else {
-        [("averagemuscle", 2.0 - 2.0 * muscle), ("maxmuscle", 2.0 * muscle - 1.0)]
+        [
+            ("averagemuscle", 2.0 - 2.0 * muscle),
+            ("maxmuscle", 2.0 * muscle - 1.0),
+        ]
     };
     let weight_parts: [(&str, f32); 2] = if weight < 0.5 {
-        [("minweight", 1.0 - 2.0 * weight), ("averageweight", 2.0 * weight)]
+        [
+            ("minweight", 1.0 - 2.0 * weight),
+            ("averageweight", 2.0 * weight),
+        ]
     } else {
-        [("averageweight", 2.0 - 2.0 * weight), ("maxweight", 2.0 * weight - 1.0)]
+        [
+            ("averageweight", 2.0 - 2.0 * weight),
+            ("maxweight", 2.0 * weight - 1.0),
+        ]
     };
     let height_parts = [
         ("minheight", (1.0 - 2.0 * height_ratio).max(0.0)),
@@ -212,18 +241,31 @@ pub fn evaluate_morph(
 
     // Female breast targets (strictly gated off for male builds)
     let bust = clamp01(recipe.param_f32("body.chestShape", if g < 0.5 { 0.45 } else { 0.10 }));
-    let female_w = (1.0 - g).max(if bust > 0.25 { ((bust - 0.25) / 0.45).min(1.0) } else { 0.0 });
+    let female_w = (1.0 - g).max(if bust > 0.25 {
+        ((bust - 0.25) / 0.45).min(1.0)
+    } else {
+        0.0
+    });
     if female_w > 0.05 && g < 0.5 {
         let cup_parts: [(&str, f32); 2] = if bust < 0.5 {
             [("mincup", 1.0 - 2.0 * bust), ("averagecup", 2.0 * bust)]
         } else {
-            [("averagecup", 2.0 - 2.0 * bust), ("maxcup", 2.0 * bust - 1.0)]
+            [
+                ("averagecup", 2.0 - 2.0 * bust),
+                ("maxcup", 2.0 * bust - 1.0),
+            ]
         };
         let firm = clamp01(recipe.param_f32("body.breastFirmness", 0.55));
         let firm_parts: [(&str, f32); 2] = if firm < 0.5 {
-            [("minfirmness", 1.0 - 2.0 * firm), ("averagefirmness", 2.0 * firm)]
+            [
+                ("minfirmness", 1.0 - 2.0 * firm),
+                ("averagefirmness", 2.0 * firm),
+            ]
         } else {
-            [("averagefirmness", 2.0 - 2.0 * firm), ("maxfirmness", 2.0 * firm - 1.0)]
+            [
+                ("averagefirmness", 2.0 - 2.0 * firm),
+                ("maxfirmness", 2.0 * firm - 1.0),
+            ]
         };
         for (an, aw) in age_parts {
             if an == "child" || aw <= 1e-6 {
@@ -254,12 +296,42 @@ pub fn evaluate_morph(
 
     // Detail facial & body targets
     let mut detail = Vec::new();
-    push_bipolar(&mut detail, "head.jaw.width.decr", "head.jaw.width.incr", recipe.param_f32("head.jawWidth", 0.0));
-    push_bipolar(&mut detail, "head.cheekbones.decr", "head.cheekbones.incr", recipe.param_f32("head.cheekbones", 0.0));
-    push_bipolar(&mut detail, "nose.length.decr", "nose.length.incr", recipe.param_f32("head.noseLength", 0.0));
-    push_bipolar(&mut detail, "nose.width.decr", "nose.width.incr", recipe.param_f32("head.noseWidth", 0.0));
-    push_bipolar(&mut detail, "mouth.width.decr", "mouth.width.incr", recipe.param_f32("head.mouthWidth", 0.0));
-    push_bipolar(&mut detail, "eyes.size.decr", "eyes.size.incr", recipe.param_f32("head.eyeSize", 0.0));
+    push_bipolar(
+        &mut detail,
+        "head.jaw.width.decr",
+        "head.jaw.width.incr",
+        recipe.param_f32("head.jawWidth", 0.0),
+    );
+    push_bipolar(
+        &mut detail,
+        "head.cheekbones.decr",
+        "head.cheekbones.incr",
+        recipe.param_f32("head.cheekbones", 0.0),
+    );
+    push_bipolar(
+        &mut detail,
+        "nose.length.decr",
+        "nose.length.incr",
+        recipe.param_f32("head.noseLength", 0.0),
+    );
+    push_bipolar(
+        &mut detail,
+        "nose.width.decr",
+        "nose.width.incr",
+        recipe.param_f32("head.noseWidth", 0.0),
+    );
+    push_bipolar(
+        &mut detail,
+        "mouth.width.decr",
+        "mouth.width.incr",
+        recipe.param_f32("head.mouthWidth", 0.0),
+    );
+    push_bipolar(
+        &mut detail,
+        "eyes.size.decr",
+        "eyes.size.incr",
+        recipe.param_f32("head.eyeSize", 0.0),
+    );
     for (id, w) in detail {
         apply_target(&mut pos, detail_bank, &id, w);
     }
@@ -267,16 +339,20 @@ pub fn evaluate_morph(
     // Measure bounds and ground soles cleanly at Y = 0, scaling height to target_height_m
     let mut min_b = [f64::INFINITY; 3];
     let mut max_b = [f64::NEG_INFINITY; 3];
-    for c in pos.chunks_exact(3) {
+    for c in pos.as_chunks::<3>().0 {
         for a in 0..3 {
-            if c[a] < min_b[a] { min_b[a] = c[a]; }
-            if c[a] > max_b[a] { max_b[a] = c[a]; }
+            if c[a] < min_b[a] {
+                min_b[a] = c[a];
+            }
+            if c[a] > max_b[a] {
+                max_b[a] = c[a];
+            }
         }
     }
     let raw_h = (max_b[1] - min_b[1]).max(0.5);
     let h_scale = f64::from(target_height_m) / raw_h;
     let mut skin_positions = Vec::with_capacity(pos.len());
-    for c in pos.chunks_exact(3) {
+    for c in pos.as_chunks::<3>().0 {
         skin_positions.push((c[0] * h_scale) as f32);
         skin_positions.push(((c[1] - min_b[1]) * h_scale) as f32);
         skin_positions.push((c[2] * h_scale) as f32);
@@ -284,18 +360,26 @@ pub fn evaluate_morph(
 
     let mut base_min = [f32::INFINITY; 3];
     let mut base_max = [f32::NEG_INFINITY; 3];
-    for c in mesh.base.chunks_exact(3) {
+    for c in mesh.base.as_chunks::<3>().0 {
         for a in 0..3 {
-            if c[a] < base_min[a] { base_min[a] = c[a]; }
-            if c[a] > base_max[a] { base_max[a] = c[a]; }
+            if c[a] < base_min[a] {
+                base_min[a] = c[a];
+            }
+            if c[a] > base_max[a] {
+                base_max[a] = c[a];
+            }
         }
     }
     let mut cur_min = [f32::INFINITY; 3];
     let mut cur_max = [f32::NEG_INFINITY; 3];
-    for c in skin_positions.chunks_exact(3) {
+    for c in skin_positions.as_chunks::<3>().0 {
         for a in 0..3 {
-            if c[a] < cur_min[a] { cur_min[a] = c[a]; }
-            if c[a] > cur_max[a] { cur_max[a] = c[a]; }
+            if c[a] < cur_min[a] {
+                cur_min[a] = c[a];
+            }
+            if c[a] > cur_max[a] {
+                cur_max[a] = c[a];
+            }
         }
     }
     let scale_xyz = [
@@ -314,25 +398,33 @@ pub fn evaluate_morph(
         .get("jaw")
         .map(|ids| centroid_of(&skin_positions, ids))
         .unwrap_or([0.0, cur_max[1] - 0.21, 0.02]);
+    let eye_l = measure_eye(&skin_positions, &mesh.eye_l, scale_xyz[1]);
+    let eye_r = measure_eye(&skin_positions, &mesh.eye_r, scale_xyz[1]);
+    // Asset Studio's exports name no nose tip: it is the face's front-most
+    // point on the midline between the jaw and the eyes.
     let nose_tip = mesh
         .landmarks
         .get("noseTip")
         .map(|ids| centroid_of(&skin_positions, ids))
+        .or_else(|| {
+            let eyes_y = 0.5 * (eye_l.center[1] + eye_r.center[1]);
+            front_on_midline(&skin_positions, jaw[1], eyes_y)
+        })
         .unwrap_or([0.0, cur_max[1] - 0.13, 0.04]);
-
-    let eye_l = measure_eye(&skin_positions, &mesh.eye_l, scale_xyz[1]);
-    let eye_r = measure_eye(&skin_positions, &mesh.eye_r, scale_xyz[1]);
 
     // Measure head bounding dimensions above jaw for wardrobe hair/helmet fitting
     let mut hx = [f32::INFINITY, f32::NEG_INFINITY];
     let mut hy = [f32::INFINITY, f32::NEG_INFINITY];
     let mut hz = [f32::INFINITY, f32::NEG_INFINITY];
     let jaw_cut = jaw[1] - 0.015;
-    for c in skin_positions.chunks_exact(3) {
+    for c in skin_positions.as_chunks::<3>().0 {
         if c[1] >= jaw_cut {
-            hx[0] = hx[0].min(c[0]); hx[1] = hx[1].max(c[0]);
-            hy[0] = hy[0].min(c[1]); hy[1] = hy[1].max(c[1]);
-            hz[0] = hz[0].min(c[2]); hz[1] = hz[1].max(c[2]);
+            hx[0] = hx[0].min(c[0]);
+            hx[1] = hx[1].max(c[0]);
+            hy[0] = hy[0].min(c[1]);
+            hy[1] = hy[1].max(c[1]);
+            hz[0] = hz[0].min(c[2]);
+            hz[1] = hz[1].max(c[2]);
         }
     }
     let head_size_m = [
@@ -468,7 +560,7 @@ fn build_low_lod_mesh(mesh: &MeshPack, lp: &LowProxyPack, morph: &MorphOutput) -
 
 pub fn compute_smooth_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
     let mut normals = vec![0.0f32; positions.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let i0 = (tri[0] as usize) * 3;
         let i1 = (tri[1] as usize) * 3;
         let i2 = (tri[2] as usize) * 3;
@@ -490,7 +582,7 @@ pub fn compute_smooth_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
             normals[idx + 2] += nz;
         }
     }
-    for n in normals.chunks_exact_mut(3) {
+    for n in normals.as_chunks_mut::<3>().0 {
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if len > 1e-8 {
             n[0] /= len;
@@ -501,4 +593,22 @@ pub fn compute_smooth_normals(positions: &[f32], indices: &[u32]) -> Vec<f32> {
         }
     }
     normals
+}
+
+#[cfg(test)]
+mod nose_tests {
+    use super::front_on_midline;
+
+    #[test]
+    fn the_nose_tip_is_the_front_most_midline_point_between_jaw_and_eyes() {
+        let face = [
+            0.0, 1.60, 0.17, // nose tip
+            0.0, 1.57, 0.16, // lips
+            0.0, 1.68, 0.18, // a brow above the eyes
+            0.03, 1.60, 0.19, // a cheek off the midline
+            0.0, 1.50, 0.20, // a chin below the jaw
+        ];
+        assert_eq!(front_on_midline(&face, 1.53, 1.64), Some([0.0, 1.60, 0.17]));
+        assert_eq!(front_on_midline(&face, 1.70, 1.80), None);
+    }
 }

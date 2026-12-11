@@ -1,6 +1,7 @@
-//! Authoritative MPFB2-123 -> Mixamo-22 bone mapping and 4-weight skinning quantization.
+//! Authoritative MPFB2-123 -> Mixamo bone mapping and 4-weight skinning quantization.
 
 use std::collections::HashMap;
+#[cfg(feature = "fs")]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ pub struct BoneMap {
     pub eye_look_limits_deg: EyeLookLimitsDeg,
 }
 
-/// Runtime 4-weight skinning buffers quantized onto the target Mixamo-22 skeleton.
+/// Runtime 4-weight skinning buffers quantized onto the target Mixamo skeleton.
 #[derive(Debug, Clone)]
 pub struct QuantizedSkinning {
     /// Target joint IDs in index order (`0..joints.len()`).
@@ -59,12 +60,17 @@ pub struct QuantizedSkinning {
 }
 
 impl BoneMap {
+    #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let map: Self = serde_json::from_slice(&raw)?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        let map: Self = serde_json::from_slice(raw)?;
         if map.schema != "parahuman-bone-map/1" {
             return Err(Error::InvalidManifest(format!(
                 "unsupported bone-map schema {:?}",
@@ -74,7 +80,7 @@ impl BoneMap {
         Ok(map)
     }
 
-    /// Resolve every MPFB2 bone index (`0..bones.len()`) to its target Mixamo-22 joint index
+    /// Resolve every MPFB2 bone index (`0..bones.len()`) to its target Mixamo joint index
     /// by walking the MPFB2 parent chain until hitting a mapped bone.
     pub fn build_mpfb_rollup_table(&self, mpfb_bones: &[RawBoneSpec]) -> Vec<u16> {
         let mut direct: HashMap<&str, u16> = HashMap::new();
@@ -103,13 +109,15 @@ impl BoneMap {
         table
     }
 
-    /// Roll up MPFB2 8-weight skinning onto the target 22-joint Mixamo skeleton and quantize
+    /// Roll up MPFB2 8-weight skinning onto the target Mixamo skeleton and quantize
     /// to top-4 normalized weights per render vertex (`uv_map` maps render vert -> skin vert).
+    /// `joint_rest_positions` are the joints' rest positions in the body's space
+    /// ([`JointRegions::refit`]).
     pub fn quantize_skin_weights(
         &self,
         skeleton: &SkeletonPack,
         uv_map: &[u16],
-        scale_xyz: [f32; 3],
+        joint_rest_positions: Vec<[f32; 3]>,
     ) -> QuantizedSkinning {
         let rollup = self.build_mpfb_rollup_table(&skeleton.bones);
         let n_joints = self.joints.len();
@@ -125,30 +133,6 @@ impl BoneMap {
             .joints
             .iter()
             .map(|j| j.parent.as_deref().and_then(|p| id_to_idx.get(p).copied()))
-            .collect();
-
-        // Extract primary MPFB rest translation for each Mixamo joint (scaled to current morph bounds)
-        let mpfb_by_name: HashMap<&str, &RawBoneSpec> = skeleton
-            .bones
-            .iter()
-            .map(|b| (b.name.as_str(), b))
-            .collect();
-        let joint_rest_positions: Vec<[f32; 3]> = self
-            .joints
-            .iter()
-            .map(|j| {
-                j.mpfb
-                    .first()
-                    .and_then(|m| mpfb_by_name.get(m.as_str()))
-                    .map(|b| {
-                        [
-                            b.world[12] * scale_xyz[0],
-                            b.world[13] * scale_xyz[1],
-                            b.world[14] * scale_xyz[2],
-                        ]
-                    })
-                    .unwrap_or([0.0, 0.0, 0.0])
-            })
             .collect();
 
         let mut joints_4 = Vec::with_capacity(uv_map.len());
@@ -210,5 +194,117 @@ impl BoneMap {
             joints_4,
             weights_4,
         }
+    }
+}
+
+/// The most skin vertices a joint's region keeps.
+const REGION_VERTICES: usize = 64;
+
+/// Where each target joint's rest position is taken from on a morphed body:
+/// the skin vertices around the joint, with the share each has.
+#[derive(Debug, Clone)]
+pub struct JointRegions {
+    /// The joint's rest position on the unmorphed base mesh.
+    base: Vec<[f32; 3]>,
+    /// Skin vertex and weight, normalized per joint.
+    regions: Vec<Vec<(u32, f32)>>,
+}
+
+impl JointRegions {
+    /// A joint's region is the skin where its weight meets its parent's (the
+    /// root's, where its own weight is), on `skeleton`'s rolled-up weights.
+    pub fn new(map: &BoneMap, skeleton: &SkeletonPack) -> Self {
+        let rollup = map.build_mpfb_rollup_table(&skeleton.bones);
+        let n = map.joints.len();
+        let k = skeleton.k;
+        let skin_verts = skeleton.idx.len().checked_div(k).unwrap_or(0);
+        let parents: Vec<Option<usize>> = map
+            .joints
+            .iter()
+            .map(|j| {
+                j.parent
+                    .as_deref()
+                    .and_then(|p| map.joints.iter().position(|o| o.id == p))
+            })
+            .collect();
+        let mut rolled = vec![0.0f32; skin_verts * n];
+        for v in 0..skin_verts {
+            for s in 0..k {
+                let w = skeleton.weights[v * k + s];
+                let bone = usize::from(skeleton.idx[v * k + s]);
+                if let Some(&joint) = rollup.get(bone) {
+                    if usize::from(joint) < n {
+                        rolled[v * n + usize::from(joint)] += w;
+                    }
+                }
+            }
+        }
+        let mut regions = Vec::with_capacity(n);
+        for j in 0..n {
+            let mut region: Vec<(u32, f32)> = (0..skin_verts)
+                .filter_map(|v| {
+                    let own = rolled[v * n + j];
+                    let share = match parents[j] {
+                        Some(p) => own * rolled[v * n + p],
+                        None => own,
+                    };
+                    (share > 1e-4).then_some((v as u32, share))
+                })
+                .collect();
+            if region.is_empty() {
+                region = (0..skin_verts)
+                    .filter_map(|v| {
+                        let own = rolled[v * n + j];
+                        (own > 1e-4).then_some((v as u32, own))
+                    })
+                    .collect();
+            }
+            // The strongest shares place a joint; the rest only cost time.
+            region.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            region.truncate(REGION_VERTICES);
+            let total: f32 = region.iter().map(|(_, w)| w).sum();
+            if total > 0.0 {
+                for entry in &mut region {
+                    entry.1 /= total;
+                }
+            }
+            regions.push(region);
+        }
+        let by_name: HashMap<&str, &RawBoneSpec> = skeleton
+            .bones
+            .iter()
+            .map(|b| (b.name.as_str(), b))
+            .collect();
+        let base = map
+            .joints
+            .iter()
+            .map(|j| {
+                j.mpfb
+                    .first()
+                    .and_then(|m| by_name.get(m.as_str()))
+                    .map_or([0.0; 3], |b| [b.world[12], b.world[13], b.world[14]])
+            })
+            .collect();
+        Self { base, regions }
+    }
+
+    /// Each joint's rest position on a morphed body: its position on the
+    /// skeleton's own body (`skeleton.points`), moved as its region moved
+    /// from there to `skin_positions` (both grounded, in metres).
+    pub fn refit(&self, skin_positions: &[f32], points: &[f32]) -> Vec<[f32; 3]> {
+        self.base
+            .iter()
+            .zip(&self.regions)
+            .map(|(base, region)| {
+                let mut moved = *base;
+                for &(v, w) in region {
+                    let o = v as usize * 3;
+                    for a in 0..3 {
+                        moved[a] += w * (skin_positions[o + a] - points[o + a]);
+                    }
+                }
+                moved
+            })
+            .collect()
     }
 }

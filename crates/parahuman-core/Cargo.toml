@@ -3,12 +3,25 @@ name = "parahuman-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust runtime parametric humanoid builder, Mixamo-22 skinning, portrait blendshapes, and canonical-UV face compositor."
+repository.workspace = true
+description = "Pure-Rust runtime parametric humanoid builder, Mixamo-22 skinning, portrait blendshapes, wardrobe fitter, and canonical-UV face compositor."
+
+[features]
+default = ["fs"]
+# Filesystem convenience wrappers (`from_file`, `ParahumanBundle::open_dir`).
+fs = []
+# SHA-256 manifest verification helper for CLI / authoring tools.
+verify = ["fs", "dep:sha2"]
+# In-memory synthetic 22-joint bundle for unit and integration tests.
+synthetic = []
 
 [dependencies]
 flate2.workspace = true
-image.workspace = true
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
+sha2 = { workspace = true, optional = true }
+
+[[test]]
+name = "synthetic"
+required-features = ["synthetic"]

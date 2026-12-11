@@ -1,0 +1,1206 @@
+//! Wardrobe pieces fitted to a body: boots, pauldrons, bracers, a belt, a
+//! helmet, hair, or a 3D beard.
+//!
+//! Each piece is reshaped on the body's MPFB2 rest (boots meet rings sampled
+//! on the leg at the ankle and cuff, bracers fit rings sampled on the forearm,
+//! belts hug the measured waist band, beards anchor to face landmarks and carry
+//! jaw-follow morph targets, the rest fill boxes about their joint) and then
+//! rides its joint rigidly. Boots blend smoothly from the foot to the shin over
+//! the ankle so the toe follows the foot.
+
+use serde_json::Value;
+
+use crate::catalogs::{WardrobeFitSpec, WardrobeIndexEntry};
+use crate::error::{Error, Result};
+use crate::expressions::{
+    build_beard_morph_deltas_from_anchors, measure_face_anchors, FaceAnchors, MorphTargetDeltas,
+};
+use crate::face_compose::parse_hex_rgb_opt;
+use crate::morph::{compute_smooth_normals, FaceLandmarks};
+
+/// Asset Studio fits wardrobe to a 1.68 m body and scales by height.
+const REFERENCE_HEIGHT_M: f32 = 1.68;
+/// The boot's long axis turns this far outward, as a relaxed foot does.
+const BOOT_TOE_OUT_DEG: f32 = 8.8;
+/// The skin below a boot's cuff, less this much, is hidden under it.
+const BOOT_SKIN_OVERLAP_M: f32 = 0.025;
+/// Boots blend from the foot to the shin over this height above the ankle.
+const BOOT_ANKLE_BLEND_M: f32 = 0.08;
+
+/// A piece's surface, as its GLB's first material describes it.
+#[derive(Debug, Clone)]
+pub struct PieceMaterial {
+    /// Linear RGBA.
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub double_sided: bool,
+    pub texture: Option<PieceTexture>,
+}
+
+/// The base-colour image of a piece, as stored in its GLB.
+#[derive(Debug, Clone)]
+pub struct PieceTexture {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    /// The GLB samples it with nearest magnification.
+    pub nearest: bool,
+}
+
+/// A wardrobe piece read from its GLB, in the piece's own frame.
+#[derive(Debug, Clone)]
+pub struct WardrobePiece {
+    pub slot: String,
+    pub id: String,
+    pub fit: WardrobeFitSpec,
+    pub positions: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub material: PieceMaterial,
+}
+
+impl WardrobePiece {
+    /// Reads the piece `entry` names from its GLB bytes: every mesh node with
+    /// its scene world transform applied, merged, with the first primitive's
+    /// material.
+    pub fn read(entry: &WardrobeIndexEntry, glb: &[u8]) -> Result<Self> {
+        let path = || format!("wardrobe/{}", entry.file);
+        let fail = |message: &str| Error::Glb {
+            path: path(),
+            message: message.to_owned(),
+        };
+        let (json, bin) = glb_chunks(glb).ok_or_else(|| fail("not a GLB"))?;
+        let doc: Value = serde_json::from_slice(json)?;
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        let mut material = None;
+
+        let nodes = doc["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let world_transforms = compute_node_world_transforms(&doc, nodes);
+
+        for (node_idx, node) in nodes.iter().enumerate() {
+            let Some(mesh) = node["mesh"].as_u64() else {
+                continue;
+            };
+            let world = world_transforms[node_idx];
+            let flipped = mat4_det3(&world) < 0.0;
+            for primitive in doc["meshes"][mesh as usize]["primitives"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let mode = primitive["mode"].as_u64().unwrap_or(4);
+                if !matches!(mode, 4..=6) {
+                    continue;
+                }
+                let base = positions.len() as u32;
+                let p = read_accessor_f32(&doc, bin, &primitive["attributes"]["POSITION"])
+                    .ok_or_else(|| fail("a primitive has no readable POSITION"))?;
+                let count = p.len() / 3;
+                let t = read_accessor_f32(&doc, bin, &primitive["attributes"]["TEXCOORD_0"])
+                    .unwrap_or_else(|| vec![0.0; count * 2]);
+                if t.len() != count * 2 {
+                    return Err(fail("TEXCOORD_0 does not match POSITION"));
+                }
+                for raw_pos in p.as_chunks::<3>().0 {
+                    positions.push(mat4_transform_point(&world, *raw_pos));
+                }
+                uvs.extend(t.as_chunks::<2>().0.iter().copied());
+
+                let raw_indices: Vec<u32> = if primitive["indices"].is_u64() {
+                    read_accessor_u32(&doc, bin, &primitive["indices"])
+                        .ok_or_else(|| fail("primitive indices could not be read"))?
+                } else {
+                    (0..count as u32).collect()
+                };
+                let tri_start = indices.len();
+                match mode {
+                    4 => {
+                        for tri in raw_indices.as_chunks::<3>().0 {
+                            indices.extend([base + tri[0], base + tri[1], base + tri[2]]);
+                        }
+                    }
+                    5 => {
+                        // TRIANGLE_STRIP
+                        for i in 0..raw_indices.len().saturating_sub(2) {
+                            let (a, b, c) =
+                                (raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]);
+                            if i % 2 == 0 {
+                                indices.extend([base + a, base + b, base + c]);
+                            } else {
+                                indices.extend([base + b, base + a, base + c]);
+                            }
+                        }
+                    }
+                    // TRIANGLE_FAN
+                    6 if raw_indices.len() >= 3 => {
+                        let first = raw_indices[0];
+                        for i in 1..raw_indices.len() - 1 {
+                            indices.extend([
+                                base + first,
+                                base + raw_indices[i],
+                                base + raw_indices[i + 1],
+                            ]);
+                        }
+                    }
+                    _ => {}
+                }
+                if flipped {
+                    for tri in indices[tri_start..].as_chunks_mut::<3>().0 {
+                        tri.swap(1, 2);
+                    }
+                }
+                if material.is_none() {
+                    material = Some(read_material(&doc, bin, &primitive["material"]));
+                }
+            }
+        }
+        if indices.is_empty() || indices.iter().any(|&i| i as usize >= positions.len()) {
+            return Err(fail("no triangles"));
+        }
+        Ok(Self {
+            slot: entry.slot.clone(),
+            id: entry.id.clone(),
+            fit: entry.fit.clone().unwrap_or_default(),
+            positions,
+            uvs,
+            indices,
+            material: material.expect("a piece with triangles has a primitive"),
+        })
+    }
+}
+
+/// Which side of the body a paired piece sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Fitted left-forearm frame returned by bracer fitting so long sleeves can
+/// tuck cleanly inside bracer cuffs without clipping.
+#[derive(Debug, Clone, Copy)]
+pub struct BracerFitInfo {
+    pub forearm_center: [f32; 3],
+    pub frame_x: [f32; 3],
+    pub frame_y: [f32; 3],
+    pub frame_z: [f32; 3],
+    pub target_length_m: f32,
+    pub inner_rad_prox_m: f32,
+    pub inner_rad_dist_m: f32,
+}
+
+/// One fitted piece (one side of a pair) in the body's MPFB2 rest, skinned
+/// to the body's joints as the body is.
+#[derive(Debug, Clone)]
+pub struct WornPart {
+    /// The piece's index in the bundle's wardrobe.
+    pub piece: usize,
+    pub side: Option<Side>,
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub joints_4: Vec<[u16; 4]>,
+    pub weights_4: Vec<[f32; 4]>,
+    /// Optional runtime sRGB tint for tintable pieces (e.g. neutral-silver beards).
+    pub tint_srgb: Option<[u8; 3]>,
+    /// Optional facial expression morph targets (`EXPRESSION_NAMES` order) for
+    /// head attachments like 3D beards that follow jaw motion.
+    pub morph_targets: Vec<MorphTargetDeltas>,
+}
+
+/// A body's fitted wardrobe.
+#[derive(Debug, Clone, Default)]
+pub struct Worn {
+    pub parts: Vec<WornPart>,
+    /// Body triangles whose centre is below this height are hidden under
+    /// boots.
+    pub skin_cut_y: Option<f32>,
+    /// Left-forearm frame when bracers are equipped (hook for sleeve tucking).
+    pub bracer_fit: Option<BracerFitInfo>,
+}
+
+/// What the fitter reads of a body in its MPFB2 rest.
+pub struct BodyRest<'a> {
+    /// Skin vertex positions (`skin_verts * 3`), the full-detail surface the
+    /// leg, forearm, waist and face rings are sampled on.
+    pub skin: &'a [f32],
+    pub joint_ids: &'a [String],
+    pub joint_rest: &'a [[f32; 3]],
+    /// Standing height in metres.
+    pub height: f32,
+    /// Optional face landmarks for beard anchoring and jaw morph transfer.
+    pub landmarks: Option<&'a FaceLandmarks>,
+    /// Optional hex color for tintable beard pieces (`facialHairColor` / `style.hairColor`).
+    pub beard_color_hex: Option<&'a str>,
+    /// Whether to generate facial morph target deltas for fitted 3D beards.
+    pub build_expressions: bool,
+    /// Optional outer torso/garment vertices (`verts * 3`) so belts measure
+    /// over a cuirass/tunic layer when present (hook for #11512).
+    pub waist_surface: Option<&'a [f32]>,
+}
+
+impl BodyRest<'_> {
+    fn joint(&self, name: &str) -> Option<(u16, [f32; 3])> {
+        let j = self.joint_ids.iter().position(|id| id == name)?;
+        Some((j as u16, self.joint_rest[j]))
+    }
+
+    fn skin_points(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        self.skin.as_chunks::<3>().0.iter().copied()
+    }
+}
+
+/// Fits `equipped` pieces (indices into `pieces`) to `body`. A helmet
+/// leaves hair off; a slot without the joints it rides is left off.
+pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[usize]) -> Worn {
+    let hs = body.height / REFERENCE_HEIGHT_M;
+    let helmet = equipped.iter().any(|&p| pieces[p].slot == "helmet");
+    let mut worn = Worn::default();
+    for &index in equipped {
+        let piece = &pieces[index];
+        let make_part = |side, mut geometry: Geometry, joint: u16| {
+            geometry.finish();
+            let count = geometry.positions.len();
+            WornPart {
+                piece: index,
+                side,
+                positions: geometry.positions.into_flattened(),
+                normals: geometry.normals,
+                uvs: geometry.uvs.into_flattened(),
+                indices: geometry.indices,
+                joints_4: vec![[joint, 0, 0, 0]; count],
+                weights_4: vec![[1.0, 0.0, 0.0, 0.0]; count],
+                tint_srgb: None,
+                morph_targets: Vec::new(),
+            }
+        };
+        match piece.slot.as_str() {
+            "boots" => {
+                let (Some(foot), Some(shin), Some(right_foot), Some(right_shin)) = (
+                    body.joint("mixamorig:LeftFoot"),
+                    body.joint("mixamorig:LeftLeg"),
+                    body.joint("mixamorig:RightFoot"),
+                    body.joint("mixamorig:RightLeg"),
+                ) else {
+                    continue;
+                };
+                let (left, height) = fit_boot(piece, body, hs, foot.1, shin.1);
+                let right = left.mirrored();
+                worn.skin_cut_y = Some(height - BOOT_SKIN_OVERLAP_M * hs);
+                for (side, geometry, (foot, ankle), shin) in [
+                    (Side::Left, left, foot, shin.0),
+                    (Side::Right, right, right_foot, right_shin.0),
+                ] {
+                    let blend_top = ankle[1] + BOOT_ANKLE_BLEND_M * hs;
+                    let mut part = make_part(Some(side), geometry, foot);
+                    for (v, p) in part.positions.as_chunks::<3>().0.iter().enumerate() {
+                        let w = smoothstep(ankle[1], blend_top, p[1]);
+                        part.joints_4[v] = [foot, shin, 0, 0];
+                        part.weights_4[v] = [1.0 - w, w, 0.0, 0.0];
+                    }
+                    worn.parts.push(part);
+                }
+            }
+            "bracers" => {
+                let (Some(elbow), Some(wrist), Some(right)) = (
+                    body.joint("mixamorig:LeftForeArm"),
+                    body.joint("mixamorig:LeftHand"),
+                    body.joint("mixamorig:RightForeArm"),
+                ) else {
+                    continue;
+                };
+                let (left, info) = fit_bracer(piece, body, hs, elbow.1, wrist.1);
+                let mirrored = left.mirrored();
+                worn.bracer_fit = Some(info);
+                worn.parts.push(make_part(Some(Side::Left), left, elbow.0));
+                worn.parts
+                    .push(make_part(Some(Side::Right), mirrored, right.0));
+            }
+            "pauldrons" => {
+                let (Some(arm), Some(right)) = (
+                    body.joint("mixamorig:LeftArm"),
+                    body.joint("mixamorig:RightArm"),
+                ) else {
+                    continue;
+                };
+                let target = joint_box(arm.1, [-0.095, -0.04, -0.095], [0.105, 0.085, 0.095], hs);
+                let left = fit_box(piece, target, hs);
+                let mirrored = left.mirrored();
+                worn.parts.push(make_part(Some(Side::Left), left, arm.0));
+                worn.parts
+                    .push(make_part(Some(Side::Right), mirrored, right.0));
+            }
+            "belt" => {
+                let Some(hips) = body.joint("mixamorig:Hips") else {
+                    continue;
+                };
+                let target = measure_belt_target_box(body, hips.1, hs);
+                worn.parts
+                    .push(make_part(None, fit_box(piece, target, hs), hips.0));
+            }
+            "helmet" | "hair" => {
+                if piece.slot == "hair" && helmet {
+                    continue;
+                }
+                let Some(head) = body.joint("mixamorig:Head") else {
+                    continue;
+                };
+                let target = if piece.slot == "helmet" {
+                    joint_box(head.1, [-0.105, -0.038, -0.115], [0.105, 0.188, 0.115], hs)
+                } else {
+                    joint_box(head.1, [-0.112, -0.065, -0.125], [0.112, 0.195, 0.110], hs)
+                };
+                worn.parts
+                    .push(make_part(None, fit_box(piece, target, hs), head.0));
+            }
+            "beard" => {
+                let Some(head) = body.joint("mixamorig:Head") else {
+                    continue;
+                };
+                let (target, anchors) = measure_beard_target_box(body, head.1, hs);
+                let mut part = make_part(None, fit_box(piece, target, hs), head.0);
+                if piece.fit.tintable {
+                    part.tint_srgb = body.beard_color_hex.and_then(parse_hex_rgb_opt);
+                }
+                if body.build_expressions {
+                    if let Some(anchors) = anchors {
+                        part.morph_targets =
+                            build_beard_morph_deltas_from_anchors(&part.positions, &anchors);
+                    }
+                }
+                worn.parts.push(part);
+            }
+            _ => {}
+        }
+    }
+    worn
+}
+
+/// Measures the torso waist ring around `hips` on `body.waist_surface` (when
+/// wearing a cuirass/garment) or `body.skin` so belts hug the actual morphed
+/// waist instead of a hardcoded box.
+fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f32; 3], [f32; 3]) {
+    let fallback = joint_box(hips, [-0.18, -0.04, -0.13], [0.18, 0.06, 0.13], hs);
+    let y_lo = fallback.0[1] - 0.015;
+    let y_hi = fallback.1[1] + 0.015;
+    let trunk_max_x = fallback.0[0].abs().max(fallback.1[0].abs()) + 0.045 * hs;
+
+    let sample_surface = |verts: &[f32]| -> Option<([f32; 3], [f32; 3])> {
+        let mut xs = Vec::new();
+        let mut zs = Vec::new();
+        for p in verts.as_chunks::<3>().0 {
+            if p[1] >= y_lo && p[1] <= y_hi && p[0].abs() <= trunk_max_x {
+                xs.push(p[0]);
+                zs.push(p[2]);
+            }
+        }
+        if xs.len() < 12 {
+            return None;
+        }
+        let margin = 0.004 * hs;
+        let min_x = percentile(&mut xs, 0.02)?;
+        let max_x = percentile(&mut xs, 0.98)?;
+        let min_z = percentile(&mut zs, 0.02)?;
+        let max_z = percentile(&mut zs, 0.98)?;
+        Some((
+            [min_x - margin, fallback.0[1], min_z - margin],
+            [max_x + margin, fallback.1[1], max_z + margin],
+        ))
+    };
+
+    body.waist_surface
+        .and_then(sample_surface)
+        .or_else(|| sample_surface(body.skin))
+        .unwrap_or(fallback)
+}
+
+/// Measures chin/jaw/eye/mouth face anchors for 3D beard placement matching
+/// Asset Studio's `attach_helmet.py` / `parahuman-wardrobe.ts`.
+fn measure_beard_target_box(
+    body: &BodyRest<'_>,
+    head: [f32; 3],
+    hs: f32,
+) -> (([f32; 3], [f32; 3]), Option<FaceAnchors>) {
+    let anchors = body.landmarks.map(|lm| measure_face_anchors(body.skin, lm));
+    let (eye_x, eye_y, jaw_y, mouth_z) = match anchors {
+        Some(a) => (a.eye_x, a.eye_y, a.jaw_y, a.mouth_z),
+        None => {
+            let eye_y = head[1] + 0.042 * hs;
+            (0.032 * hs, eye_y, eye_y - 0.115 * hs, head[2] + 0.105 * hs)
+        }
+    };
+    let mut jaw_xs = Vec::new();
+    for p in body.skin_points() {
+        if p[1] >= jaw_y + 0.010 && p[1] <= eye_y - 0.020 && p[2] >= head[2] - 0.025 {
+            jaw_xs.push(p[0].abs());
+        }
+    }
+    let jaw_half_w = if jaw_xs.len() >= 8 {
+        percentile(&mut jaw_xs, 0.98).unwrap_or(eye_x * 2.28)
+    } else {
+        eye_x * 2.28
+    };
+    let bmin = [-jaw_half_w * 1.04, jaw_y - 0.028 * hs, head[2] - 0.008 * hs];
+    let bmax = [jaw_half_w * 1.04, eye_y - 0.018 * hs, mouth_z + 0.015 * hs];
+    ((bmin, bmax), anchors)
+}
+
+/// Smoothly tucks long-sleeve garment vertices inside both fitted forearm
+/// bracers so draped cuffs never clip through (matching `fit_wardrobe.py`).
+pub fn tuck_inside_bracers(positions: &mut [f32], bracer: &BracerFitInfo, height: f32) {
+    let hs = height / REFERENCE_HEIGHT_M;
+    let half_len = 0.5 * bracer.target_length_m;
+    let pad_top = 0.035 * hs;
+    let max_catch_r = 0.14 * hs;
+
+    for is_left in [true, false] {
+        let (ctr, ex, ey, ez) = if is_left {
+            (
+                bracer.forearm_center,
+                bracer.frame_x,
+                bracer.frame_y,
+                bracer.frame_z,
+            )
+        } else {
+            let flip = |v: [f32; 3]| [-v[0], v[1], v[2]];
+            (
+                flip(bracer.forearm_center),
+                flip(bracer.frame_x),
+                flip(bracer.frame_y),
+                flip(bracer.frame_z),
+            )
+        };
+        for p in positions.as_chunks_mut::<3>().0 {
+            if (is_left && p[0] <= 0.12 * hs) || (!is_left && p[0] >= -0.12 * hs) {
+                continue;
+            }
+            let rel = sub(*p, ctr);
+            let ly = dot(rel, ey);
+            let lx = dot(rel, ex);
+            let lz = dot(rel, ez);
+            let rad = lx.hypot(lz);
+            if ly < -half_len - 0.04 * hs || ly > half_len + pad_top || rad >= max_catch_r {
+                continue;
+            }
+            let w_tuck = 1.0 - smoothstep(half_len - 0.020 * hs, half_len + pad_top, ly);
+            let t_rad = smoothstep(-half_len * 0.75, half_len * 0.85, ly);
+            let rad_lim = bracer.inner_rad_dist_m
+                + (bracer.inner_rad_prox_m - bracer.inner_rad_dist_m) * t_rad;
+            let scale = if rad > rad_lim {
+                rad_lim / rad.max(1e-5)
+            } else {
+                1.0
+            };
+            let eff = 1.0 - w_tuck * (1.0 - scale);
+            let new_lx = lx * eff;
+            let new_lz = lz * eff;
+            *p = add(
+                add(ctr, scale3(ex, new_lx)),
+                add(scale3(ey, ly), scale3(ez, new_lz)),
+            );
+        }
+    }
+}
+
+/// Drops the triangles of `indices` whose centre lies below `y`.
+pub fn cut_below(indices: &mut Vec<u32>, positions: &[f32], y: f32) {
+    let height = |i: u32| positions[i as usize * 3 + 1];
+    let mut kept = Vec::with_capacity(indices.len());
+    for tri in indices.as_chunks::<3>().0 {
+        if (height(tri[0]) + height(tri[1]) + height(tri[2])) / 3.0 >= y {
+            kept.extend_from_slice(tri);
+        }
+    }
+    *indices = kept;
+}
+
+/// A piece's triangles while it is being fitted.
+#[derive(Debug, Clone)]
+struct Geometry {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    normals: Vec<f32>,
+}
+
+impl Geometry {
+    /// The piece, turned to the left side when it was authored on the right.
+    fn oriented(piece: &WardrobePiece) -> Self {
+        let mut geometry = Self {
+            positions: piece.positions.clone(),
+            uvs: piece.uvs.clone(),
+            indices: piece.indices.clone(),
+            normals: Vec::new(),
+        };
+        if piece.fit.source_side.as_deref() == Some("R") {
+            geometry = geometry.mirrored();
+        }
+        geometry
+    }
+
+    fn rotate(&mut self, degrees: [f32; 3]) {
+        let rotation = euler_xyz(degrees);
+        for p in &mut self.positions {
+            *p = mat3_mul(&rotation, *p);
+        }
+    }
+
+    /// Reflected across x = 0, with its winding turned back outward.
+    fn mirrored(&self) -> Self {
+        let mut mirrored = self.clone();
+        for p in &mut mirrored.positions {
+            p[0] = -p[0];
+        }
+        for tri in mirrored.indices.as_chunks_mut::<3>().0 {
+            tri.swap(1, 2);
+        }
+        mirrored
+    }
+
+    fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in &self.positions {
+            for a in 0..3 {
+                min[a] = min[a].min(p[a]);
+                max[a] = max[a].max(p[a]);
+            }
+        }
+        (min, max)
+    }
+
+    fn finish(&mut self) {
+        let flat = self.positions.as_flattened();
+        self.normals = compute_smooth_normals(flat, &self.indices);
+    }
+}
+
+/// Asset Studio's `buildFittedBootGeoms` for the left boot.
+fn fit_boot(
+    piece: &WardrobePiece,
+    body: &BodyRest<'_>,
+    hs: f32,
+    ankle: [f32; 3],
+    knee: [f32; 3],
+) -> (Geometry, f32) {
+    let fit = &piece.fit;
+    let mut boot = Geometry::oriented(piece);
+    boot.rotate(fit.rot_deg);
+    let (min, max) = boot.bounds();
+    let extent = sub(max, min);
+    let height = fit.target_height_m.unwrap_or(0.375) * hs;
+    let width = fit.target_width_m.unwrap_or(0.168) * hs;
+    let length = fit.target_length_m.unwrap_or(0.300) * hs;
+    let scale = [
+        width / extent[0].max(1e-4),
+        height / extent[1].max(1e-4),
+        length / extent[2].max(1e-4),
+    ];
+    let (sin, cos) = BOOT_TOE_OUT_DEG.to_radians().sin_cos();
+
+    let mut ankle_band = Centroid::default();
+    let mut cuff_band = Centroid::default();
+    for p in &mut boot.positions {
+        let (x, y, z) = (p[0] * scale[0], (p[1] - min[1]) * scale[1], p[2] * scale[2]);
+        *p = [cos * x + sin * z, y, -sin * x + cos * z];
+        if (0.16 * height..=0.30 * height).contains(&y) {
+            ankle_band.add(p[0], p[2]);
+        }
+        if (0.80 * height..=height).contains(&y) {
+            cuff_band.add(p[0], p[2]);
+        }
+    }
+    let boot_ankle = ankle_band.mean().unwrap_or([0.0, 0.0]);
+    let boot_cuff = cuff_band.mean().unwrap_or(boot_ankle);
+
+    let offset = fit.offset_m.unwrap_or([0.0, 0.0005, 0.0]);
+    let (ox, oy, oz) = (offset[0] * hs, offset[1], offset[2] * hs);
+    let leg_ring = |low: f32, high: f32| {
+        let mut ring = Centroid::default();
+        for p in body.skin_points() {
+            if p[0] > 0.02 && (low..=high).contains(&p[1]) {
+                ring.add(p[0], p[2]);
+            }
+        }
+        ring.mean()
+    };
+    let leg_ankle = leg_ring(0.065 * hs, 0.11 * hs);
+    let leg_cuff = leg_ring(height - 0.03 * hs, height + 0.04 * hs);
+    let target_ankle = match leg_ankle {
+        Some([x, z]) => [x + ox, z + oz],
+        None => [ankle[0] + 0.008 * hs + ox, ankle[2] + 0.005 * hs + oz],
+    };
+    let target_cuff = match leg_cuff {
+        Some([x, z]) => [x + ox, z + oz],
+        None => {
+            let t = ((0.9 * height - ankle[1]) / (knee[1] - ankle[1]).max(1e-4)).clamp(0.0, 1.0);
+            [
+                ankle[0] + t * (knee[0] - ankle[0]) + ox,
+                ankle[2] + t * (knee[2] - ankle[2]) - 0.022 * hs + oz,
+            ]
+        }
+    };
+    let ankle_shift = [
+        target_ankle[0] - boot_ankle[0],
+        target_ankle[1] - boot_ankle[1],
+    ];
+    let cuff_shift = [
+        target_cuff[0] - (boot_cuff[0] + ankle_shift[0]),
+        target_cuff[1] - (boot_cuff[1] + ankle_shift[1]),
+    ];
+    let flare = fit.cuff_flare.unwrap_or(0.14);
+
+    for p in &mut boot.positions {
+        let y = p[1] + oy;
+        let shear = smoothstep(0.18 * height, 0.90 * height, y);
+        let mut x = p[0] + ankle_shift[0] + shear * cuff_shift[0];
+        let mut z = p[2] + ankle_shift[1] + shear * cuff_shift[1];
+        if flare != 0.0 {
+            let cuff = 1.0 + flare * smoothstep(0.54 * height, 0.96 * height, y);
+            let axis_x = target_ankle[0] + shear * (target_cuff[0] - target_ankle[0]);
+            let axis_z = target_ankle[1] + shear * (target_cuff[1] - target_ankle[1]);
+            x = axis_x + (x - axis_x) * cuff;
+            z = axis_z + (z - axis_z) * cuff;
+        }
+        *p = [x, y, z];
+    }
+    (boot, height)
+}
+
+/// Asset Studio's `buildFittedBracerGeoms` for the left bracer.
+fn fit_bracer(
+    piece: &WardrobePiece,
+    body: &BodyRest<'_>,
+    hs: f32,
+    elbow: [f32; 3],
+    wrist: [f32; 3],
+) -> (Geometry, BracerFitInfo) {
+    let fit = &piece.fit;
+    let mut bracer = Geometry::oriented(piece);
+    bracer.rotate(fit.rot_deg);
+    let (min, max) = bracer.bounds();
+    let tall = (max[1] - min[1]).max(1e-4);
+    let mid = 0.5 * (min[1] + max[1]);
+
+    // Normalized to unit height, then centred on the tube's own axis.
+    let mut low = Centroid::default();
+    let mut high = Centroid::default();
+    for p in &mut bracer.positions {
+        *p = [p[0] / tall, (p[1] - mid) / tall, p[2] / tall];
+        if (-0.44..=-0.14).contains(&p[1]) {
+            low.add(p[0], p[2]);
+        }
+        if (0.06..=0.30).contains(&p[1]) {
+            high.add(p[0], p[2]);
+        }
+    }
+    let low = low.mean().unwrap_or([0.0, 0.0]);
+    let high = high.mean().unwrap_or(low);
+    let mut proximal_radii = Vec::new();
+    let mut distal_radii = Vec::new();
+    for p in &mut bracer.positions {
+        let t = smoothstep(-0.32, 0.22, p[1]);
+        p[0] -= low[0] + t * (high[0] - low[0]);
+        p[2] -= low[1] + t * (high[1] - low[1]);
+        let r = p[0].hypot(p[2]);
+        if (-0.44..=-0.14).contains(&p[1]) {
+            distal_radii.push(r);
+        }
+        if (0.06..=0.30).contains(&p[1]) {
+            proximal_radii.push(r);
+        }
+    }
+    let bracer_proximal = percentile(&mut proximal_radii, 0.75).unwrap_or(0.28);
+    let bracer_distal = percentile(&mut distal_radii, 0.75).unwrap_or(bracer_proximal);
+
+    let forearm = sample_forearm(body, elbow, wrist);
+    let ey = normalize(sub(forearm.proximal, forearm.distal));
+    let hint = [0.85, 0.45, 0.25];
+    let ez = normalize(sub(hint, scale3(ey, dot(hint, ey))));
+    let ex = normalize(cross(ey, ez));
+
+    let bone = length3(sub(wrist, elbow));
+    let scale_mult = fit.scale_mult.unwrap_or([1.0; 3]);
+    let long = fit.target_length_m.unwrap_or((0.185 * hs).min(bone * 0.68));
+    let clearance = fit.radial_clearance_m.unwrap_or(0.008) * hs;
+    let radial = ((forearm.proximal_radius + clearance) / bracer_proximal.max(1e-4))
+        .max((forearm.distal_radius + clearance) / bracer_distal.max(1e-4));
+    let centre = scale3(add(forearm.proximal, forearm.distal), 0.5);
+    let offset = scale3(fit.offset_m.unwrap_or([0.0; 3]), hs);
+    let mut fin_prox = Vec::new();
+    let mut fin_dist = Vec::new();
+    for p in &mut bracer.positions {
+        let (x, y, z) = (
+            p[0] * radial * scale_mult[0],
+            p[1] * long * scale_mult[1],
+            p[2] * radial * scale_mult[2],
+        );
+        let r = x.hypot(z);
+        if (0.06 * long..=0.30 * long).contains(&y) {
+            fin_prox.push(r);
+        } else if (-0.44 * long..=-0.14 * long).contains(&y) {
+            fin_dist.push(r);
+        }
+        *p = add(
+            add(
+                add(scale3(ex, x), scale3(ey, y)),
+                add(scale3(ez, z), centre),
+            ),
+            offset,
+        );
+    }
+    let fin_r_prox = percentile(&mut fin_prox, 0.75).unwrap_or(forearm.proximal_radius);
+    let fin_r_dist = percentile(&mut fin_dist, 0.75).unwrap_or(forearm.distal_radius);
+    let info = BracerFitInfo {
+        forearm_center: centre,
+        frame_x: ex,
+        frame_y: ey,
+        frame_z: ez,
+        target_length_m: long,
+        inner_rad_prox_m: fin_r_prox * 0.78,
+        inner_rad_dist_m: fin_r_dist * 0.74,
+    };
+    (bracer, info)
+}
+
+struct Forearm {
+    proximal: [f32; 3],
+    distal: [f32; 3],
+    proximal_radius: f32,
+    distal_radius: f32,
+}
+
+fn sample_forearm(body: &BodyRest<'_>, elbow: [f32; 3], wrist: [f32; 3]) -> Forearm {
+    let bone = sub(wrist, elbow);
+    let bone_length = length3(bone).max(1e-5);
+    let axis = scale3(bone, 1.0 / bone_length);
+    let mut proximal = Vec::new();
+    let mut distal = Vec::new();
+    for p in body.skin_points() {
+        if p[0] < 0.05 {
+            continue;
+        }
+        let rel = sub(p, elbow);
+        let along = dot(rel, axis);
+        let t = along / bone_length;
+        if !(0.22..=0.90).contains(&t) {
+            continue;
+        }
+        let radius = length3(sub(rel, scale3(axis, along)));
+        if t <= 0.42 && radius < 0.085 {
+            proximal.push(p);
+        } else if t >= 0.72 && radius < 0.075 {
+            distal.push(p);
+        }
+    }
+    let ring = |points: &[[f32; 3]]| {
+        if points.len() < 8 {
+            return None;
+        }
+        let centre = scale3(
+            points.iter().fold([0.0; 3], |sum, &p| add(sum, p)),
+            1.0 / points.len() as f32,
+        );
+        let mut radii: Vec<f32> = points
+            .iter()
+            .map(|&p| {
+                let rel = sub(p, centre);
+                length3(sub(rel, scale3(axis, dot(rel, axis))))
+            })
+            .collect();
+        Some((centre, percentile(&mut radii, 0.9)?))
+    };
+    let (proximal, proximal_radius) =
+        ring(&proximal).unwrap_or((add(elbow, scale3(bone, 0.28)), 0.056));
+    let (distal, distal_radius) = ring(&distal).unwrap_or((add(elbow, scale3(bone, 0.82)), 0.039));
+    Forearm {
+        proximal,
+        distal,
+        proximal_radius,
+        distal_radius,
+    }
+}
+
+/// Asset Studio's `buildFittedBoxGeoms`: the piece centred, rotated, scaled
+/// to fill `target` (times its fit's scale), and moved onto it.
+fn fit_box(piece: &WardrobePiece, target: ([f32; 3], [f32; 3]), hs: f32) -> Geometry {
+    let fit = &piece.fit;
+    let mut geometry = Geometry::oriented(piece);
+    let (min, max) = geometry.bounds();
+    let centre = scale3(add(min, max), 0.5);
+    for p in &mut geometry.positions {
+        *p = sub(*p, centre);
+    }
+    geometry.rotate(fit.rot_deg);
+    let (min, max) = geometry.bounds();
+    let extent = sub(max, min);
+    let target_extent = sub(target.1, target.0);
+    let scale_mult = fit.scale_mult.unwrap_or([1.05; 3]);
+    let scale: [f32; 3] =
+        std::array::from_fn(|a| target_extent[a] * scale_mult[a] / extent[a].max(1e-4));
+    for p in &mut geometry.positions {
+        *p = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
+    }
+    let (min, max) = geometry.bounds();
+    let shift = add(
+        sub(
+            scale3(add(target.0, target.1), 0.5),
+            scale3(add(min, max), 0.5),
+        ),
+        scale3(fit.offset_m.unwrap_or([0.0; 3]), hs),
+    );
+    for p in &mut geometry.positions {
+        *p = add(*p, shift);
+    }
+    geometry
+}
+
+fn joint_box(joint: [f32; 3], low: [f32; 3], high: [f32; 3], hs: f32) -> ([f32; 3], [f32; 3]) {
+    (add(joint, scale3(low, hs)), add(joint, scale3(high, hs)))
+}
+
+#[derive(Default)]
+struct Centroid {
+    sum: [f32; 2],
+    count: usize,
+}
+
+impl Centroid {
+    fn add(&mut self, x: f32, z: f32) {
+        self.sum[0] += x;
+        self.sum[1] += z;
+        self.count += 1;
+    }
+
+    fn mean(&self) -> Option<[f32; 2]> {
+        (self.count >= 6).then(|| {
+            [
+                self.sum[0] / self.count as f32,
+                self.sum[1] / self.count as f32,
+            ]
+        })
+    }
+}
+
+fn percentile(values: &mut [f32], fraction: f32) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    let at = ((values.len() as f32 * fraction) as usize).min(values.len() - 1);
+    Some(values[at])
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// three.js `Euler(x, y, z, 'XYZ')` as a rotation matrix (rows).
+fn euler_xyz(degrees: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sx, cx) = degrees[0].to_radians().sin_cos();
+    let (sy, cy) = degrees[1].to_radians().sin_cos();
+    let (sz, cz) = degrees[2].to_radians().sin_cos();
+    [
+        [cy * cz, -cy * sz, sy],
+        [cx * sz + sx * cz * sy, cx * cz - sx * sz * sy, -sx * cy],
+        [sx * sz - cx * cz * sy, sx * cz + cx * sz * sy, cx * cy],
+    ]
+}
+
+fn mat3_mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| dot(m[r], v))
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length3(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
+}
+
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let length = length3(a);
+    if length > 1e-8 {
+        scale3(a, 1.0 / length)
+    } else {
+        a
+    }
+}
+
+/// Column-major 4x4 identity matrix.
+const MAT4_IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0,
+];
+
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+fn mat4_det3(m: &[f32; 16]) -> f32 {
+    let c0 = [m[0], m[1], m[2]];
+    let c1 = [m[4], m[5], m[6]];
+    let c2 = [m[8], m[9], m[10]];
+    dot(c0, cross(c1, c2))
+}
+
+fn node_local_matrix(node: &Value) -> [f32; 16] {
+    if let Some(arr) = node["matrix"].as_array().filter(|a| a.len() == 16) {
+        return std::array::from_fn(|i| arr[i].as_f64().unwrap_or(0.0) as f32);
+    }
+    let t: [f32; 3] = node["translation"]
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .map_or([0.0; 3], |a| {
+            std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.0) as f32)
+        });
+    let r: [f32; 4] = node["rotation"]
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .map_or([0.0, 0.0, 0.0, 1.0], |a| {
+            std::array::from_fn(|i| a[i].as_f64().unwrap_or(if i == 3 { 1.0 } else { 0.0 }) as f32)
+        });
+    let s: [f32; 3] = node["scale"]
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .map_or([1.0; 3], |a| {
+            std::array::from_fn(|i| a[i].as_f64().unwrap_or(1.0) as f32)
+        });
+    let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]).sqrt();
+    let (x, y, z, w) = if len > 1e-12 {
+        (r[0] / len, r[1] / len, r[2] / len, r[3] / len)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        (1.0 - 2.0 * (yy + zz)) * s[0],
+        (2.0 * (xy + wz)) * s[0],
+        (2.0 * (xz - wy)) * s[0],
+        0.0,
+        (2.0 * (xy - wz)) * s[1],
+        (1.0 - 2.0 * (xx + zz)) * s[1],
+        (2.0 * (yz + wx)) * s[1],
+        0.0,
+        (2.0 * (xz + wy)) * s[2],
+        (2.0 * (yz - wx)) * s[2],
+        (1.0 - 2.0 * (xx + yy)) * s[2],
+        0.0,
+        t[0],
+        t[1],
+        t[2],
+        1.0,
+    ]
+}
+
+fn compute_node_world_transforms(doc: &Value, nodes: &[Value]) -> Vec<[f32; 16]> {
+    let n = nodes.len();
+    let locals: Vec<[f32; 16]> = nodes.iter().map(node_local_matrix).collect();
+    let mut parents = vec![None; n];
+    for (p, node) in nodes.iter().enumerate() {
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                if let Some(c) = child.as_u64().map(|v| v as usize) {
+                    if c < n {
+                        parents[c] = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut worlds = vec![MAT4_IDENTITY; n];
+    let mut computed = vec![false; n];
+    let _ = doc;
+    for idx in 0..n {
+        if computed[idx] {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some(idx);
+        let mut guard = 0;
+        while let Some(c) = cur {
+            if computed[c] || guard > n {
+                break;
+            }
+            chain.push(c);
+            cur = parents[c];
+            guard += 1;
+        }
+        let mut acc = cur.map_or(MAT4_IDENTITY, |p| worlds[p]);
+        for &c in chain.iter().rev() {
+            acc = mat4_mul(&acc, &locals[c]);
+            worlds[c] = acc;
+            computed[c] = true;
+        }
+    }
+    worlds
+}
+
+/// The JSON and BIN chunks of a GLB.
+fn glb_chunks(glb: &[u8]) -> Option<(&[u8], &[u8])> {
+    let word = |at: usize| Some(u32::from_le_bytes(glb.get(at..at + 4)?.try_into().ok()?));
+    if glb.get(0..4)? != b"glTF" {
+        return None;
+    }
+    let json_length = word(12)? as usize;
+    let json = glb.get(20..20 + json_length)?;
+    let bin_at = 20 + json_length;
+    let bin = match word(bin_at) {
+        Some(length) => glb.get(bin_at + 8..bin_at + 8 + length as usize)?,
+        None => &[],
+    };
+    Some((json, bin))
+}
+
+/// Reads a `VEC2`/`VEC3`/`SCALAR` float accessor (positions, UVs).
+fn read_accessor_f32(doc: &Value, bin: &[u8], accessor: &Value) -> Option<Vec<f32>> {
+    let accessor = &doc["accessors"][accessor.as_u64()? as usize];
+    let view = &doc["bufferViews"][accessor["bufferView"].as_u64()? as usize];
+    let components = match accessor["type"].as_str()? {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        _ => return None,
+    };
+    let kind = accessor["componentType"].as_u64()?;
+    let size = match kind {
+        5121 => 1,
+        5123 => 2,
+        5125 | 5126 => 4,
+        _ => return None,
+    };
+    let count = accessor["count"].as_u64()? as usize;
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize
+        + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let stride = view["byteStride"]
+        .as_u64()
+        .map_or(components * size, |s| s as usize);
+    let mut out = Vec::with_capacity(count * components);
+    for i in 0..count {
+        for c in 0..components {
+            let at = start + i * stride + c * size;
+            let bytes = bin.get(at..at + size)?;
+            out.push(match kind {
+                5121 => f32::from(bytes[0]),
+                5123 => f32::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                5125 => u32::from_le_bytes(bytes.try_into().ok()?) as f32,
+                _ => f32::from_le_bytes(bytes.try_into().ok()?),
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Reads an integer `SCALAR` index accessor natively (`u8`/`u16`/`u32`) without `f32` precision loss.
+fn read_accessor_u32(doc: &Value, bin: &[u8], accessor: &Value) -> Option<Vec<u32>> {
+    let accessor = &doc["accessors"][accessor.as_u64()? as usize];
+    if accessor["type"].as_str()? != "SCALAR" {
+        return None;
+    }
+    let view = &doc["bufferViews"][accessor["bufferView"].as_u64()? as usize];
+    let kind = accessor["componentType"].as_u64()?;
+    let size = match kind {
+        5121 => 1,
+        5123 => 2,
+        5125 => 4,
+        _ => return None,
+    };
+    let count = accessor["count"].as_u64()? as usize;
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize
+        + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let stride = view["byteStride"].as_u64().map_or(size, |s| s as usize);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = start + i * stride;
+        let bytes = bin.get(at..at + size)?;
+        out.push(match kind {
+            5121 => u32::from(bytes[0]),
+            5123 => u32::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+            5125 => u32::from_le_bytes(bytes.try_into().ok()?),
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn read_material(doc: &Value, bin: &[u8], material: &Value) -> PieceMaterial {
+    let material = material
+        .as_u64()
+        .map_or(&Value::Null, |m| &doc["materials"][m as usize]);
+    let pbr = &material["pbrMetallicRoughness"];
+    let factor = |value: &Value, default: f32| value.as_f64().map_or(default, |v| v as f32);
+    let base_color = pbr["baseColorFactor"]
+        .as_array()
+        .filter(|c| c.len() == 4)
+        .map_or([1.0; 4], |c| std::array::from_fn(|i| factor(&c[i], 1.0)));
+    let texture = pbr["baseColorTexture"]["index"].as_u64().and_then(|t| {
+        let texture = &doc["textures"][t as usize];
+        let source = texture["extensions"]["EXT_texture_webp"]["source"]
+            .as_u64()
+            .or_else(|| texture["source"].as_u64())?;
+        let image = &doc["images"][source as usize];
+        let view = &doc["bufferViews"][image["bufferView"].as_u64()? as usize];
+        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let length = view["byteLength"].as_u64()? as usize;
+        let nearest = texture["sampler"]
+            .as_u64()
+            .is_some_and(|s| doc["samplers"][s as usize]["magFilter"].as_u64() == Some(9728));
+        Some(PieceTexture {
+            bytes: bin.get(start..start + length)?.to_vec(),
+            mime_type: image["mimeType"].as_str().unwrap_or("image/png").to_owned(),
+            nearest,
+        })
+    });
+    PieceMaterial {
+        base_color,
+        metallic: factor(&pbr["metallicFactor"], 1.0),
+        roughness: factor(&pbr["roughnessFactor"], 1.0),
+        double_sided: material["doubleSided"].as_bool().unwrap_or(false),
+        texture,
+    }
+}

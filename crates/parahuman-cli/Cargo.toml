@@ -3,6 +3,7 @@ name = "parahuman-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "CLI for verifying parahuman-data/1 bundles, generating seeded NPC DNA recipes, and benchmarking runtime assembly."
 
 [[bin]]
@@ -10,5 +11,5 @@ name = "parahuman"
 path = "src/main.rs"
 
 [dependencies]
-parahuman-core = { path = "../parahuman-core" }
+parahuman-core = { path = "../parahuman-core", features = ["fs", "verify"] }
 serde_json.workspace = true

@@ -1,0 +1,312 @@
+//! A tiny synthetic `parahuman-data/1` bundle built in code, for tests here
+//! and in the crates that admit its bodies: a 22-joint stick figure in an
+//! A-pose with one skin vertex per joint, and a wardrobe of boxes (boots, a
+//! helmet and hair) with a 2x2 texture. No character data is committed.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use serde_json::json;
+
+use crate::TargetJoint;
+
+/// Mixamo-22 joints: name, parent, and A-pose position (metres, +Y up,
+/// facing +Z). The arms hang 45 degrees below horizontal.
+pub const JOINTS: [(&str, Option<usize>, [f32; 3]); 22] = [
+    ("Hips", None, [0.0, 0.95, 0.0]),
+    ("Spine", Some(0), [0.0, 1.05, 0.0]),
+    ("Spine1", Some(1), [0.0, 1.15, 0.0]),
+    ("Spine2", Some(2), [0.0, 1.30, 0.0]),
+    ("Neck", Some(3), [0.0, 1.45, 0.0]),
+    ("Head", Some(4), [0.0, 1.55, 0.0]),
+    ("LeftShoulder", Some(3), [0.05, 1.40, 0.0]),
+    ("LeftArm", Some(6), [0.18, 1.40, 0.0]),
+    ("LeftForeArm", Some(7), [0.38, 1.20, 0.0]),
+    ("LeftHand", Some(8), [0.56, 1.02, 0.0]),
+    ("RightShoulder", Some(3), [-0.05, 1.40, 0.0]),
+    ("RightArm", Some(10), [-0.18, 1.40, 0.0]),
+    ("RightForeArm", Some(11), [-0.38, 1.20, 0.0]),
+    ("RightHand", Some(12), [-0.56, 1.02, 0.0]),
+    ("LeftUpLeg", Some(0), [0.09, 0.92, 0.0]),
+    ("LeftLeg", Some(14), [0.10, 0.50, 0.0]),
+    ("LeftFoot", Some(15), [0.10, 0.08, 0.0]),
+    ("LeftToeBase", Some(16), [0.10, 0.02, 0.12]),
+    ("RightUpLeg", Some(0), [-0.09, 0.92, 0.0]),
+    ("RightLeg", Some(18), [-0.10, 0.50, 0.0]),
+    ("RightFoot", Some(19), [-0.10, 0.08, 0.0]),
+    ("RightToeBase", Some(20), [-0.10, 0.02, 0.12]),
+];
+
+pub fn mixamo(name: &str) -> String {
+    format!("mixamorig:{name}")
+}
+
+/// One `.aspack` v1 container: chunks are concatenated, zlib-compressed.
+fn aspack(meta: serde_json::Value, chunks: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut refs = serde_json::Map::new();
+    for (name, bytes) in chunks {
+        refs.insert(
+            (*name).to_owned(),
+            json!({ "offset": raw.len(), "length": bytes.len() }),
+        );
+        raw.extend_from_slice(bytes);
+    }
+    let header = serde_json::to_vec(&json!({
+        "schema": "aspack/1",
+        "rawBytes": raw.len(),
+        "chunks": refs,
+        "meta": meta,
+    }))
+    .unwrap();
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&raw).unwrap();
+    let payload = encoder.finish().unwrap();
+    let mut out = b"ASPK".to_vec();
+    out.extend_from_slice(&[1, 0, 0, 0]);
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn f32s(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+    values.into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+fn u16s(values: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    values.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
+    let n = JOINTS.len();
+    // Each skin vertex sits just in front of its joint; the triangles join
+    // each joint to its parent and back a little.
+    let base: Vec<f32> = JOINTS
+        .iter()
+        .flat_map(|(_, _, p)| [p[0], p[1], p[2] + 0.02])
+        .collect();
+    let mut tri = Vec::new();
+    for (j, (_, parent, _)) in JOINTS.iter().enumerate() {
+        if let Some(p) = parent {
+            tri.extend([*p as u16, j as u16, ((j + 1) % n) as u16]);
+        }
+    }
+    let base_bytes = f32s(base.iter().copied());
+    let mesh = aspack(
+        json!({
+            "skinVerts": n,
+            "renderVerts": n,
+            "triangles": tri.len() / 3,
+            "eyeL": { "center": [0.03, 1.6, 0.08], "radius": 0.012, "anchors": [5], "offset": [0.03, 0.05, 0.06] },
+            "eyeR": { "center": [-0.03, 1.6, 0.08], "radius": 0.012, "anchors": [5], "offset": [-0.03, 0.05, 0.06] },
+            "landmarks": {},
+        }),
+        &[
+            ("base", base_bytes),
+            ("uvMap", u16s(0..n as u16)),
+            ("uv", f32s((0..n).flat_map(|i| [i as f32 / n as f32, 0.5]))),
+            ("tri", u16s(tri.iter().copied())),
+            ("skinTri", u16s(tri.iter().copied())),
+            ("regions", vec![0u8; n]),
+        ],
+    );
+    let bones: Vec<_> = JOINTS
+        .iter()
+        .enumerate()
+        .map(|(j, (_, parent, p))| {
+            json!({
+                "name": format!("mpfb{j}"),
+                "parent": parent.map_or(-1, |p| p as i32),
+                "kind": "deform",
+                "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, p[0],p[1],p[2],1],
+            })
+        })
+        .collect();
+    let skeleton = aspack(
+        json!({ "bones": bones, "k": 1 }),
+        &[
+            ("idx", (0..n as u8).collect()),
+            ("w", u16s(std::iter::repeat_n(u16::MAX, n))),
+            ("points", f32s(base.iter().copied())),
+        ],
+    );
+    let empty_targets = aspack(
+        json!({ "unit": 0.001, "targets": [] }),
+        &[("idx", Vec::new()), ("d", Vec::new())],
+    );
+    let bone_map = json!({
+        "schema": "parahuman-bone-map/1",
+        "sourceProfile": "synthetic",
+        "targetProfile": "mixamo-22",
+        "maxWeightsPerVertex": 4,
+        "joints": JOINTS.iter().enumerate().map(|(j, (name, parent, _))| json!({
+            "index": j,
+            "id": mixamo(name),
+            "parent": parent.map(|p| mixamo(JOINTS[p].0)),
+            "mpfb": [format!("mpfb{j}")],
+        })).collect::<Vec<_>>(),
+        "expressions": [],
+        "eyeLookLimitsDeg": { "yawMin": -26.0, "yawMax": 26.0, "pitchMin": -16.0, "pitchMax": 16.0 },
+    });
+    let wardrobe = json!({
+        "schema": "parahuman-wardrobe-index/1",
+        "pieces": WARDROBE.iter().map(|(slot, id)| json!({
+            "id": id,
+            "slot": slot,
+            "label": id,
+            "file": format!("{slot}/{id}.glb"),
+            "meta": null,
+            "mirror": *slot == "boots",
+            "fit": match *slot {
+                "boots" => json!({ "sourceSide": "R" }),
+                "beard" => json!({ "tintable": true }),
+                _ => json!({}),
+            },
+        })).collect::<Vec<_>>(),
+    });
+    let manifest = json!({
+        "schema": "parahuman-data/1",
+        "exportedAt": "2026-12-10T00:00:00Z",
+        "boneMap": "bone-map.json",
+        "packsDir": "packs",
+        "wardrobeIndex": "wardrobe/index.json",
+        "totalBytes": 0,
+        "fileCount": 0,
+        "files": [],
+    });
+    [
+        (
+            "manifest.json".to_owned(),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        (
+            "bone-map.json".to_owned(),
+            serde_json::to_vec(&bone_map).unwrap(),
+        ),
+        ("packs/mesh.aspack".to_owned(), mesh),
+        ("packs/skeleton.aspack".to_owned(), skeleton),
+        (
+            "packs/targets-macro.aspack".to_owned(),
+            empty_targets.clone(),
+        ),
+        ("packs/targets-detail.aspack".to_owned(), empty_targets),
+        (
+            "wardrobe/index.json".to_owned(),
+            serde_json::to_vec(&wardrobe).unwrap(),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        WARDROBE
+            .iter()
+            .map(|(slot, id)| (format!("wardrobe/{slot}/{id}.glb"), box_glb())),
+    )
+    .collect()
+}
+
+/// The synthetic wardrobe: slot and piece id.
+pub const WARDROBE: [(&str, &str); 4] = [
+    ("boots", "box"),
+    ("helmet", "box"),
+    ("hair", "box"),
+    ("beard", "box"),
+];
+
+/// A unit cube centred on the origin, as a piece GLB with a 2x2 nearest RGB
+/// texture (as Asset Studio's pieces carry).
+fn box_glb() -> Vec<u8> {
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    for corner in 0..8u32 {
+        let bit = |b: u32| if corner >> b & 1 == 1 { 0.5f32 } else { -0.5 };
+        positions.extend([bit(0), bit(1), bit(2)]);
+        uvs.extend([bit(0) + 0.5, bit(1) + 0.5]);
+    }
+    let indices: [u16; 36] = [
+        0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6,
+        1, 3, 5, 3, 7, 5,
+    ];
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[90u8; 12]).unwrap();
+    }
+    let mut bin = f32s(positions.iter().copied());
+    let uv_at = bin.len();
+    bin.extend(f32s(uvs.iter().copied()));
+    let index_at = bin.len();
+    bin.extend(u16s(indices));
+    let png_at = bin.len();
+    bin.extend(&png);
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let document = json!({
+        "asset": { "version": "2.0" },
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{ "primitives": [{
+            "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+            "indices": 2,
+            "material": 0,
+        }] }],
+        "materials": [{
+            "doubleSided": true,
+            "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 }, "metallicFactor": 0.0 },
+        }],
+        "textures": [{ "source": 0, "sampler": 0 }],
+        "samplers": [{ "magFilter": 9728 }],
+        "images": [{ "bufferView": 3, "mimeType": "image/png" }],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC2" },
+            { "bufferView": 2, "componentType": 5123, "count": 36, "type": "SCALAR" },
+        ],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": uv_at },
+            { "buffer": 0, "byteOffset": uv_at, "byteLength": index_at - uv_at },
+            { "buffer": 0, "byteOffset": index_at, "byteLength": png_at - index_at },
+            { "buffer": 0, "byteOffset": png_at, "byteLength": png.len() },
+        ],
+        "buffers": [{ "byteLength": bin.len() }],
+    });
+    let mut text = serde_json::to_vec(&document).unwrap();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let mut glb = Vec::new();
+    glb.extend(b"glTF");
+    glb.extend(2u32.to_le_bytes());
+    glb.extend(((12 + 8 + text.len() + 8 + bin.len()) as u32).to_le_bytes());
+    glb.extend((text.len() as u32).to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(text);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(bin);
+    glb
+}
+
+/// A rig resting in a T-pose: the arms straight out along ±X, every joint
+/// unrotated.
+pub fn t_pose() -> Vec<TargetJoint> {
+    JOINTS
+        .iter()
+        .map(|(name, _, p)| {
+            let mut t = *p;
+            let arm = |x: f32| x.signum() * (0.18 + (x.abs() - 0.18) * 1.4);
+            if name.contains("ForeArm") || name.contains("Hand") {
+                t = [arm(p[0]), 1.40, 0.0];
+            }
+            TargetJoint {
+                name: mixamo(name),
+                translation: t,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }
+        })
+        .collect()
+}

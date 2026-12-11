@@ -1,10 +1,12 @@
+#[cfg(feature = "fs")]
 use std::path::PathBuf;
 
 use parahuman_core::{
-    generate_npc, AssembleOptions, CharacterRecipe, FacesIndex, GarmentsIndex, Gender, Lod,
-    NpcArchetype, ParahumanBundle, PortraitAnimController, PortraitMood, WardrobeIndex,
-    EXPRESSION_NAMES,
+    generate_npc, CharacterRecipe, FacesIndex, GarmentsIndex, NpcArchetype, PortraitAnimController,
+    PortraitMood, WardrobeIndex,
 };
+#[cfg(feature = "fs")]
+use parahuman_core::{AssembleOptions, Gender, Lod, ParahumanBundle, EXPRESSION_NAMES};
 
 #[test]
 fn portrait_controller_ticks_blinks_talk_and_eye_dart() {
@@ -50,24 +52,35 @@ fn seeded_npc_generator_is_deterministic_and_binary_gendered() {
     assert!(g == 0.0 || g == 1.0, "gender must be strictly binary");
 
     let json = serde_json::to_string(&a).unwrap();
-    assert!(json.len() < 2048, "recipe DNA should stay ~1 KB (got {} bytes)", json.len());
+    assert!(
+        json.len() < 2048,
+        "recipe DNA should stay ~1 KB (got {} bytes)",
+        json.len()
+    );
     let roundtrip: CharacterRecipe = serde_json::from_str(&json).unwrap();
     assert_eq!(roundtrip.schema, "parahuman/1");
 }
 
+#[cfg(feature = "fs")]
 #[test]
 fn bundle_end_to_end_when_present() {
     let dir = std::env::var("PARAHUMAN_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"));
     if !dir.join("manifest.json").exists() {
-        eprintln!("Skipping live bundle integration test (no manifest.json at {})", dir.display());
+        eprintln!(
+            "Skipping live bundle integration test (no manifest.json at {})",
+            dir.display()
+        );
         return;
     }
 
-    let bundle = ParahumanBundle::load(&dir).expect("load bundle");
-    let verified = bundle.verify_checksums().expect("verify sha256s");
-    assert!(verified >= 6);
+    let bundle = ParahumanBundle::open_dir(&dir).expect("load bundle");
+    #[cfg(feature = "verify")]
+    {
+        let verified = bundle.verify_checksums(&dir).expect("verify sha256s");
+        assert!(verified >= 6);
+    }
     assert_eq!(bundle.bone_map.joints.len(), 22);
     assert_eq!(bundle.bone_map.joints[0].id, "mixamorig:Hips");
 
@@ -90,7 +103,10 @@ fn bundle_end_to_end_when_present() {
     assert_eq!(med.skinning.joints_4.len(), bundle.mesh.render_verts);
     for w in &med.skinning.weights_4 {
         let sum = w[0] + w[1] + w[2] + w[3];
-        assert!((sum - 1.0).abs() < 1e-4, "4-weight sum must be 1.0, got {sum}");
+        assert!(
+            (sum - 1.0).abs() < 1e-4,
+            "4-weight sum must be 1.0, got {sum}"
+        );
     }
 
     let expr = med.expressions.as_ref().expect("expressions built");
@@ -98,7 +114,11 @@ fn bundle_end_to_end_when_present() {
     for (i, t) in expr.targets.iter().enumerate() {
         assert_eq!(t.name, EXPRESSION_NAMES[i]);
         let max_d = t.deltas.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        assert!(max_d > 0.002, "expression {} had near-zero displacement ({max_d})", t.name);
+        assert!(
+            max_d > 0.002,
+            "expression {} had near-zero displacement ({max_d})",
+            t.name
+        );
         assert!(t.deltas.iter().all(|v| v.is_finite()));
     }
 
@@ -106,6 +126,36 @@ fn bundle_end_to_end_when_present() {
     assert_eq!(tex.width, 512);
     assert_eq!(tex.height, 512);
     assert_eq!(tex.rgba.len(), 512 * 512 * 4);
+
+    // Exercise facial_hair + 3D beard + belt + bracers against the real bundle when present
+    if let Some(beard) = bundle.wardrobe.by_slot("beard").first() {
+        let mut bearded = generate_npc(
+            99,
+            NpcArchetype::Guard,
+            Some(Gender::Male),
+            &bundle.faces,
+            &bundle.garments,
+            &bundle.wardrobe,
+        );
+        bearded
+            .wardrobe
+            .insert("beard".to_owned(), beard.id.clone());
+        if let Some(fh) = bundle.faces.by_slot("facial_hair").first() {
+            bearded.face_layers.facial_hair = fh.id.clone();
+        }
+        bearded.face_layers.facial_hair_color = "#7a3b1e".to_owned();
+        let built = bundle
+            .assemble(&bearded, AssembleOptions::default())
+            .expect("assemble bearded guard");
+        let beard_part = built
+            .wardrobe
+            .parts
+            .iter()
+            .find(|p| bundle.wardrobe_pieces[p.piece].slot == "beard")
+            .expect("beard part fitted");
+        assert_eq!(beard_part.tint_srgb, Some([0x7a, 0x3b, 0x1e]));
+        assert_eq!(beard_part.morph_targets.len(), 8);
+    }
 
     // Low LOD crowd assembly
     let low = bundle
@@ -119,6 +169,9 @@ fn bundle_end_to_end_when_present() {
         )
         .expect("assemble low");
     assert_eq!(low.body.lod, Lod::Low);
-    assert!(low.body.indices.len() / 3 < 6000, "low LOD should be compact crowd polycount");
+    assert!(
+        low.body.indices.len() / 3 < 6000,
+        "low LOD should be compact crowd polycount"
+    );
     assert_eq!(low.skinning.joints_4.len(), low.body.positions.len() / 3);
 }

@@ -1,8 +1,9 @@
 //! 8 canonical glTF 2.0 facial expression blendshapes (`morphTargets`), deep-throat mouth
-//! interior descriptor, and eye-look clamping matching Asset Studio's Parahuman kernel.
+//! interior descriptor, beard jaw-follow morph targets, and eye-look clamping matching
+//! Asset Studio's Parahuman kernel.
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::morph::FaceLandmarks;
 
@@ -47,6 +48,50 @@ pub struct MouthInteriorSpec {
     pub radius: [f32; 3],
 }
 
+impl MouthInteriorSpec {
+    /// The ellipsoid as a closed triangle list: positions, outward normals
+    /// and indices.
+    pub fn ellipsoid(&self) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+        const RINGS: u32 = 8;
+        const SEGMENTS: u32 = 12;
+        let (c, r) = (self.center_world, self.radius);
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        for ring in 0..=RINGS {
+            let polar = std::f32::consts::PI * ring as f32 / RINGS as f32;
+            for segment in 0..=SEGMENTS {
+                let azimuth = std::f32::consts::TAU * segment as f32 / SEGMENTS as f32;
+                let unit = [
+                    polar.sin() * azimuth.cos(),
+                    polar.cos(),
+                    polar.sin() * azimuth.sin(),
+                ];
+                positions.extend((0..3).map(|a| c[a] + r[a] * unit[a]));
+                // An ellipsoid's normal is the unit sphere's scaled by 1/r.
+                let n = [unit[0] / r[0], unit[1] / r[1], unit[2] / r[2]];
+                let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                normals.extend(n.map(|v| v / length));
+            }
+        }
+        let row = SEGMENTS + 1;
+        let mut indices = Vec::new();
+        for ring in 0..RINGS {
+            for segment in 0..SEGMENTS {
+                let a = ring * row + segment;
+                let b = a + row;
+                // Each pole's ring of triangles is a fan, one per segment.
+                if ring > 0 {
+                    indices.extend([a, a + 1, b]);
+                }
+                if ring + 1 < RINGS {
+                    indices.extend([a + 1, b + 1, b]);
+                }
+            }
+        }
+        (positions, normals, indices)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExpressionRigData {
     pub targets: Vec<MorphTargetDeltas>,
@@ -60,30 +105,35 @@ fn clamp01(v: f32) -> f32 {
 
 #[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let denom = if (e1 - e0).abs() < 1e-6 { 1e-6 } else { e1 - e0 };
+    let denom = if (e1 - e0).abs() < 1e-6 {
+        1e-6
+    } else {
+        e1 - e0
+    };
     let t = clamp01((x - e0) / denom);
     t * t * (3.0 - 2.0 * t)
 }
 
-struct FaceAnchors {
-    eye_l: [f32; 3],
-    eye_r: [f32; 3],
-    r_eye_l: f32,
-    r_eye_r: f32,
-    eye_y: f32,
-    eye_x: f32,
-    eye_z: f32,
-    head_h: f32,
-    jaw_y: f32,
-    mouth_slit_y: f32,
-    mouth_slit_z: f32,
-    mouth_z: f32,
-    mouth_half_w: f32,
-    tmj_y: f32,
-    tmj_z: f32,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FaceAnchors {
+    pub eye_l: [f32; 3],
+    pub eye_r: [f32; 3],
+    pub r_eye_l: f32,
+    pub r_eye_r: f32,
+    pub eye_y: f32,
+    pub eye_x: f32,
+    pub eye_z: f32,
+    pub head_h: f32,
+    pub jaw_y: f32,
+    pub mouth_slit_y: f32,
+    pub mouth_slit_z: f32,
+    pub mouth_z: f32,
+    pub mouth_half_w: f32,
+    pub tmj_y: f32,
+    pub tmj_z: f32,
 }
 
-fn measure_face_anchors(pos: &[f32], lm: &FaceLandmarks) -> FaceAnchors {
+pub(crate) fn measure_face_anchors(pos: &[f32], lm: &FaceLandmarks) -> FaceAnchors {
     let eye_l = lm.eye_l.center;
     let eye_r = lm.eye_r.center;
     let r_eye_l = lm.eye_l.radius.max(0.010);
@@ -98,8 +148,9 @@ fn measure_face_anchors(pos: &[f32], lm: &FaceLandmarks) -> FaceAnchors {
     let y_search_hi = nose_tip_y - 0.012;
     let y_search_lo = (jaw_y + 0.012).max(nose_tip_y - 0.068);
     let mut mid_pts: Vec<(f32, f32)> = Vec::new();
-    for c in pos.chunks_exact(3) {
-        if c[0].abs() < 0.0055 && c[1] >= y_search_lo && c[1] <= y_search_hi && c[2] > eye_z - 0.018 {
+    for c in pos.as_chunks::<3>().0 {
+        if c[0].abs() < 0.0055 && c[1] >= y_search_lo && c[1] <= y_search_hi && c[2] > eye_z - 0.018
+        {
             mid_pts.push((c[1], c[2]));
         }
     }
@@ -125,8 +176,16 @@ fn measure_face_anchors(pos: &[f32], lm: &FaceLandmarks) -> FaceAnchors {
 
     // Front-most surface envelope maxZ(y) valley strictly between upper and lower lip crests
     let mut mouth_slit_y = 0.5 * (upper_y + lower_y);
-    let mut mouth_slit_z = if upper_z.is_finite() { upper_z - 0.009 } else { eye_z + 0.012 };
-    let mut mouth_z = if upper_z.is_finite() { upper_z.max(lower_z) } else { eye_z + 0.022 };
+    let mut mouth_slit_z = if upper_z.is_finite() {
+        upper_z - 0.009
+    } else {
+        eye_z + 0.012
+    };
+    let mut mouth_z = if upper_z.is_finite() {
+        upper_z.max(lower_z)
+    } else {
+        eye_z + 0.022
+    };
     if upper_z.is_finite() && lower_z.is_finite() && upper_y > lower_y + 0.005 {
         let bin_h = 0.0012;
         let mut bins: HashMap<i32, (f32, f32)> = HashMap::new();
@@ -178,11 +237,15 @@ fn measure_face_anchors(pos: &[f32], lm: &FaceLandmarks) -> FaceAnchors {
 
 fn build_blink(pos: &[f32], a: &FaceAnchors, left: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; pos.len()];
-    let (ec, er) = if left { (a.eye_l, a.r_eye_l) } else { (a.eye_r, a.r_eye_r) };
+    let (ec, er) = if left {
+        (a.eye_l, a.r_eye_l)
+    } else {
+        (a.eye_r, a.r_eye_r)
+    };
     let max_ang = 47.0f32.to_radians();
     let safe_r = er * 1.04 + 0.0018;
 
-    for (i, c) in pos.chunks_exact(3).enumerate() {
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let dx = c[0] - ec[0];
         let dy = c[1] - ec[1];
         let dz = c[2] - ec[2];
@@ -237,7 +300,7 @@ fn build_mouth_open(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -> Vec
     let y_floor = a.jaw_y - 0.045;
     let y_slit = a.mouth_slit_y;
 
-    for (i, c) in pos.chunks_exact(3).enumerate() {
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = (c[0], c[1], c[2]);
         if y > y_slit + 0.022 || y < y_floor || z < a.tmj_z - 0.01 || x.abs() > jaw_span_x {
             continue;
@@ -281,8 +344,8 @@ fn build_mouth_open(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -> Vec
         if pucker {
             let lip_band = (1.0 - smoothstep(0.004, 0.024, (y - y_slit).abs()))
                 * smoothstep(a.mouth_z - 0.036, a.mouth_z - 0.010, z);
-            let corner_w =
-                lip_band * (1.0 - smoothstep(a.mouth_half_w * 0.55, a.mouth_half_w * 1.65, x.abs()));
+            let corner_w = lip_band
+                * (1.0 - smoothstep(a.mouth_half_w * 0.55, a.mouth_half_w * 1.65, x.abs()));
             if corner_w > 1e-4 {
                 nx = x * (1.0 - 0.26 * corner_w);
                 nz += 0.0042 * corner_w * (1.0 - smoothstep(0.0, a.mouth_half_w * 1.1, x.abs()));
@@ -302,7 +365,7 @@ fn build_smile_or_frown(pos: &[f32], a: &FaceAnchors, smile: bool) -> Vec<f32> {
     let cy = a.mouth_slit_y;
     let cz = a.mouth_z - 0.012;
 
-    for (i, c) in pos.chunks_exact(3).enumerate() {
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = (c[0], c[1], c[2]);
         if z < a.eye_z - 0.035 || y > a.eye_y - 0.005 || y < a.jaw_y - 0.01 {
             continue;
@@ -346,7 +409,7 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
     let brow_y = a.eye_y + 0.105 * a.head_h;
     let brow_z = a.eye_z + 0.006;
 
-    for (i, c) in pos.chunks_exact(3).enumerate() {
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = (c[0], c[1], c[2]);
         if z < a.eye_z - 0.025 || y < a.eye_y + 0.004 || y > a.eye_y + 0.24 * a.head_h {
             continue;
@@ -356,8 +419,8 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
         if up {
             let bx = (ax - a.eye_x * 0.98) / 0.024;
             let by = (y - brow_y) / 0.015;
-            let w = (-0.5 * (bx * bx + by * by)).exp()
-                * smoothstep(a.eye_z - 0.022, brow_z - 0.005, z);
+            let w =
+                (-0.5 * (bx * bx + by * by)).exp() * smoothstep(a.eye_z - 0.022, brow_z - 0.005, z);
             if w > 1e-4 {
                 out[i * 3 + 1] = 0.0068 * w;
                 out[i * 3 + 2] = 0.0016 * w;
@@ -365,8 +428,8 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
         } else {
             let bx = (ax - a.eye_x * 0.56) / 0.020;
             let by = (y - (brow_y - 0.003)) / 0.014;
-            let w = (-0.5 * (bx * bx + by * by)).exp()
-                * smoothstep(a.eye_z - 0.022, brow_z - 0.005, z);
+            let w =
+                (-0.5 * (bx * bx + by * by)).exp() * smoothstep(a.eye_z - 0.022, brow_z - 0.005, z);
             if w > 1e-4 {
                 out[i * 3] = -sx * 0.0044 * w;
                 out[i * 3 + 1] = -0.0056 * w;
@@ -377,18 +440,177 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
     out
 }
 
+fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -> Vec<f32> {
+    let mut out = vec![0.0f32; pos.len()];
+    let jaw_span_x = a.eye_x * 2.45;
+    let y_slit = a.mouth_slit_y;
+    let m_half_w = a.mouth_half_w.max(0.012);
+    let max_ang = deg.to_radians();
+
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y, z) = (c[0], c[1], c[2]);
+        let ax = x.abs();
+        let x_norm = (ax / m_half_w).clamp(0.0, 1.4);
+        let local_slit = y_slit + 0.0014 * x_norm * x_norm;
+        let below_slit = smoothstep(local_slit + 0.002, local_slit - 0.004, y);
+        let front_mask = smoothstep(a.tmj_z, a.mouth_z - 0.055, z);
+        let lat_falloff = 1.0 - smoothstep(m_half_w * 0.85, jaw_span_x, ax);
+        let jaw_w = below_slit * front_mask * (0.35 + 0.65 * lat_falloff);
+
+        let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
+        if jaw_w > 1e-4 && deg.abs() > 1e-4 {
+            let (sa, ca) = (max_ang * jaw_w).sin_cos();
+            let ry = y - a.tmj_y;
+            let rz = z - a.tmj_z;
+            let ny = a.tmj_y + ry * ca - rz * sa;
+            let nz = a.tmj_z + ry * sa + rz * ca;
+            dy = ny - y;
+            dz = nz - z;
+        }
+
+        let up_must = smoothstep(local_slit - 0.001, local_slit + 0.003, y)
+            * (1.0 - smoothstep(local_slit + 0.008, local_slit + 0.020, y))
+            * (1.0 - smoothstep(m_half_w * 0.55, m_half_w * 1.25, ax));
+        if up_must > 1e-4 {
+            dy += (if pucker { 0.0012 } else { 0.0022 }) * up_must;
+            dz += (if pucker { 0.0028 } else { 0.0008 }) * up_must;
+        }
+
+        if pucker {
+            let ring = (1.0 - smoothstep(0.004, 0.024, (y - local_slit).abs()))
+                * (1.0 - smoothstep(m_half_w * 0.55, m_half_w * 1.3, ax));
+            if ring > 1e-4 {
+                dx += -0.14 * x * ring;
+                dz += 0.0038 * ring;
+            }
+        }
+
+        out[i * 3] = dx;
+        out[i * 3 + 1] = dy;
+        out[i * 3 + 2] = dz;
+    }
+    out
+}
+
+fn build_beard_smile_or_frown(pos: &[f32], a: &FaceAnchors, smile: bool) -> Vec<f32> {
+    let mut out = if smile {
+        vec![0.0f32; pos.len()]
+    } else {
+        build_beard_jaw_delta(pos, a, 2.0, false)
+    };
+    let m_half_w = a.mouth_half_w.max(0.012);
+    let y_slit = a.mouth_slit_y;
+    for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (c[0], c[1]);
+        let ax = x.abs();
+        let sx = if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        let cx = (ax - m_half_w * 0.92) / 0.022;
+        let cy = (y - y_slit) / 0.018;
+        let w = (-0.5 * (cx * cx + cy * cy)).exp();
+        if w > 1e-4 {
+            out[i * 3] += sx * (if smile { 0.003 } else { -0.0012 }) * w;
+            out[i * 3 + 1] += (if smile { 0.0045 } else { -0.004 }) * w;
+            out[i * 3 + 2] += (if smile { -0.0015 } else { 0.001 }) * w;
+        }
+    }
+    out
+}
+
+/// Build the 8 canonical facial morph targets (`EXPRESSION_NAMES` order) for a fitted 3D beard
+/// mesh so jaw-drop (`mouth_open`, `mouth_oh`) and mouth-corner expressions (`mouth_smile`,
+/// `mouth_frown`) move the beard in sync with the character's face during portrait speech.
+pub fn build_beard_morph_deltas(
+    beard_positions: &[f32],
+    body_skin_positions: &[f32],
+    lm: &FaceLandmarks,
+) -> Vec<MorphTargetDeltas> {
+    let a = measure_face_anchors(body_skin_positions, lm);
+    build_beard_morph_deltas_from_anchors(beard_positions, &a)
+}
+
+pub(crate) fn build_beard_morph_deltas_from_anchors(
+    beard_positions: &[f32],
+    a: &FaceAnchors,
+) -> Vec<MorphTargetDeltas> {
+    let zero = || vec![0.0f32; beard_positions.len()];
+    vec![
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[0],
+            deltas: zero(),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[1],
+            deltas: zero(),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[2],
+            deltas: build_beard_jaw_delta(beard_positions, a, 11.8, false),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[3],
+            deltas: build_beard_jaw_delta(beard_positions, a, 8.2, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[4],
+            deltas: build_beard_smile_or_frown(beard_positions, a, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[5],
+            deltas: build_beard_smile_or_frown(beard_positions, a, false),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[6],
+            deltas: zero(),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[7],
+            deltas: zero(),
+        },
+    ]
+}
+
 /// Build all 8 canonical glTF 2.0 facial morph target delta buffers + deep-throat backing spec.
 pub fn build_expression_rig(render_positions: &[f32], lm: &FaceLandmarks) -> ExpressionRigData {
     let a = measure_face_anchors(render_positions, lm);
     let targets = vec![
-        MorphTargetDeltas { name: EXPRESSION_NAMES[0], deltas: build_blink(render_positions, &a, true) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[1], deltas: build_blink(render_positions, &a, false) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[2], deltas: build_mouth_open(render_positions, &a, 11.8, false) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[3], deltas: build_mouth_open(render_positions, &a, 8.2, true) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[4], deltas: build_smile_or_frown(render_positions, &a, true) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[5], deltas: build_smile_or_frown(render_positions, &a, false) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[6], deltas: build_brow(render_positions, &a, true) },
-        MorphTargetDeltas { name: EXPRESSION_NAMES[7], deltas: build_brow(render_positions, &a, false) },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[0],
+            deltas: build_blink(render_positions, &a, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[1],
+            deltas: build_blink(render_positions, &a, false),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[2],
+            deltas: build_mouth_open(render_positions, &a, 11.8, false),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[3],
+            deltas: build_mouth_open(render_positions, &a, 8.2, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[4],
+            deltas: build_smile_or_frown(render_positions, &a, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[5],
+            deltas: build_smile_or_frown(render_positions, &a, false),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[6],
+            deltas: build_brow(render_positions, &a, true),
+        },
+        MorphTargetDeltas {
+            name: EXPRESSION_NAMES[7],
+            deltas: build_brow(render_positions, &a, false),
+        },
     ];
     let rx = a.mouth_half_w * 1.12;
     let ry = a.head_h * 0.068;
