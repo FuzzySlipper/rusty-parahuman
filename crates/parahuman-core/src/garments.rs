@@ -135,6 +135,11 @@ pub fn fit_garments(
     // Precompute morphed skin vertex normals once if any garment needs clearance.
     let skin_indices: Vec<u32> = mesh.skin_tri.iter().map(|&i| u32::from(i)).collect();
     let skin_normals = compute_smooth_normals(skin_positions, &skin_indices);
+    // Tracks the maximum outward offset of already-fitted inner layers
+    // (`bottom`, `top`, `armor`) along each skin vertex's normal so outer
+    // `cloak` shells clear cuirasses and tunics on the shoulders and upper back
+    // without distorting the free-hanging lower skirt.
+    let mut layer_height = vec![0.0f32; skin_positions.len() / 3];
 
     // Process in canonical layering order: bottom -> top -> armor -> cloak.
     for slot in ["bottom", "top", "armor", "cloak"] {
@@ -156,7 +161,23 @@ pub fn fit_garments(
             slot,
             skin_positions,
             &skin_normals,
+            if slot == "cloak" {
+                Some(&layer_height)
+            } else {
+                None
+            },
         );
+
+        if slot != "cloak" {
+            record_layer_height(
+                lod_mesh,
+                pack.bind_k,
+                &positions,
+                skin_positions,
+                &skin_normals,
+                &mut layer_height,
+            );
+        }
 
         // Collect waist-band vertices from non-cloak garments for belt fitting.
         if template.slot != "cloak" {
@@ -346,9 +367,10 @@ pub fn tuck_garment_waist_under_belt(
     height: f32,
 ) {
     let hs = height / 1.68;
-    let pad = 0.032 * hs;
-    let y0 = belt.y_min - pad;
-    let y1 = belt.y_max + pad;
+    let pad_below = 0.006 * hs;
+    let pad_above = 0.024 * hs;
+    let y0 = belt.y_min - pad_below;
+    let y1 = belt.y_max + pad_above;
     let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
@@ -544,6 +566,50 @@ fn restrict_to_torso_joints(
     }
 }
 
+/// Records each fitted inner garment vertex's outward height along the nearest
+/// skin normal into `layer_height` for its bound skin vertices so outer cloaks
+/// clear plate armor and tops over the shoulders, chest, and upper back.
+fn record_layer_height(
+    lod_mesh: &GarmentLodMesh,
+    bind_k: usize,
+    positions: &[f32],
+    skin_positions: &[f32],
+    skin_normals: &[f32],
+    layer_height: &mut [f32],
+) {
+    let nv = lod_mesh.verts;
+    for v in 0..nv {
+        let base_k = v * bind_k;
+        let s0_idx = usize::from(lod_mesh.src_v[base_k]);
+        let s0 = s0_idx * 3;
+        let o = v * 3;
+        if o + 2 >= positions.len()
+            || s0 + 2 >= skin_positions.len()
+            || s0 + 2 >= skin_normals.len()
+        {
+            continue;
+        }
+        let rx = positions[o] - skin_positions[s0];
+        let ry = positions[o + 1] - skin_positions[s0 + 1];
+        let rz = positions[o + 2] - skin_positions[s0 + 2];
+        // Ignore flaring hems far from the torso so they never inflate cloak offset.
+        if rx * rx + ry * ry + rz * rz > 0.055 * 0.055 {
+            continue;
+        }
+        let sd = (rx * skin_normals[s0] + ry * skin_normals[s0 + 1] + rz * skin_normals[s0 + 2])
+            .clamp(0.0, 0.042);
+        if sd <= 0.0 {
+            continue;
+        }
+        for j in 0..bind_k {
+            let sv = usize::from(lod_mesh.src_v[base_k + j]);
+            if sv < layer_height.len() {
+                layer_height[sv] = layer_height[sv].max(sd);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refit_shell_positions(
     lod_mesh: &GarmentLodMesh,
@@ -553,6 +619,7 @@ fn refit_shell_positions(
     slot: &str,
     skin_positions: &[f32],
     skin_normals: &[f32],
+    under_layer_height: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
     let nv = lod_mesh.verts;
     let mut positions = vec![0.0f32; nv * 3];
@@ -601,6 +668,38 @@ fn refit_shell_positions(
                 let ry = py - skin_positions[s0 + 1];
                 let rz = pz - skin_positions[s0 + 2];
                 if rx * rx + ry * ry + rz * rz < 0.028 * 0.028 {
+                    let nx = skin_normals[s0];
+                    let ny = skin_normals[s0 + 1];
+                    let nz = skin_normals[s0 + 2];
+                    let sd = rx * nx + ry * ny + rz * nz;
+                    if sd < min_clear {
+                        let push = min_clear - sd;
+                        px += nx * push;
+                        py += ny * push;
+                        pz += nz * push;
+                    }
+                }
+            }
+        } else if let Some(layer_h) = under_layer_height {
+            // Cloaks drape directly over shoulders/back (or chest for tabards);
+            // lift vertices that sit close to the torso cleanly outside any
+            // underlying tunic or plate cuirass while leaving free-hanging skirts
+            // untouched.
+            let s0 = usize::from(lod_mesh.src_v[base_k]) * 3;
+            if s0 + 2 < skin_positions.len() && s0 + 2 < skin_normals.len() {
+                let rx = px - skin_positions[s0];
+                let ry = py - skin_positions[s0 + 1];
+                let rz = pz - skin_positions[s0 + 2];
+                let r2 = rx * rx + ry * ry + rz * rz;
+                if r2 < 0.085 * 0.085 {
+                    let mut under = 0.0f32;
+                    for j in 0..bind_k {
+                        let sv = usize::from(lod_mesh.src_v[base_k + j]);
+                        if sv < layer_h.len() {
+                            under = under.max(layer_h[sv]);
+                        }
+                    }
+                    let min_clear = if under > 0.0 { under + 0.010 } else { 0.005 };
                     let nx = skin_normals[s0];
                     let ny = skin_normals[s0 + 1];
                     let nz = skin_normals[s0 + 2];

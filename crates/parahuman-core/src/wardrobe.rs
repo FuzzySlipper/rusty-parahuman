@@ -371,8 +371,12 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
 /// `body.skin` so belts sit snugly on the garment instead of hovering.
 fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f32; 3], [f32; 3]) {
     let fallback = joint_box(hips, [-0.18, -0.04, -0.13], [0.18, 0.06, 0.13], hs);
-    let y_lo = fallback.0[1];
-    let y_hi = fallback.1[1];
+    // Sample near the waist center (excluding the lower flaring hip lip at
+    // `hips.y - 0.04`) so the belt hugs the waist tightly; the belt piece's own
+    // `scaleMult` supplies strap thickness and `tuck_garment_waist_under_belt`
+    // cinches any lower cloth folds cleanly inside the inner leather wall.
+    let y_lo = hips[1] - 0.025 * hs;
+    let y_hi = hips[1] + 0.055 * hs;
     let trunk_max_x = fallback.0[0].abs().max(fallback.1[0].abs()) + 0.045 * hs;
 
     let sample_surface = |verts: &[f32]| -> Option<([f32; 3], [f32; 3])> {
@@ -387,18 +391,11 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         if xs.len() < 12 {
             return None;
         }
-        // Keep the belt snug (2nd–98th percentile + 2 mm margin; the belt piece's
-        // own `scaleMult` accounts for strap thickness); any protruding cloth folds
-        // are cinched smoothly inside `BeltFitInfo` by `tuck_garment_waist_under_belt`.
-        let margin = 0.002 * hs;
-        let min_x = percentile(&mut xs, 0.02)?;
-        let max_x = percentile(&mut xs, 0.98)?;
-        let min_z = percentile(&mut zs, 0.02)?;
-        let max_z = percentile(&mut zs, 0.98)?;
-        Some((
-            [min_x - margin, fallback.0[1], min_z - margin],
-            [max_x + margin, fallback.1[1], max_z + margin],
-        ))
+        let min_x = percentile(&mut xs, 0.03)?;
+        let max_x = percentile(&mut xs, 0.97)?;
+        let min_z = percentile(&mut zs, 0.03)?;
+        let max_z = percentile(&mut zs, 0.97)?;
+        Some(([min_x, fallback.0[1], min_z], [max_x, fallback.1[1], max_z]))
     };
 
     body.waist_surface
@@ -407,30 +404,44 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         .unwrap_or(fallback)
 }
 
-/// Measures the fitted belt's actual inner elliptical wall so cloth garments
-/// (`top`/`bottom`) cinch cleanly inside the belt strap and buckle.
+/// Measures the fitted belt's actual inner elliptical wall separately along
+/// its side strap (`inner_rx`) and front/back strap (`inner_rz`) so cloth
+/// garments (`top`/`bottom`) press right up against the leather without a
+/// hover gap or buckle clipping.
 fn measure_fitted_belt_ring(belt: &Geometry, hs: f32) -> BeltFitInfo {
     let (min, max) = belt.bounds();
     let center_x = 0.5 * (min[0] + max[0]);
     let center_z = 0.5 * (min[2] + max[2]);
     let outer_rx = (0.5 * (max[0] - min[0])).max(0.05);
     let outer_rz = (0.5 * (max[2] - min[2])).max(0.04);
-    let mut ratios: Vec<f32> = belt
-        .positions
-        .iter()
-        .map(|p| ((p[0] - center_x) / outer_rx).hypot((p[2] - center_z) / outer_rz))
-        .collect();
-    let inner_ratio = percentile(&mut ratios, 0.05)
-        .unwrap_or(0.86)
-        .clamp(0.75, 0.92);
-    let clear = 0.004 * hs;
+    let mut side_x = Vec::new();
+    let mut fb_z = Vec::new();
+    for p in &belt.positions {
+        let dx = (p[0] - center_x).abs();
+        let dz = (p[2] - center_z).abs();
+        if dz < 0.35 * outer_rz && dx > 0.5 * outer_rx {
+            side_x.push(dx);
+        }
+        if dx < 0.35 * outer_rx && dz > 0.5 * outer_rz {
+            fb_z.push(dz);
+        }
+    }
+    let clear = 0.0015 * hs;
+    let inner_rx = percentile(&mut side_x, 0.08)
+        .unwrap_or(outer_rx * 0.90)
+        .clamp(outer_rx * 0.78, outer_rx * 0.96)
+        - clear;
+    let inner_rz = percentile(&mut fb_z, 0.08)
+        .unwrap_or(outer_rz * 0.85)
+        .clamp(outer_rz * 0.75, outer_rz * 0.95)
+        - clear;
     BeltFitInfo {
         center_x,
         center_z,
         y_min: min[1],
         y_max: max[1],
-        inner_rx: (outer_rx * inner_ratio - clear).max(0.04),
-        inner_rz: (outer_rz * inner_ratio - clear).max(0.03),
+        inner_rx: inner_rx.max(0.04),
+        inner_rz: inner_rz.max(0.03),
     }
 }
 
