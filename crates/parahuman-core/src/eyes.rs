@@ -243,6 +243,7 @@ mod tests {
                 LEFT_EYE_JOINT.into(),
                 RIGHT_EYE_JOINT.into(),
             ],
+            optional_joint_ids: vec![LEFT_EYE_JOINT.into(), RIGHT_EYE_JOINT.into()],
             joint_parents: vec![None, Some(0), Some(1), Some(1)],
             joint_rest_positions: vec![
                 [0.0, 0.9, 0.0],

@@ -104,6 +104,9 @@ pub struct BuiltGlb {
     pub bounds_max: [f32; 3],
     pub materials: Vec<GlbMaterialSlot>,
     pub joint_ids: Vec<String>,
+    /// Joint IDs marked `optional: true` in `bone-map.json` (absent from
+    /// standard 22-joint Mixamo clip packs without warning).
+    pub optional_joint_ids: Vec<String>,
     pub morph_target_names: Vec<String>,
 }
 
@@ -616,6 +619,7 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         bounds_max,
         materials: material_table,
         joint_ids: rig.joint_ids.clone(),
+        optional_joint_ids: skinning.optional_joint_ids.clone(),
         morph_target_names,
     }
 }

@@ -135,11 +135,6 @@ pub fn fit_garments(
     // Precompute morphed skin vertex normals once if any garment needs clearance.
     let skin_indices: Vec<u32> = mesh.skin_tri.iter().map(|&i| u32::from(i)).collect();
     let skin_normals = compute_smooth_normals(skin_positions, &skin_indices);
-    // Tracks the maximum outward offset of already-fitted inner layers
-    // (`bottom`, `top`, `armor`) along each skin vertex's normal so outer
-    // `cloak` shells clear cuirasses and tunics on the shoulders and upper back
-    // without distorting the free-hanging lower skirt.
-    let mut layer_height = vec![0.0f32; skin_positions.len() / 3];
 
     // Process in canonical layering order: bottom -> top -> armor -> cloak.
     for slot in ["bottom", "top", "armor", "cloak"] {
@@ -153,7 +148,7 @@ pub fn fit_garments(
             Lod::Low => &template.low,
             Lod::Medium => &template.medium,
         };
-        let (positions, normals) = refit_shell_positions(
+        let (mut positions, mut normals) = refit_shell_positions(
             lod_mesh,
             pack.bind_k,
             template.skin_clearance,
@@ -161,22 +156,10 @@ pub fn fit_garments(
             slot,
             skin_positions,
             &skin_normals,
-            if slot == "cloak" {
-                Some(&layer_height)
-            } else {
-                None
-            },
         );
-
-        if slot != "cloak" {
-            record_layer_height(
-                lod_mesh,
-                pack.bind_k,
-                &positions,
-                skin_positions,
-                &skin_normals,
-                &mut layer_height,
-            );
+        let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
+        if slot == "cloak" && clear_cloak_over_inner_garments(&mut positions, &out.rigid, lod) {
+            normals = compute_smooth_normals(&positions, &indices);
         }
 
         // Collect waist-band vertices from non-cloak garments for belt fitting.
@@ -184,14 +167,11 @@ pub fn fit_garments(
             for (v, &flag) in lod_mesh.flags.iter().enumerate() {
                 if (flag & FLAG_WAIST_BAND) != 0 {
                     let o = v * 3;
-                    if o + 2 < positions.len() {
-                        out.waist_surface.extend_from_slice(&positions[o..o + 3]);
-                    }
+                    out.waist_surface.extend_from_slice(&positions[o..o + 3]);
                 }
             }
         }
 
-        let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
         let texture_id = tex_entry.map(|e| e.id.clone());
         let texture_file = tex_entry.map(|e| e.file.clone());
         let nearest = tex_entry.map_or(recipe.face_layers.nearest, |e| e.pixelated);
@@ -357,28 +337,51 @@ pub fn tuck_garment_sleeves(garments: &mut FittedGarments, bracer: &BracerFitInf
     }
 }
 
+/// Radial inset of `bottom` (trousers/skirts) inside `top` (tunics/shirts)
+/// when cinching both under a fitted belt so layer order (`top` > `bottom` > `skin`)
+/// is preserved throughout the belt band and its vertical transitions.
+pub const BELT_CINCH_BOTTOM_INSET_M: f32 = 0.006;
+/// Vertical ease-out below / above the belt for `top` garments (scaled by `hs`).
+pub const BELT_CINCH_TOP_PAD_BELOW_M: f32 = 0.014;
+pub const BELT_CINCH_TOP_PAD_ABOVE_M: f32 = 0.020;
+/// Wider vertical ease-out below / above the belt for `bottom` garments so
+/// trouser triangles bridging the belt rim stay strictly inside the tunic.
+pub const BELT_CINCH_BOTTOM_PAD_BELOW_M: f32 = 0.032;
+pub const BELT_CINCH_BOTTOM_PAD_ABOVE_M: f32 = 0.036;
+
 /// Smoothly cinches cloth garment (`top`/`bottom`) waist vertices inside a
-/// fitted belt's inner elliptical ring so belts sit snugly on the garment with
-/// zero cloth folds poking through the strap or buckle. Rigid armor (`cuirass`)
-/// and `cloak` shells are left untouched.
+/// fitted belt's inner elliptical ring while preserving garment layer order
+/// (`bottom` sits `BELT_CINCH_BOTTOM_INSET_M` inside `top`, both outside bare
+/// skin guaranteed by belt skin clearance). Rigid armor (`cuirass`) and `cloak`
+/// shells are left untouched.
 pub fn tuck_garment_waist_under_belt(
     garments: &mut FittedGarments,
     belt: &BeltFitInfo,
     height: f32,
 ) {
     let hs = height / 1.68;
-    let pad_below = 0.006 * hs;
-    let pad_above = 0.024 * hs;
-    let y0 = belt.y_min - pad_below;
-    let y1 = belt.y_max + pad_above;
     let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
     for garment in &mut garments.rigid {
-        if garment.slot != "top" && garment.slot != "bottom" {
-            continue;
-        }
+        let (target_rx, target_rz, pad_below, pad_above) = match garment.slot.as_str() {
+            "top" => (
+                belt.inner_rx,
+                belt.inner_rz,
+                BELT_CINCH_TOP_PAD_BELOW_M * hs,
+                BELT_CINCH_TOP_PAD_ABOVE_M * hs,
+            ),
+            "bottom" => (
+                (belt.inner_rx - BELT_CINCH_BOTTOM_INSET_M * hs).max(0.03),
+                (belt.inner_rz - BELT_CINCH_BOTTOM_INSET_M * hs).max(0.025),
+                BELT_CINCH_BOTTOM_PAD_BELOW_M * hs,
+                BELT_CINCH_BOTTOM_PAD_ABOVE_M * hs,
+            ),
+            _ => continue,
+        };
+        let y0 = belt.y_min - pad_below;
+        let y1 = belt.y_max + pad_above;
         let mut changed = false;
         for p in garment.positions.as_chunks_mut::<3>().0 {
             let y = p[1];
@@ -397,7 +400,7 @@ pub fn tuck_garment_waist_under_belt(
             }
             let dx = p[0] - belt.center_x;
             let dz = p[2] - belt.center_z;
-            let r = (dx / belt.inner_rx).hypot(dz / belt.inner_rz);
+            let r = (dx / target_rx).hypot(dz / target_rz);
             if r > 1.0 {
                 let scale = 1.0 + (1.0 / r - 1.0) * wy;
                 p[0] = belt.center_x + dx * scale;
@@ -566,48 +569,117 @@ fn restrict_to_torso_joints(
     }
 }
 
-/// Records each fitted inner garment vertex's outward height along the nearest
-/// skin normal into `layer_height` for its bound skin vertices so outer cloaks
-/// clear plate armor and tops over the shoulders, chest, and upper back.
-fn record_layer_height(
-    lod_mesh: &GarmentLodMesh,
-    bind_k: usize,
-    positions: &[f32],
-    skin_positions: &[f32],
-    skin_normals: &[f32],
-    layer_height: &mut [f32],
-) {
-    let nv = lod_mesh.verts;
-    for v in 0..nv {
-        let base_k = v * bind_k;
-        let s0_idx = usize::from(lod_mesh.src_v[base_k]);
-        let s0 = s0_idx * 3;
-        let o = v * 3;
-        if o + 2 >= positions.len()
-            || s0 + 2 >= skin_positions.len()
-            || s0 + 2 >= skin_normals.len()
-        {
+/// Pushes cloak vertices that overlap already-fitted torso garments (`top` and
+/// `armor`) cleanly outside their polar radial envelope so cuirass breastplates,
+/// backplates, and tunic shoulders never poke through `cloak`, `cloak:short`, or
+/// `cloak:tabard` while leaving free-hanging lower skirts untouched.
+fn clear_cloak_over_inner_garments(
+    cloak_positions: &mut [f32],
+    inner_garments: &[FittedGarment],
+    lod: Lod,
+) -> bool {
+    const Y_BINS: usize = 32;
+    const AZ_BINS: usize = 48;
+
+    let mut sum_x = 0.0f32;
+    let mut sum_z = 0.0f32;
+    let mut count = 0usize;
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    for g in inner_garments {
+        if g.slot != "top" && g.slot != "armor" {
             continue;
         }
-        let rx = positions[o] - skin_positions[s0];
-        let ry = positions[o + 1] - skin_positions[s0 + 1];
-        let rz = positions[o + 2] - skin_positions[s0 + 2];
-        // Ignore flaring hems far from the torso so they never inflate cloak offset.
-        if rx * rx + ry * ry + rz * rz > 0.055 * 0.055 {
-            continue;
-        }
-        let sd = (rx * skin_normals[s0] + ry * skin_normals[s0 + 1] + rz * skin_normals[s0 + 2])
-            .clamp(0.0, 0.042);
-        if sd <= 0.0 {
-            continue;
-        }
-        for j in 0..bind_k {
-            let sv = usize::from(lod_mesh.src_v[base_k + j]);
-            if sv < layer_height.len() {
-                layer_height[sv] = layer_height[sv].max(sd);
+        for (v, p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
+            if (g.flags[v] & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                continue;
             }
+            sum_x += p[0];
+            sum_z += p[2];
+            count += 1;
+            y_min = y_min.min(p[1]);
+            y_max = y_max.max(p[1]);
         }
     }
+    if count < 8 || y_max <= y_min + 1e-3 {
+        return false;
+    }
+
+    let cx = sum_x / count as f32;
+    let cz = sum_z / count as f32;
+    let y_span = y_max - y_min;
+    let mut env_r = [0.0f32; Y_BINS * AZ_BINS];
+    let inv_two_pi = 1.0 / std::f32::consts::TAU;
+
+    let bin_of = |x: f32, y: f32, z: f32| -> (usize, usize, f32) {
+        let ty = ((y - y_min) / y_span).clamp(0.0, 1.0);
+        let yb = (ty * (Y_BINS - 1) as f32).round() as usize;
+        let dx = x - cx;
+        let dz = z - cz;
+        let az = (dx.atan2(dz) + std::f32::consts::PI) * inv_two_pi;
+        let ab = ((az * AZ_BINS as f32).floor() as isize).rem_euclid(AZ_BINS as isize) as usize;
+        (yb, ab, dx.hypot(dz))
+    };
+
+    for g in inner_garments {
+        if g.slot != "top" && g.slot != "armor" {
+            continue;
+        }
+        for (v, p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
+            if (g.flags[v] & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                continue;
+            }
+            let (yb, ab, r) = bin_of(p[0], p[1], p[2]);
+            let cell = &mut env_r[yb * AZ_BINS + ab];
+            *cell = cell.max(r);
+        }
+    }
+
+    let (y_pad, az_pad, base_margin) = match lod {
+        Lod::Medium => (1isize, 1isize, 0.016f32),
+        Lod::Low => (2isize, 2isize, 0.022f32),
+    };
+    let shoulder_y = y_max - 0.16;
+
+    let mut changed = false;
+    for p in cloak_positions.as_chunks_mut::<3>().0 {
+        if p[1] < y_min - 0.015 || p[1] > y_max + 0.030 {
+            continue;
+        }
+        let (yb, ab, r) = bin_of(p[0], p[1], p[2]);
+        let mut inner_r = 0.0f32;
+        for dy in -y_pad..=y_pad {
+            let yy = (yb as isize + dy).clamp(0, (Y_BINS - 1) as isize) as usize;
+            for da in -az_pad..=az_pad {
+                let aa = (ab as isize + da).rem_euclid(AZ_BINS as isize) as usize;
+                inner_r = inner_r.max(env_r[yy * AZ_BINS + aa]);
+            }
+        }
+        if inner_r <= 0.0 {
+            continue;
+        }
+        // Extra clearance over the upper shoulder blades where shoulder-skinned
+        // tops swing relative to torso-only rigid cloaks during walk clips.
+        let margin = if p[1] >= shoulder_y {
+            base_margin.max(0.024)
+        } else {
+            base_margin
+        };
+        let min_r = inner_r + margin;
+        if r < min_r {
+            let dx = p[0] - cx;
+            let dz = p[2] - cz;
+            if r > 1e-4 {
+                let s = min_r / r;
+                p[0] = cx + dx * s;
+                p[2] = cz + dz * s;
+            } else {
+                p[2] = cz - min_r;
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,7 +691,6 @@ fn refit_shell_positions(
     slot: &str,
     skin_positions: &[f32],
     skin_normals: &[f32],
-    under_layer_height: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
     let nv = lod_mesh.verts;
     let mut positions = vec![0.0f32; nv * 3];
@@ -632,11 +703,9 @@ fn refit_shell_positions(
         for j in 0..bind_k {
             let sv = usize::from(lod_mesh.src_v[base_k + j]) * 3;
             let wt = lod_mesh.src_w[base_k + j];
-            if sv + 2 < skin_positions.len() {
-                sx += skin_positions[sv] * wt;
-                sy += skin_positions[sv + 1] * wt;
-                sz += skin_positions[sv + 2] * wt;
-            }
+            sx += skin_positions[sv] * wt;
+            sy += skin_positions[sv + 1] * wt;
+            sz += skin_positions[sv + 2] * wt;
         }
         let o = v * 3;
         let mut px = lod_mesh.offset[o] + sx;
@@ -648,9 +717,7 @@ fn refit_shell_positions(
             // >= 5.8 mm and inner >= 2.2 mm; tops sit slightly outside bottoms
             // (`8.5 mm` vs `4.5 mm`) so trouser waistbands never poke through
             // tunics/shirts under morph variations.
-            let is_outer = (lod_mesh.flags.get(v).copied().unwrap_or(FLAG_OUTER_SHELL)
-                & FLAG_OUTER_SHELL)
-                != 0;
+            let is_outer = (lod_mesh.flags[v] & FLAG_OUTER_SHELL) != 0;
             let min_clear = if solidified {
                 if is_outer {
                     0.0058
@@ -663,53 +730,19 @@ fn refit_shell_positions(
                 0.0045
             };
             let s0 = usize::from(lod_mesh.src_v[base_k]) * 3;
-            if s0 + 2 < skin_positions.len() && s0 + 2 < skin_normals.len() {
-                let rx = px - skin_positions[s0];
-                let ry = py - skin_positions[s0 + 1];
-                let rz = pz - skin_positions[s0 + 2];
-                if rx * rx + ry * ry + rz * rz < 0.028 * 0.028 {
-                    let nx = skin_normals[s0];
-                    let ny = skin_normals[s0 + 1];
-                    let nz = skin_normals[s0 + 2];
-                    let sd = rx * nx + ry * ny + rz * nz;
-                    if sd < min_clear {
-                        let push = min_clear - sd;
-                        px += nx * push;
-                        py += ny * push;
-                        pz += nz * push;
-                    }
-                }
-            }
-        } else if let Some(layer_h) = under_layer_height {
-            // Cloaks drape directly over shoulders/back (or chest for tabards);
-            // lift vertices that sit close to the torso cleanly outside any
-            // underlying tunic or plate cuirass while leaving free-hanging skirts
-            // untouched.
-            let s0 = usize::from(lod_mesh.src_v[base_k]) * 3;
-            if s0 + 2 < skin_positions.len() && s0 + 2 < skin_normals.len() {
-                let rx = px - skin_positions[s0];
-                let ry = py - skin_positions[s0 + 1];
-                let rz = pz - skin_positions[s0 + 2];
-                let r2 = rx * rx + ry * ry + rz * rz;
-                if r2 < 0.085 * 0.085 {
-                    let mut under = 0.0f32;
-                    for j in 0..bind_k {
-                        let sv = usize::from(lod_mesh.src_v[base_k + j]);
-                        if sv < layer_h.len() {
-                            under = under.max(layer_h[sv]);
-                        }
-                    }
-                    let min_clear = if under > 0.0 { under + 0.010 } else { 0.005 };
-                    let nx = skin_normals[s0];
-                    let ny = skin_normals[s0 + 1];
-                    let nz = skin_normals[s0 + 2];
-                    let sd = rx * nx + ry * ny + rz * nz;
-                    if sd < min_clear {
-                        let push = min_clear - sd;
-                        px += nx * push;
-                        py += ny * push;
-                        pz += nz * push;
-                    }
+            let rx = px - skin_positions[s0];
+            let ry = py - skin_positions[s0 + 1];
+            let rz = pz - skin_positions[s0 + 2];
+            if rx * rx + ry * ry + rz * rz < 0.028 * 0.028 {
+                let nx = skin_normals[s0];
+                let ny = skin_normals[s0 + 1];
+                let nz = skin_normals[s0 + 2];
+                let sd = rx * nx + ry * ny + rz * nz;
+                if sd < min_clear {
+                    let push = min_clear - sd;
+                    px += nx * push;
+                    py += ny * push;
+                    pz += nz * push;
                 }
             }
         }

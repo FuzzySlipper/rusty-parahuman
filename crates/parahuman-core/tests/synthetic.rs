@@ -902,3 +902,314 @@ fn unexpected_schemas_and_missing_optional_files_warn_instead_of_refusing() {
         bundle.warnings
     );
 }
+
+#[test]
+fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
+    use parahuman_core::garments::{
+        tuck_garment_waist_under_belt, FittedGarment, FittedGarments, BELT_CINCH_BOTTOM_INSET_M,
+    };
+    use parahuman_core::wardrobe::{fit_wardrobe, BodyRest, WardrobePiece};
+    use parahuman_core::WardrobeFitSpec;
+
+    let bundle = load();
+    let assembled = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    let hips = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:Hips")
+        .map(|i| assembled.skinning.joint_rest_positions[i])
+        .unwrap();
+    let height = assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1];
+    let hs = height / 1.68;
+
+    // Build a hollow cylindrical belt piece matching real belt proportions.
+    let segs = 24usize;
+    let mut belt_pos = Vec::new();
+    let mut belt_uv = Vec::new();
+    for &rad in &[0.90f32, 1.0f32] {
+        for &y in &[-0.08f32, 0.08f32] {
+            for s in 0..segs {
+                let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                belt_pos.push([0.5 * rad * a.cos(), y, 0.38 * rad * a.sin()]);
+                belt_uv.push([s as f32 / segs as f32, y + 0.5]);
+            }
+        }
+    }
+    let belt_piece = WardrobePiece {
+        id: "synth-belt".to_owned(),
+        slot: "belt".to_owned(),
+        fit: WardrobeFitSpec {
+            scale_mult: Some([1.04, 1.08, 1.06]),
+            ..Default::default()
+        },
+        positions: belt_pos,
+        uvs: belt_uv,
+        indices: vec![0, 1, 2],
+        material: bundle.wardrobe_pieces[0].material.clone(),
+    };
+
+    // Fit belt over bare skin (verifying skin clearance floor) and cinch a top + bottom ring.
+    let worn = fit_wardrobe(
+        &BodyRest {
+            skin: &assembled.body.positions,
+            joint_ids: &assembled.skinning.joint_ids,
+            joint_rest: &assembled.skinning.joint_rest_positions,
+            height,
+            landmarks: Some(&assembled.landmarks),
+            beard_color_hex: None,
+            build_expressions: false,
+            waist_surface: None,
+        },
+        &[belt_piece],
+        &[0],
+    );
+    let belt = worn.belt_fit.expect("belt produces BeltFitInfo");
+
+    // Measure bare skin max radius in the belt band.
+    let mut skin_max_r = 0.0f32;
+    for p in assembled.body.positions.as_chunks::<3>().0 {
+        if p[1] >= belt.y_min && p[1] <= belt.y_max {
+            skin_max_r = skin_max_r.max((p[0] - belt.center_x).hypot(p[2] - belt.center_z));
+        }
+    }
+
+    // Create oversized top & bottom cylinder rings in the belt band so both must cinch.
+    let make_ring = |slot: &str, r: f32| -> FittedGarment {
+        let mut positions = Vec::new();
+        for &dy in &[-0.025f32, 0.0, 0.025] {
+            for s in 0..16 {
+                let a = (s as f32 / 16.0) * std::f32::consts::TAU;
+                positions.extend_from_slice(&[
+                    belt.center_x + r * a.cos(),
+                    hips[1] + dy,
+                    belt.center_z + r * a.sin(),
+                ]);
+            }
+        }
+        let nv = positions.len() / 3;
+        FittedGarment {
+            id: slot.to_owned(),
+            garment: slot.to_owned(),
+            slot: slot.to_owned(),
+            texture_id: None,
+            texture_file: None,
+            nearest: false,
+            color_srgb: [255, 255, 255],
+            positions,
+            normals: vec![0.0; nv * 3],
+            uvs: vec![0.0; nv * 2],
+            indices: vec![0, 1, 2],
+            joints_4: vec![[0, 0, 0, 0]; nv],
+            weights_4: vec![[1.0, 0.0, 0.0, 0.0]; nv],
+            flags: vec![0; nv],
+            soft_capable: false,
+        }
+    };
+    let mut garments = FittedGarments {
+        rigid: vec![make_ring("bottom", 0.24), make_ring("top", 0.25)],
+        soft: Vec::new(),
+        waist_surface: Vec::new(),
+    };
+    tuck_garment_waist_under_belt(&mut garments, &belt, height);
+
+    let bottom = &garments.rigid[0];
+    let top = &garments.rigid[1];
+    for (pb, pt) in bottom
+        .positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(top.positions.as_chunks::<3>().0.iter())
+    {
+        if pb[1] >= belt.y_min && pb[1] <= belt.y_max {
+            let rb = (pb[0] - belt.center_x).hypot(pb[2] - belt.center_z);
+            let rt = (pt[0] - belt.center_x).hypot(pt[2] - belt.center_z);
+            assert!(
+                rb + BELT_CINCH_BOTTOM_INSET_M * hs * 0.5 < rt,
+                "bottom vertex (r={rb:.4}) must stay strictly inside top surface (r={rt:.4}) in belt band"
+            );
+            assert!(
+                rb > skin_max_r,
+                "bottom vertex (r={rb:.4}) must stay outside bare skin (r={skin_max_r:.4})"
+            );
+            assert!(
+                rt > skin_max_r,
+                "top vertex (r={rt:.4}) must stay outside bare skin (r={skin_max_r:.4})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack};
+    use parahuman_core::garments::{fit_garments, FLAG_OUTER_SHELL};
+    use std::collections::BTreeMap;
+
+    let bundle = load();
+    let assembled = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    let skin = &assembled.body.positions;
+    let torso_y = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:Spine2")
+        .map(|i| assembled.skinning.joint_rest_positions[i][1])
+        .unwrap();
+    let s0 = 1usize; // bound torso skin vertex
+    let sx = skin[s0 * 3];
+    let sy = skin[s0 * 3 + 1];
+    let sz = skin[s0 * 3 + 2];
+
+    let make_cyl = |rad: f32, joint: u8| -> GarmentLodMesh {
+        let segs = 16usize;
+        let rows = [torso_y - 0.18, torso_y, torso_y + 0.14];
+        let mut offset = Vec::new();
+        let mut uv = Vec::new();
+        let mut src_v = Vec::new();
+        let mut src_w = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        let mut flags = Vec::new();
+        for &y in &rows {
+            for s in 0..segs {
+                let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let px = rad * a.cos();
+                let pz = rad * a.sin();
+                offset.extend_from_slice(&[px - sx, y - sy, pz - sz]);
+                uv.extend_from_slice(&[s as f32 / segs as f32, 0.5]);
+                src_v.push(s0 as u16);
+                src_w.push(1.0);
+                // Put arm joint weight on cloak to verify restrict_to_torso_joints strips it.
+                joints.extend_from_slice(&[joint, 3, 0, 0]);
+                weights.extend_from_slice(&[0.6, 0.4, 0.0, 0.0]);
+                flags.push(FLAG_OUTER_SHELL);
+            }
+        }
+        let nv = segs * rows.len();
+        GarmentLodMesh {
+            verts: nv,
+            triangles: 1,
+            outer_verts: nv,
+            uv,
+            tri: vec![0, 1, 2],
+            src_v,
+            src_w,
+            offset,
+            joints,
+            weights,
+            flags,
+            pin_weights: None,
+            pin_joints: None,
+        }
+    };
+
+    // Armor protrudes to r = 0.24 m (beyond old 42/55/85 mm cutoffs); cloak starts at r = 0.16 m
+    // with non-torso arm weight (joint 7 = LeftArm).
+    let arm_joint = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:LeftArm")
+        .unwrap() as u8;
+    let armor_mesh = make_cyl(0.24, 3);
+    let cloak_mesh = make_cyl(0.16, arm_joint);
+
+    let mut garments_map = BTreeMap::new();
+    garments_map.insert(
+        "cuirass".to_owned(),
+        GarmentTemplate {
+            id: "cuirass".to_owned(),
+            garment: "cuirass".to_owned(),
+            slot: "armor".to_owned(),
+            variant: "default".to_owned(),
+            skin_clearance: true,
+            solidified: true,
+            soft_capable: false,
+            low: armor_mesh.clone(),
+            medium: armor_mesh,
+        },
+    );
+    garments_map.insert(
+        "cloak".to_owned(),
+        GarmentTemplate {
+            id: "cloak".to_owned(),
+            garment: "cloak".to_owned(),
+            slot: "cloak".to_owned(),
+            variant: "long".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: true,
+            low: cloak_mesh.clone(),
+            medium: cloak_mesh,
+        },
+    );
+    let pack = GarmentsPack {
+        bind_k: 1,
+        garments: garments_map,
+    };
+
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("outfit.armor".to_owned(), serde_json::json!("plate"));
+    recipe
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("long"));
+
+    let fitted = fit_garments(
+        &pack,
+        &bundle.garments,
+        &bundle.mesh,
+        skin,
+        &assembled.skinning,
+        &recipe,
+        Lod::Medium,
+        &[],
+    );
+    let armor = fitted.rigid.iter().find(|g| g.slot == "armor").unwrap();
+    let cloak = fitted.rigid.iter().find(|g| g.slot == "cloak").unwrap();
+
+    // Every rigid cloak vertex must be bound strictly to torso joints.
+    let torso_names = [
+        "mixamorig:Hips",
+        "mixamorig:Spine",
+        "mixamorig:Spine1",
+        "mixamorig:Spine2",
+        "mixamorig:Neck",
+    ];
+    for (js, ws) in cloak.joints_4.iter().zip(cloak.weights_4.iter()) {
+        for k in 0..4 {
+            if ws[k] > 0.0 {
+                let name = &assembled.skinning.joint_ids[usize::from(js[k])];
+                assert!(
+                    torso_names.contains(&name.as_str()),
+                    "rigid cloak retained non-torso joint {name} with weight {}",
+                    ws[k]
+                );
+            }
+        }
+    }
+
+    // Every cloak vertex in the armor height band must sit strictly outside the armor radius.
+    let armor_max_r = armor
+        .positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| p[0].hypot(p[2]))
+        .fold(0.0f32, f32::max);
+    for p in cloak.positions.as_chunks::<3>().0 {
+        let r = p[0].hypot(p[2]);
+        assert!(
+            r > armor_max_r + 0.010,
+            "cloak vertex at y={:.3} (r={r:.4}) did not clear armor (max_r={armor_max_r:.4})",
+            p[1]
+        );
+    }
+}

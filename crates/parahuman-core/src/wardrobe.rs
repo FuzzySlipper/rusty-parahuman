@@ -324,8 +324,9 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                     continue;
                 };
                 let target = measure_belt_target_box(body, hips.1, hs);
-                let fitted = fit_box(piece, target, hs);
-                worn.belt_fit = Some(measure_fitted_belt_ring(&fitted, hs));
+                let mut fitted = fit_box(piece, target, hs);
+                let ring = ensure_belt_clears_skin(&mut fitted, body.skin, hs);
+                worn.belt_fit = Some(ring);
                 worn.parts.push(make_part(None, fitted, hips.0));
             }
             "helmet" | "hair" => {
@@ -366,17 +367,29 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
     worn
 }
 
-/// Measures the torso waist ring strictly inside the belt's own height band
-/// around `hips` on `body.waist_surface` (when wearing a cuirass/garment) or
-/// `body.skin` so belts sit snugly on the garment instead of hovering.
+/// Waist sampling band lower offset relative to `mixamorig:Hips` (scaled by `hs`).
+pub const BELT_SAMPLE_Y_LO_M: f32 = -0.025;
+/// Waist sampling band upper offset relative to `mixamorig:Hips` (scaled by `hs`).
+pub const BELT_SAMPLE_Y_HI_M: f32 = 0.055;
+/// Lower/upper percentiles used when sampling `waist_surface` for belt width/depth.
+pub const BELT_SAMPLE_PERCENTILE_LO: f32 = 0.03;
+pub const BELT_SAMPLE_PERCENTILE_HI: f32 = 0.97;
+/// Clearance subtracted from the belt's measured inner leather wall for garment cinching.
+pub const BELT_INNER_CLEARANCE_M: f32 = 0.0015;
+/// Minimum radial room kept between the bare body skin and the belt's inner leather wall
+/// so `bottom` (`>= 6 mm` from skin) and `top` (`6 mm` outside `bottom`) never collapse
+/// onto the skin or onto each other when cinched.
+pub const BELT_INNER_MIN_SKIN_CLEARANCE_M: f32 = 0.012;
+
+/// Measures the torso waist ring strictly inside the belt's waist center band
+/// (`[hips.y + BELT_SAMPLE_Y_LO_M * hs, hips.y + BELT_SAMPLE_Y_HI_M * hs]`,
+/// 3rd–97th percentile, zero extra outward margin) on `body.waist_surface`
+/// (when wearing a cuirass/garment) or `body.skin` so belts sit snugly on the
+/// garment instead of hovering.
 fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f32; 3], [f32; 3]) {
     let fallback = joint_box(hips, [-0.18, -0.04, -0.13], [0.18, 0.06, 0.13], hs);
-    // Sample near the waist center (excluding the lower flaring hip lip at
-    // `hips.y - 0.04`) so the belt hugs the waist tightly; the belt piece's own
-    // `scaleMult` supplies strap thickness and `tuck_garment_waist_under_belt`
-    // cinches any lower cloth folds cleanly inside the inner leather wall.
-    let y_lo = hips[1] - 0.025 * hs;
-    let y_hi = hips[1] + 0.055 * hs;
+    let y_lo = hips[1] + BELT_SAMPLE_Y_LO_M * hs;
+    let y_hi = hips[1] + BELT_SAMPLE_Y_HI_M * hs;
     let trunk_max_x = fallback.0[0].abs().max(fallback.1[0].abs()) + 0.045 * hs;
 
     let sample_surface = |verts: &[f32]| -> Option<([f32; 3], [f32; 3])> {
@@ -391,10 +404,10 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         if xs.len() < 12 {
             return None;
         }
-        let min_x = percentile(&mut xs, 0.03)?;
-        let max_x = percentile(&mut xs, 0.97)?;
-        let min_z = percentile(&mut zs, 0.03)?;
-        let max_z = percentile(&mut zs, 0.97)?;
+        let min_x = percentile(&mut xs, BELT_SAMPLE_PERCENTILE_LO)?;
+        let max_x = percentile(&mut xs, BELT_SAMPLE_PERCENTILE_HI)?;
+        let min_z = percentile(&mut zs, BELT_SAMPLE_PERCENTILE_LO)?;
+        let max_z = percentile(&mut zs, BELT_SAMPLE_PERCENTILE_HI)?;
         Some(([min_x, fallback.0[1], min_z], [max_x, fallback.1[1], max_z]))
     };
 
@@ -402,6 +415,48 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         .and_then(sample_surface)
         .or_else(|| sample_surface(body.skin))
         .unwrap_or(fallback)
+}
+
+/// Ensures the fitted belt's inner leather wall clears bare skin across its
+/// vertical span by at least `BELT_INNER_MIN_SKIN_CLEARANCE_M * hs` so
+/// layered cloth garments (`top` over `bottom`) always have room inside the
+/// belt without pressing onto bare skin.
+fn ensure_belt_clears_skin(belt: &mut Geometry, skin: &[f32], hs: f32) -> BeltFitInfo {
+    let mut ring = measure_fitted_belt_ring(belt, hs);
+    let y_lo = ring.y_min - 0.015 * hs;
+    let y_hi = ring.y_max + 0.015 * hs;
+    let trunk_max_x = ring.inner_rx + 0.08 * hs;
+    let mut max_dx = 0.0f32;
+    let mut max_dz = 0.0f32;
+    for p in skin.as_chunks::<3>().0 {
+        if p[1] >= y_lo && p[1] <= y_hi && (p[0] - ring.center_x).abs() <= trunk_max_x {
+            max_dx = max_dx.max((p[0] - ring.center_x).abs());
+            max_dz = max_dz.max((p[2] - ring.center_z).abs());
+        }
+    }
+    let min_clear = BELT_INNER_MIN_SKIN_CLEARANCE_M * hs;
+    let req_rx = max_dx + min_clear;
+    let req_rz = max_dz + min_clear;
+    let sx = if req_rx > ring.inner_rx && ring.inner_rx > 1e-4 {
+        req_rx / ring.inner_rx
+    } else {
+        1.0
+    };
+    let sz = if req_rz > ring.inner_rz && ring.inner_rz > 1e-4 {
+        req_rz / ring.inner_rz
+    } else {
+        1.0
+    };
+    if sx > 1.001 || sz > 1.001 {
+        let cx = ring.center_x;
+        let cz = ring.center_z;
+        for p in &mut belt.positions {
+            p[0] = cx + (p[0] - cx) * sx;
+            p[2] = cz + (p[2] - cz) * sz;
+        }
+        ring = measure_fitted_belt_ring(belt, hs);
+    }
+    ring
 }
 
 /// Measures the fitted belt's actual inner elliptical wall separately along
@@ -426,7 +481,7 @@ fn measure_fitted_belt_ring(belt: &Geometry, hs: f32) -> BeltFitInfo {
             fb_z.push(dz);
         }
     }
-    let clear = 0.0015 * hs;
+    let clear = BELT_INNER_CLEARANCE_M * hs;
     let inner_rx = percentile(&mut side_x, 0.08)
         .unwrap_or(outer_rx * 0.90)
         .clamp(outer_rx * 0.78, outer_rx * 0.96)

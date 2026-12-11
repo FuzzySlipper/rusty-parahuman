@@ -53,6 +53,8 @@ pub struct BoneMap {
 pub struct QuantizedSkinning {
     /// Target joint IDs in index order (`0..joints.len()`).
     pub joint_ids: Vec<String>,
+    /// Target joint IDs flagged `optional: true` in `bone-map.json` (e.g. eye joints).
+    pub optional_joint_ids: Vec<String>,
     /// Parent index per target joint (`None` for root `mixamorig:Hips`).
     pub joint_parents: Vec<Option<u16>>,
     /// Rest-pose world translation `[x, y, z]` per target joint (metres, Y-up).
@@ -203,8 +205,16 @@ impl BoneMap {
             }
         }
 
+        let optional_joint_ids: Vec<String> = self
+            .joints
+            .iter()
+            .filter(|j| j.optional)
+            .map(|j| j.id.clone())
+            .collect();
+
         QuantizedSkinning {
             joint_ids,
+            optional_joint_ids,
             joint_parents,
             joint_rest_positions,
             joints_4,
