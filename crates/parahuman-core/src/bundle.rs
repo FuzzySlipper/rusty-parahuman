@@ -424,6 +424,12 @@ impl ParahumanBundle {
         }
         if let Some(belt) = &wardrobe.belt_fit {
             tuck_garment_waist_under_belt(&mut garments, belt, height);
+            crate::garments::clear_cloak_over_belt(
+                &mut garments,
+                &wardrobe,
+                &self.wardrobe_pieces,
+                opts.lod,
+            );
         }
         if let Some(y) = wardrobe.skin_cut_y {
             cut_below(&mut body.indices, &body.positions, y);

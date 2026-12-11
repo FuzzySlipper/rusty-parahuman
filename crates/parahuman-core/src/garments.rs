@@ -158,7 +158,16 @@ pub fn fit_garments(
             &skin_normals,
         );
         let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
-        if slot == "cloak" && clear_cloak_over_inner_garments(&mut positions, &out.rigid, lod) {
+        if slot == "cloak"
+            && clear_cloak_over_inner_garments(
+                &mut positions,
+                &normals,
+                &indices,
+                &out.rigid,
+                &skinning.joint_ids,
+                lod,
+            )
+        {
             normals = compute_smooth_normals(&positions, &indices);
         }
 
@@ -569,117 +578,342 @@ fn restrict_to_torso_joints(
     }
 }
 
-/// Pushes cloak vertices that overlap already-fitted torso garments (`top` and
-/// `armor`) cleanly outside their polar radial envelope so cuirass breastplates,
-/// backplates, and tunic shoulders never poke through `cloak`, `cloak:short`, or
-/// `cloak:tabard` while leaving free-hanging lower skirts untouched.
+/// Smoothly lifts rigid cloak shells over fitted `belt` wardrobe geometry so
+/// belt straps/pouches never poke through deep cloak waist pleats.
+pub(crate) fn clear_cloak_over_belt(
+    garments: &mut FittedGarments,
+    wardrobe: &crate::wardrobe::Worn,
+    pieces: &[crate::wardrobe::WardrobePiece],
+    lod: Lod,
+) {
+    let mut belt_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    for part in &wardrobe.parts {
+        if pieces.get(part.piece).is_some_and(|p| p.slot == "belt") {
+            let pos_c = part.positions.as_chunks::<3>().0;
+            let nrm_c = part.normals.as_chunks::<3>().0;
+            for (&p, &n) in pos_c.iter().zip(nrm_c.iter()) {
+                let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if nl >= 1e-5 {
+                    belt_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
+                }
+            }
+        }
+    }
+    if belt_pts.len() < 4 {
+        return;
+    }
+    for garment in &mut garments.rigid {
+        if garment.slot != "cloak" {
+            continue;
+        }
+        if clear_cloak_over_points(
+            &mut garment.positions,
+            &garment.normals,
+            &garment.indices,
+            &belt_pts,
+            lod,
+            0.012,
+            0.012,
+        ) {
+            garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+        }
+    }
+}
+
+/// Smoothly lifts cloak vertices along their own smoothed outward surface
+/// normals wherever fitted inner torso garments (`top` and `armor`, excluding
+/// forearm sleeves) protrude through the cloak. Uses continuous normal-projected
+/// penetration with mesh-graph ramp propagation and clamped Laplacian relaxation
+/// so the cloak stays one smooth draped surface (no cell stepping, shoulder
+/// balloons, or collar slivers) while clearing breastplates, backplates, and
+/// tunic shoulders across both `Low` and `Medium` LODs.
 fn clear_cloak_over_inner_garments(
     cloak_positions: &mut [f32],
+    cloak_normals: &[f32],
+    cloak_indices: &[u32],
     inner_garments: &[FittedGarment],
+    joint_ids: &[String],
     lod: Lod,
 ) -> bool {
-    const Y_BINS: usize = 32;
-    const AZ_BINS: usize = 48;
+    let is_arm_joint = |j: u16| -> bool {
+        joint_ids.get(usize::from(j)).is_some_and(|id| {
+            matches!(
+                id.as_str(),
+                "mixamorig:LeftArm"
+                    | "mixamorig:LeftForeArm"
+                    | "mixamorig:LeftHand"
+                    | "mixamorig:RightArm"
+                    | "mixamorig:RightForeArm"
+                    | "mixamorig:RightHand"
+            )
+        })
+    };
 
-    let mut sum_x = 0.0f32;
-    let mut sum_z = 0.0f32;
-    let mut count = 0usize;
-    let mut y_min = f32::INFINITY;
-    let mut y_max = f32::NEG_INFINITY;
+    let mut inner_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
     for g in inner_garments {
         if g.slot != "top" && g.slot != "armor" {
             continue;
         }
-        for (v, p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
+        let pos_c = g.positions.as_chunks::<3>().0;
+        let nrm_c = g.normals.as_chunks::<3>().0;
+        for (v, (&p, &n)) in pos_c.iter().zip(nrm_c.iter()).enumerate() {
             if (g.flags[v] & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
                 continue;
             }
-            sum_x += p[0];
-            sum_z += p[2];
-            count += 1;
-            y_min = y_min.min(p[1]);
-            y_max = y_max.max(p[1]);
+            // Exclude upper-arm / short-sleeve vertices weighted to arm joints
+            // so sleeves never push the cloak's outer shoulder edges sideways.
+            let arm_w: f32 = (0..4)
+                .filter(|&k| is_arm_joint(g.joints_4[v][k]))
+                .map(|k| g.weights_4[v][k])
+                .sum();
+            if arm_w >= 0.15 {
+                continue;
+            }
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nl < 1e-5 {
+                continue;
+            }
+            inner_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
         }
     }
-    if count < 8 || y_max <= y_min + 1e-3 {
+    let (base_margin, shoulder_margin) = match lod {
+        Lod::Medium => (0.015f32, 0.021f32),
+        Lod::Low => (0.016f32, 0.023f32),
+    };
+    clear_cloak_over_points(
+        cloak_positions,
+        cloak_normals,
+        cloak_indices,
+        &inner_pts,
+        lod,
+        base_margin,
+        shoulder_margin,
+    )
+}
+
+fn clear_cloak_over_points(
+    cloak_positions: &mut [f32],
+    cloak_normals: &[f32],
+    cloak_indices: &[u32],
+    inner_pts: &[([f32; 3], [f32; 3])],
+    lod: Lod,
+    base_margin: f32,
+    shoulder_margin: f32,
+) -> bool {
+    const BUCKETS: usize = 16;
+    const H_MAX: f32 = 0.068;
+
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    let mut cx = 0.0f32;
+    let mut cz = 0.0f32;
+    for &(p, _) in inner_pts {
+        y_min = y_min.min(p[1]);
+        y_max = y_max.max(p[1]);
+        cx += p[0];
+        cz += p[2];
+    }
+    if inner_pts.len() < 4 || y_max <= y_min + 1e-3 {
+        return false;
+    }
+    cx /= inner_pts.len() as f32;
+    cz /= inner_pts.len() as f32;
+
+    // Partition inner vertices into Y slices so each cloak vertex visits only
+    // nearby heights.
+    let y_span = y_max - y_min;
+    let bucket_of = |y: f32| -> usize {
+        let t = ((y - y_min) / y_span).clamp(0.0, 1.0);
+        (t * (BUCKETS - 1) as f32).floor() as usize
+    };
+    let mut buckets: [Vec<([f32; 3], [f32; 3])>; BUCKETS] = std::array::from_fn(|_| Vec::new());
+    for &pt in inner_pts {
+        buckets[bucket_of(pt.0[1])].push(pt);
+    }
+
+    let nv = cloak_positions.len() / 3;
+    let pos_chunks = cloak_positions.as_chunks::<3>().0;
+    let nrm_chunks = cloak_normals.as_chunks::<3>().0;
+
+    // Build 1-ring vertex adjacency from the cloak's triangles so push
+    // directions and displacement magnitudes vary smoothly across neighbouring
+    // vertices.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut add_edge = |a: usize, b: usize| {
+        if a != b {
+            if !adj[a].contains(&b) {
+                adj[a].push(b);
+            }
+            if !adj[b].contains(&a) {
+                adj[b].push(a);
+            }
+        }
+    };
+    for tri in cloak_indices.as_chunks::<3>().0 {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        add_edge(a, b);
+        add_edge(b, c);
+        add_edge(c, a);
+    }
+
+    // Smooth push directions across 2 rings BEFORE measuring penetration so
+    // folded hem/collar boundary normals align with the surrounding panel and
+    // displacement runs along the exact axis penetration was measured on.
+    let mut dirs: Vec<[f32; 3]> = nrm_chunks
+        .iter()
+        .map(|&n| {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if len > 1e-5 {
+                [n[0] / len, n[1] / len, n[2] / len]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        })
+        .collect();
+    let mut dirs_next = vec![[0.0f32; 3]; nv];
+    for _ in 0..2 {
+        for v in 0..nv {
+            let mut sx = dirs[v][0];
+            let mut sy = dirs[v][1];
+            let mut sz = dirs[v][2];
+            for &nb in &adj[v] {
+                sx += dirs[nb][0];
+                sy += dirs[nb][1];
+                sz += dirs[nb][2];
+            }
+            let len = (sx * sx + sy * sy + sz * sz).sqrt();
+            dirs_next[v] = if len > 1e-5 {
+                [sx / len, sy / len, sz / len]
+            } else {
+                dirs[v]
+            };
+        }
+        std::mem::swap(&mut dirs, &mut dirs_next);
+    }
+
+    let (r_core, r_outer) = match lod {
+        Lod::Medium => (0.024f32, 0.074f32),
+        Lod::Low => (0.040f32, 0.088f32),
+    };
+    let r_outer_sq = r_outer * r_outer;
+    let inv_falloff = 1.0 / (r_outer - r_core).max(1e-4);
+    let shoulder_y0 = y_max - 0.20;
+    let shoulder_y1 = y_max - 0.10;
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let mut raw_push = vec![0.0f32; nv];
+    let mut any_push = false;
+
+    for v in 0..nv {
+        let p = pos_chunks[v];
+        if p[1] < y_min - r_outer || p[1] > y_max + r_outer {
+            continue;
+        }
+        let n = dirs[v];
+        if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 0.25 {
+            continue;
+        }
+        // Skip inward-curled edge vertices whose normal faces back across the
+        // torso rather than outward (prevents back-cape folds from grabbing the
+        // chest/breastplate and blowing outward through the armpit).
+        let rx = p[0] - cx;
+        let rz = p[2] - cz;
+        let r_len = (rx * rx + rz * rz).sqrt();
+        if r_len > 1e-3 {
+            let r_dot = (rx * n[0] + rz * n[2]) / r_len;
+            if r_dot < 0.20 && n[1] < 0.45 {
+                continue;
+            }
+        }
+        let margin = base_margin
+            + (shoulder_margin - base_margin) * smoothstep(shoulder_y0, shoulder_y1, p[1]);
+        let b_lo = bucket_of(p[1] - r_outer);
+        let b_hi = bucket_of(p[1] + r_outer);
+        let mut need = 0.0f32;
+        for bucket in &buckets[b_lo..=b_hi] {
+            for &(q, qn) in bucket {
+                // Only clear inner faces oriented on the same side of the body
+                // (ignores solidified plate inner shells and opposite-side walls
+                // while keeping curved shoulder-ridge faces).
+                if n[0] * qn[0] + n[1] * qn[1] + n[2] * qn[2] < 0.05 {
+                    continue;
+                }
+                let dx = q[0] - p[0];
+                let dy = q[1] - p[1];
+                let dz = q[2] - p[2];
+                let h = dx * n[0] + dy * n[1] + dz * n[2];
+                if h <= -margin || h > H_MAX {
+                    continue;
+                }
+                let d2 = dx * dx + dy * dy + dz * dz;
+                let t2 = (d2 - h * h).max(0.0);
+                if t2 >= r_outer_sq {
+                    continue;
+                }
+                let wt = if t2 <= r_core * r_core {
+                    1.0
+                } else {
+                    let u = ((t2.sqrt() - r_core) * inv_falloff).clamp(0.0, 1.0);
+                    1.0 - u * u * (3.0 - 2.0 * u)
+                };
+                need = need.max((h + margin) * wt);
+            }
+        }
+        if need > 0.0 {
+            raw_push[v] = need;
+            any_push = true;
+        }
+    }
+    if !any_push {
         return false;
     }
 
-    let cx = sum_x / count as f32;
-    let cz = sum_z / count as f32;
-    let y_span = y_max - y_min;
-    let mut env_r = [0.0f32; Y_BINS * AZ_BINS];
-    let inv_two_pi = 1.0 / std::f32::consts::TAU;
-
-    let bin_of = |x: f32, y: f32, z: f32| -> (usize, usize, f32) {
-        let ty = ((y - y_min) / y_span).clamp(0.0, 1.0);
-        let yb = (ty * (Y_BINS - 1) as f32).round() as usize;
-        let dx = x - cx;
-        let dz = z - cz;
-        let az = (dx.atan2(dz) + std::f32::consts::PI) * inv_two_pi;
-        let ab = ((az * AZ_BINS as f32).floor() as isize).rem_euclid(AZ_BINS as isize) as usize;
-        (yb, ab, dx.hypot(dz))
-    };
-
-    for g in inner_garments {
-        if g.slot != "top" && g.slot != "armor" {
-            continue;
-        }
-        for (v, p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
-            if (g.flags[v] & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
-                continue;
-            }
-            let (yb, ab, r) = bin_of(p[0], p[1], p[2]);
-            let cell = &mut env_r[yb * AZ_BINS + ab];
-            *cell = cell.max(r);
-        }
-    }
-
-    let (y_pad, az_pad, base_margin) = match lod {
-        Lod::Medium => (1isize, 1isize, 0.016f32),
-        Lod::Low => (2isize, 2isize, 0.022f32),
-    };
-    let shoulder_y = y_max - 0.16;
-
-    let mut changed = false;
-    for p in cloak_positions.as_chunks_mut::<3>().0 {
-        if p[1] < y_min - 0.015 || p[1] > y_max + 0.030 {
-            continue;
-        }
-        let (yb, ab, r) = bin_of(p[0], p[1], p[2]);
-        let mut inner_r = 0.0f32;
-        for dy in -y_pad..=y_pad {
-            let yy = (yb as isize + dy).clamp(0, (Y_BINS - 1) as isize) as usize;
-            for da in -az_pad..=az_pad {
-                let aa = (ab as isize + da).rem_euclid(AZ_BINS as isize) as usize;
-                inner_r = inner_r.max(env_r[yy * AZ_BINS + aa]);
-            }
-        }
-        if inner_r <= 0.0 {
-            continue;
-        }
-        // Extra clearance over the upper shoulder blades where shoulder-skinned
-        // tops swing relative to torso-only rigid cloaks during walk clips.
-        let margin = if p[1] >= shoulder_y {
-            base_margin.max(0.024)
-        } else {
-            base_margin
-        };
-        let min_r = inner_r + margin;
-        if r < min_r {
-            let dx = p[0] - cx;
-            let dz = p[2] - cz;
-            if r > 1e-4 {
-                let s = min_r / r;
-                p[0] = cx + dx * s;
-                p[2] = cz + dz * s;
+    // Propagate and relax the scalar push field while preserving >= raw_push[v]
+    // everywhere: 4 ramp passes spread lifts smoothly into adjacent skirt/collar
+    // rings, followed by 4 clamped Laplacian passes for smooth curvature.
+    let mut push = raw_push.clone();
+    let mut push_next = vec![0.0f32; nv];
+    for _ in 0..4 {
+        for v in 0..nv {
+            if adj[v].is_empty() {
+                push_next[v] = push[v];
             } else {
-                p[2] = cz - min_r;
+                let avg = adj[v].iter().map(|&nb| push[nb]).sum::<f32>() / adj[v].len() as f32;
+                push_next[v] = push[v].max(avg * 0.85);
             }
-            changed = true;
+        }
+        std::mem::swap(&mut push, &mut push_next);
+    }
+    for _ in 0..4 {
+        for v in 0..nv {
+            if adj[v].is_empty() {
+                push_next[v] = push[v];
+            } else {
+                let avg = adj[v].iter().map(|&nb| push[nb]).sum::<f32>() / adj[v].len() as f32;
+                push_next[v] = (0.5 * push[v] + 0.5 * avg).max(raw_push[v]);
+            }
+        }
+        std::mem::swap(&mut push, &mut push_next);
+    }
+
+    for (v, p) in cloak_positions
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let amt = push[v];
+        if amt > 0.0 {
+            let d = dirs[v];
+            p[0] += d[0] * amt;
+            p[1] += d[1] * amt;
+            p[2] += d[2] * amt;
         }
     }
-    changed
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

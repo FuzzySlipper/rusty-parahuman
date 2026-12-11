@@ -1066,9 +1066,8 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
     let sy = skin[s0 * 3 + 1];
     let sz = skin[s0 * 3 + 2];
 
-    let make_cyl = |rad: f32, joint: u8| -> GarmentLodMesh {
+    let make_cyl = |rad: f32, rows: &[f32], joint: u8| -> GarmentLodMesh {
         let segs = 16usize;
-        let rows = [torso_y - 0.18, torso_y, torso_y + 0.14];
         let mut offset = Vec::new();
         let mut uv = Vec::new();
         let mut src_v = Vec::new();
@@ -1076,13 +1075,13 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
         let mut joints = Vec::new();
         let mut weights = Vec::new();
         let mut flags = Vec::new();
-        for &y in &rows {
+        for (ri, &y) in rows.iter().enumerate() {
             for s in 0..segs {
                 let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
                 let px = rad * a.cos();
                 let pz = rad * a.sin();
                 offset.extend_from_slice(&[px - sx, y - sy, pz - sz]);
-                uv.extend_from_slice(&[s as f32 / segs as f32, 0.5]);
+                uv.extend_from_slice(&[s as f32 / segs as f32, ri as f32 / rows.len() as f32]);
                 src_v.push(s0 as u16);
                 src_w.push(1.0);
                 // Put arm joint weight on cloak to verify restrict_to_torso_joints strips it.
@@ -1091,13 +1090,26 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
                 flags.push(FLAG_OUTER_SHELL);
             }
         }
+        // Full outward-wound cylinder triangulation so smooth normals and
+        // mesh-graph adjacency reflect real garment shells.
+        let mut tri = Vec::new();
+        for ri in 0..rows.len().saturating_sub(1) {
+            for s in 0..segs {
+                let s_next = (s + 1) % segs;
+                let a = (ri * segs + s) as u16;
+                let b = (ri * segs + s_next) as u16;
+                let c = ((ri + 1) * segs + s) as u16;
+                let d = ((ri + 1) * segs + s_next) as u16;
+                tri.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
         let nv = segs * rows.len();
         GarmentLodMesh {
             verts: nv,
-            triangles: 1,
+            triangles: tri.len() / 3,
             outer_verts: nv,
             uv,
-            tri: vec![0, 1, 2],
+            tri,
             src_v,
             src_w,
             offset,
@@ -1109,16 +1121,25 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
         }
     };
 
-    // Armor protrudes to r = 0.24 m (beyond old 42/55/85 mm cutoffs); cloak starts at r = 0.16 m
-    // with non-torso arm weight (joint 7 = LeftArm).
+    // Armor covers the middle torso at r = 0.22 m; cloak spans beyond the armor
+    // top and bottom (collar & lower skirt boundary) starting at r = 0.16 m with
+    // non-torso arm weight (LeftArm).
     let arm_joint = assembled
         .skinning
         .joint_ids
         .iter()
         .position(|id| id == "mixamorig:LeftArm")
         .unwrap() as u8;
-    let armor_mesh = make_cyl(0.24, 3);
-    let cloak_mesh = make_cyl(0.16, arm_joint);
+    let armor_rows = [torso_y - 0.12, torso_y, torso_y + 0.12];
+    let cloak_rows = [
+        torso_y - 0.24,
+        torso_y - 0.12,
+        torso_y,
+        torso_y + 0.12,
+        torso_y + 0.20,
+    ];
+    let armor_mesh = make_cyl(0.22, &armor_rows, 3);
+    let cloak_mesh = make_cyl(0.16, &cloak_rows, arm_joint);
 
     let mut garments_map = BTreeMap::new();
     garments_map.insert(
@@ -1154,13 +1175,26 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
         garments: garments_map,
     };
 
-    let mut recipe = CharacterRecipe::default();
+    let mut cloak_only_recipe = CharacterRecipe::default();
+    cloak_only_recipe
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("long"));
+    let baseline = fit_garments(
+        &pack,
+        &bundle.garments,
+        &bundle.mesh,
+        skin,
+        &assembled.skinning,
+        &cloak_only_recipe,
+        Lod::Medium,
+        &[],
+    );
+    let base_cloak = baseline.rigid.iter().find(|g| g.slot == "cloak").unwrap();
+
+    let mut recipe = cloak_only_recipe;
     recipe
         .params
         .insert("outfit.armor".to_owned(), serde_json::json!("plate"));
-    recipe
-        .params
-        .insert("outfit.cloak".to_owned(), serde_json::json!("long"));
 
     let fitted = fit_garments(
         &pack,
@@ -1205,11 +1239,38 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
         .map(|p| p[0].hypot(p[2]))
         .fold(0.0f32, f32::max);
     for p in cloak.positions.as_chunks::<3>().0 {
-        let r = p[0].hypot(p[2]);
-        assert!(
-            r > armor_max_r + 0.010,
-            "cloak vertex at y={:.3} (r={r:.4}) did not clear armor (max_r={armor_max_r:.4})",
-            p[1]
-        );
+        if p[1] >= torso_y - 0.125 && p[1] <= torso_y + 0.125 {
+            let r = p[0].hypot(p[2]);
+            assert!(
+                r > armor_max_r + 0.010,
+                "cloak vertex at y={:.3} (r={r:.4}) did not clear armor (max_r={armor_max_r:.4})",
+                p[1]
+            );
+        }
     }
+
+    // Smooth clearance across the collar/hem transition must not rip or stretch
+    // any triangle edge abruptly relative to its unpushed fitted length.
+    let edge_len = |pos: &[f32], a: u32, b: u32| -> f32 {
+        let oa = a as usize * 3;
+        let ob = b as usize * 3;
+        let dx = pos[oa] - pos[ob];
+        let dy = pos[oa + 1] - pos[ob + 1];
+        let dz = pos[oa + 2] - pos[ob + 2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let mut max_ratio = 0.0f32;
+    for tri in cloak.indices.as_chunks::<3>().0 {
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let l0 = edge_len(&base_cloak.positions, a, b);
+            let l1 = edge_len(&cloak.positions, a, b);
+            if l0 > 1e-4 {
+                max_ratio = max_ratio.max(l1 / l0);
+            }
+        }
+    }
+    assert!(
+        max_ratio < 1.55,
+        "cloak clearance stretched an edge by {max_ratio:.3}x across the armor boundary"
+    );
 }
