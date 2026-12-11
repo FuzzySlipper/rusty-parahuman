@@ -46,8 +46,8 @@ pub use garments::{
     FLAG_WAIST_BAND,
 };
 pub use glb::{
-    worn_material_pieces, write_body_glb, write_character_glb, BodySurface, GlbExtras,
-    WornMaterialEntry,
+    build_character_glb, worn_material_pieces, write_body_glb, BodySurface, BuiltGlb,
+    CharacterGlbOptions, GlbMaterialKind, GlbMaterialSlot, WornMaterialEntry,
 };
 pub use morph::{BodyMeshData, FaceLandmarks};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};

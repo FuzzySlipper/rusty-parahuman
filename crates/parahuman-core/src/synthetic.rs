@@ -231,7 +231,7 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             "mirror": *slot == "boots",
             "fit": match *slot {
                 "boots" => json!({ "sourceSide": "R" }),
-                "beard" => json!({ "tintable": true }),
+                "beard" => json!({ "tintable": true, "scaleMult": [0.95, 1.0, 1.0] }),
                 _ => json!({}),
             },
         })).collect::<Vec<_>>(),

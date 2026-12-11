@@ -53,8 +53,7 @@ pub fn worn_material_pieces(worn: &Worn) -> Vec<WornMaterialEntry> {
     entries
 }
 
-/// Converts an sRGB `[r, g, b]` tint (neutral-silver normalized by `1 / 0.78`
-/// for Asset Studio tintable beards) to linear RGBA factors.
+/// Converts an sRGB `[r, g, b]` triple (0..=255) to linear RGB `[0.0..=1.0]`.
 pub fn srgb_to_linear_rgb(rgb: [u8; 3]) -> [f32; 3] {
     rgb.map(|byte| {
         let c = f32::from(byte) / 255.0;
@@ -66,9 +65,58 @@ pub fn srgb_to_linear_rgb(rgb: [u8; 3]) -> [f32; 3] {
     })
 }
 
-/// Optional extra skinned surfaces merged into a body GLB by [`write_character_glb`].
-#[derive(Default)]
-pub struct GlbExtras<'a> {
+/// Identifies what one material slot in a [`BuiltGlb`] represents so consumers
+/// never have to re-derive material slots from the GLB's layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlbMaterialKind {
+    Skin,
+    WardrobePiece {
+        piece: usize,
+        tint_srgb: Option<[u8; 3]>,
+    },
+    Mouth,
+    EyeSclera,
+    EyeIris,
+    Garment {
+        id: String,
+        slot: String,
+        texture_file: Option<String>,
+        nearest: bool,
+        color_srgb: [u8; 3],
+    },
+}
+
+/// One material slot entry in a [`BuiltGlb`], in exact glTF material index order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlbMaterialSlot {
+    pub slot: u32,
+    pub name: String,
+    pub kind: GlbMaterialKind,
+}
+
+/// A built skinned character GLB together with everything an engine consumer
+/// needs to admit and bind it without re-parsing the GLB or re-deriving its
+/// layout (bounds, material table, joint names, morph target names).
+#[derive(Debug, Clone)]
+pub struct BuiltGlb {
+    pub bytes: Vec<u8>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub materials: Vec<GlbMaterialSlot>,
+    pub joint_ids: Vec<String>,
+    pub morph_target_names: Vec<String>,
+}
+
+/// Inputs to [`build_character_glb`].
+pub struct CharacterGlbOptions<'a> {
+    pub body: &'a BodyMeshData,
+    pub skinning: &'a QuantizedSkinning,
+    pub rig: &'a FittedRig,
+    pub surface: BodySurface<'a>,
+    pub worn: &'a Worn,
+    pub pieces: &'a [WardrobePiece],
+    pub piece_textures: bool,
+    pub face: Option<&'a Face>,
     /// Procedural 3D eyeballs (sclera + iris) re-posed into the target rig rest.
     pub eyes: Option<&'a Eyeballs>,
     /// Optional PNG-encoded iris texture for the iris primitive.
@@ -82,15 +130,9 @@ pub struct GlbExtras<'a> {
     pub garment_textures: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 
-/// Writes `body` and its `worn` wardrobe (re-posed into `rig`'s rest),
-/// skinned by `skinning` to `rig`, as GLB bytes: the joints as nodes under
-/// their parents with the root at the scene's top, then a `body` node
-/// holding the body's skinned mesh, optional `worn` node for static worn parts
-/// and mouth interior, and optional `worn-morph` node for worn parts carrying
-/// facial morph targets (e.g. a 3D beard). A `face` puts its expressions on
-/// the body's mesh as morph targets named in `extras.targetNames`. Pieces'
-/// textures are written into the GLB when `piece_textures` is set; otherwise
-/// their materials keep only their factors. The same inputs write the same bytes.
+/// Writes `body` and its `worn` wardrobe (re-posed into `rig`'s rest) as GLB
+/// bytes without eyes or garments. Prefer [`build_character_glb`] when a
+/// consumer needs the material table, bounds, joints, or morph target names.
 #[allow(clippy::too_many_arguments)]
 pub fn write_body_glb(
     body: &BodyMeshData,
@@ -102,7 +144,7 @@ pub fn write_body_glb(
     piece_textures: bool,
     face: Option<&Face>,
 ) -> Vec<u8> {
-    write_character_glb(
+    build_character_glb(CharacterGlbOptions {
         body,
         skinning,
         rig,
@@ -111,25 +153,48 @@ pub fn write_body_glb(
         pieces,
         piece_textures,
         face,
-        GlbExtras::default(),
-    )
+        eyes: None,
+        iris_png: None,
+        iris_nearest: true,
+        garments: None,
+        garment_textures: None,
+    })
+    .bytes
 }
 
-/// Like [`write_body_glb`], additionally emitting procedural eyeballs (sclera
-/// + iris) and rigid-baked canonical garment shells from `extras`.
-#[allow(clippy::too_many_arguments)]
-pub fn write_character_glb(
-    body: &BodyMeshData,
-    skinning: &QuantizedSkinning,
-    rig: &FittedRig,
-    surface: BodySurface<'_>,
-    worn: &Worn,
-    pieces: &[WardrobePiece],
-    piece_textures: bool,
-    face: Option<&Face>,
-    extras: GlbExtras<'_>,
-) -> Vec<u8> {
+/// Builds a skinned glTF 2.0 binary for a character together with its combined
+/// bounds, ordered material table, joint names, and morph target names.
+///
+/// The same inputs always produce identical bytes.
+pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
+    let CharacterGlbOptions {
+        body,
+        skinning,
+        rig,
+        surface,
+        worn,
+        pieces,
+        piece_textures,
+        face,
+        eyes,
+        iris_png,
+        iris_nearest,
+        garments,
+        garment_textures,
+    } = opts;
     let mut bin = Binary::default();
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    let mut include_bounds = |positions: &[f32]| {
+        for p in positions.as_chunks::<3>().0 {
+            for a in 0..3 {
+                bounds_min[a] = bounds_min[a].min(p[a]);
+                bounds_max[a] = bounds_max[a].max(p[a]);
+            }
+        }
+    };
+    include_bounds(&body.positions);
+
     let mut body_primitive = bin.primitive(
         &body.positions,
         &body.normals,
@@ -140,16 +205,22 @@ pub fn write_character_glb(
         0,
     );
     let mut body_mesh = json!({ "name": "body" });
+    let mut morph_target_names = Vec::new();
     if let Some(face) = face {
         let targets: Vec<Value> = face
             .targets
             .iter()
             .map(|target| json!({ "POSITION": bin.sparse_vec3(&target.deltas) }))
             .collect();
+        morph_target_names = face
+            .targets
+            .iter()
+            .map(|target| target.name.to_owned())
+            .collect();
         body_primitive["targets"] = Value::Array(targets);
         body_mesh["weights"] = json!(vec![0.0f32; face.targets.len()]);
         body_mesh["extras"] = json!({
-            "targetNames": face.targets.iter().map(|target| target.name).collect::<Vec<_>>(),
+            "targetNames": morph_target_names,
         });
     }
     body_mesh["primitives"] = json!([body_primitive]);
@@ -159,6 +230,7 @@ pub fn write_character_glb(
     let mut morph_meshes: Vec<(&str, Value)> = Vec::new();
 
     for part in &worn.parts {
+        include_bounds(&part.positions);
         let entry = WornMaterialEntry {
             piece: part.piece,
             tint_srgb: part.tint_srgb,
@@ -202,6 +274,7 @@ pub fn write_character_glb(
     let mut next_slot = 1 + material_entries.len();
     if let Some(face) = face {
         let mouth = &face.mouth;
+        include_bounds(&mouth.positions);
         static_primitives.push(bin.primitive(
             &mouth.positions,
             &mouth.normals,
@@ -213,10 +286,12 @@ pub fn write_character_glb(
         ));
         next_slot += 1;
     }
-    let eyes_slots = if let Some(eyes) = extras.eyes {
+    if let Some(eyes) = eyes {
         let sclera_slot = next_slot;
         let iris_slot = next_slot + 1;
         next_slot += 2;
+        include_bounds(&eyes.sclera.positions);
+        include_bounds(&eyes.iris.positions);
         static_primitives.push(bin.primitive(
             &eyes.sclera.positions,
             &eyes.sclera.normals,
@@ -235,16 +310,13 @@ pub fn write_character_glb(
             &eyes.iris.indices,
             iris_slot,
         ));
-        Some((sclera_slot, iris_slot))
-    } else {
-        None
-    };
-    let garment_first_slot = next_slot;
-    if let Some(garments) = extras.garments {
+    }
+    if let Some(garments) = garments {
         for g in &garments.rigid {
             if g.indices.is_empty() {
                 continue;
             }
+            include_bounds(&g.positions);
             static_primitives.push(bin.primitive(
                 &g.positions,
                 &g.normals,
@@ -257,7 +329,6 @@ pub fn write_character_glb(
             next_slot += 1;
         }
     }
-    let _ = (eyes_slots, garment_first_slot);
     let inverse_binds: Vec<f32> = rig.inverse_binds.iter().flatten().copied().collect();
     let inverse_binds = bin.accessor(
         f32_bytes(&inverse_binds),
@@ -355,18 +426,21 @@ pub fn write_character_glb(
             },
         }),
     }];
+    let mut material_table = vec![GlbMaterialSlot {
+        slot: 0,
+        name: "skin".to_owned(),
+        kind: GlbMaterialKind::Skin,
+    }];
     for entry in &material_entries {
         let piece = &pieces[entry.piece];
         let surface = &piece.material;
+        // Matches Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`
+        // (`mat.color.set(tintHex)`): runtime beard tint replaces the material's
+        // baseColorFactor RGB (preserving alpha) rather than multiplying it.
         let base_color = match entry.tint_srgb {
             Some(rgb) => {
                 let lin = srgb_to_linear_rgb(rgb);
-                [
-                    surface.base_color[0] * lin[0],
-                    surface.base_color[1] * lin[1],
-                    surface.base_color[2] * lin[2],
-                    surface.base_color[3],
-                ]
+                [lin[0], lin[1], lin[2], surface.base_color[3]]
             }
             None => surface.base_color,
         };
@@ -385,13 +459,27 @@ pub fn write_character_glb(
             );
             pbr["baseColorTexture"] = json!({ "index": index });
         }
+        let name = format!("{}/{}", piece.slot, piece.id);
+        material_table.push(GlbMaterialSlot {
+            slot: materials.len() as u32,
+            name: name.clone(),
+            kind: GlbMaterialKind::WardrobePiece {
+                piece: entry.piece,
+                tint_srgb: entry.tint_srgb,
+            },
+        });
         materials.push(json!({
-            "name": format!("{}/{}", piece.slot, piece.id),
+            "name": name,
             "pbrMetallicRoughness": pbr,
             "doubleSided": surface.double_sided,
         }));
     }
     if face.is_some() {
+        material_table.push(GlbMaterialSlot {
+            slot: materials.len() as u32,
+            name: "mouth".to_owned(),
+            kind: GlbMaterialKind::Mouth,
+        });
         materials.push(json!({
             "name": "mouth",
             "pbrMetallicRoughness": {
@@ -401,7 +489,12 @@ pub fn write_character_glb(
             },
         }));
     }
-    if extras.eyes.is_some() {
+    if eyes.is_some() {
+        material_table.push(GlbMaterialSlot {
+            slot: materials.len() as u32,
+            name: "eye/sclera".to_owned(),
+            kind: GlbMaterialKind::EyeSclera,
+        });
         materials.push(json!({
             "name": "eye/sclera",
             "pbrMetallicRoughness": {
@@ -415,8 +508,8 @@ pub fn write_character_glb(
             "metallicFactor": 0.0,
             "roughnessFactor": 0.12,
         });
-        if let Some(png) = extras.iris_png {
-            let filter = if extras.iris_nearest { NEAREST } else { LINEAR };
+        if let Some(png) = iris_png {
+            let filter = if iris_nearest { NEAREST } else { LINEAR };
             let index = texture(
                 &mut bin,
                 png,
@@ -430,12 +523,17 @@ pub fn write_character_glb(
             );
             iris_pbr["baseColorTexture"] = json!({ "index": index });
         }
+        material_table.push(GlbMaterialSlot {
+            slot: materials.len() as u32,
+            name: "eye/iris".to_owned(),
+            kind: GlbMaterialKind::EyeIris,
+        });
         materials.push(json!({
             "name": "eye/iris",
             "pbrMetallicRoughness": iris_pbr,
         }));
     }
-    if let Some(garments) = extras.garments {
+    if let Some(garments) = garments {
         for g in &garments.rigid {
             if g.indices.is_empty() {
                 continue;
@@ -447,7 +545,7 @@ pub fn write_character_glb(
                 "metallicFactor": if is_armor { 0.65 } else { 0.0 },
                 "roughnessFactor": if is_armor { 0.35 } else { 0.85 },
             });
-            if let (Some(file), Some(tex_map)) = (&g.texture_file, extras.garment_textures) {
+            if let (Some(file), Some(tex_map)) = (&g.texture_file, garment_textures) {
                 if let Some(bytes) = tex_map.get(file) {
                     let filter = if g.nearest { NEAREST } else { LINEAR };
                     let index = texture(
@@ -464,8 +562,20 @@ pub fn write_character_glb(
                     pbr["baseColorTexture"] = json!({ "index": index });
                 }
             }
+            let name = format!("garment/{}", g.id);
+            material_table.push(GlbMaterialSlot {
+                slot: materials.len() as u32,
+                name: name.clone(),
+                kind: GlbMaterialKind::Garment {
+                    id: g.id.clone(),
+                    slot: g.slot.clone(),
+                    texture_file: g.texture_file.clone(),
+                    nearest: g.nearest,
+                    color_srgb: g.color_srgb,
+                },
+            });
             materials.push(json!({
-                "name": format!("garment/{}", g.id),
+                "name": name,
                 "pbrMetallicRoughness": pbr,
                 "doubleSided": !is_armor,
             }));
@@ -496,7 +606,18 @@ pub fn write_character_glb(
     out.extend_from_slice(&(bin.bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\0");
     out.extend_from_slice(&bin.bytes);
-    out
+    if !bounds_min[0].is_finite() {
+        bounds_min = [0.0; 3];
+        bounds_max = [0.0; 3];
+    }
+    BuiltGlb {
+        bytes: out,
+        bounds_min,
+        bounds_max,
+        materials: material_table,
+        joint_ids: rig.joint_ids.clone(),
+        morph_target_names,
+    }
 }
 
 #[derive(Default)]

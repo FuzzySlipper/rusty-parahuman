@@ -77,7 +77,7 @@ impl WardrobePiece {
         let mut material = None;
 
         let nodes = doc["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let world_transforms = compute_node_world_transforms(&doc, nodes);
+        let world_transforms = compute_node_world_transforms(nodes);
 
         for (node_idx, node) in nodes.iter().enumerate() {
             let Some(mesh) = node["mesh"].as_u64() else {
@@ -90,8 +90,8 @@ impl WardrobePiece {
                 .into_iter()
                 .flatten()
             {
-                let mode = primitive["mode"].as_u64().unwrap_or(4);
-                if !matches!(mode, 4..=6) {
+                // Real exports contain triangle lists (mode 4) only.
+                if primitive["mode"].as_u64().unwrap_or(4) != 4 {
                     continue;
                 }
                 let base = positions.len() as u32;
@@ -115,36 +115,8 @@ impl WardrobePiece {
                     (0..count as u32).collect()
                 };
                 let tri_start = indices.len();
-                match mode {
-                    4 => {
-                        for tri in raw_indices.as_chunks::<3>().0 {
-                            indices.extend([base + tri[0], base + tri[1], base + tri[2]]);
-                        }
-                    }
-                    5 => {
-                        // TRIANGLE_STRIP
-                        for i in 0..raw_indices.len().saturating_sub(2) {
-                            let (a, b, c) =
-                                (raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]);
-                            if i % 2 == 0 {
-                                indices.extend([base + a, base + b, base + c]);
-                            } else {
-                                indices.extend([base + b, base + a, base + c]);
-                            }
-                        }
-                    }
-                    // TRIANGLE_FAN
-                    6 if raw_indices.len() >= 3 => {
-                        let first = raw_indices[0];
-                        for i in 1..raw_indices.len() - 1 {
-                            indices.extend([
-                                base + first,
-                                base + raw_indices[i],
-                                base + raw_indices[i + 1],
-                            ]);
-                        }
-                    }
-                    _ => {}
+                for tri in raw_indices.as_chunks::<3>().0 {
+                    indices.extend([base + tri[0], base + tri[1], base + tri[2]]);
                 }
                 if flipped {
                     for tri in indices[tri_start..].as_chunks_mut::<3>().0 {
@@ -417,8 +389,10 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
         .unwrap_or(fallback)
 }
 
-/// Measures chin/jaw/eye/mouth face anchors for 3D beard placement matching
-/// Asset Studio's `attach_helmet.py` / `parahuman-wardrobe.ts`.
+/// Measures chin/jaw/eye/mouth face anchors for 3D beard placement.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`
+/// (`slot === 'beard'`), using `jawHalfW = eyeX * 2.28`.
 fn measure_beard_target_box(
     body: &BodyRest<'_>,
     head: [f32; 3],
@@ -432,17 +406,7 @@ fn measure_beard_target_box(
             (0.032 * hs, eye_y, eye_y - 0.115 * hs, head[2] + 0.105 * hs)
         }
     };
-    let mut jaw_xs = Vec::new();
-    for p in body.skin_points() {
-        if p[1] >= jaw_y + 0.010 && p[1] <= eye_y - 0.020 && p[2] >= head[2] - 0.025 {
-            jaw_xs.push(p[0].abs());
-        }
-    }
-    let jaw_half_w = if jaw_xs.len() >= 8 {
-        percentile(&mut jaw_xs, 0.98).unwrap_or(eye_x * 2.28)
-    } else {
-        eye_x * 2.28
-    };
+    let jaw_half_w = eye_x * 2.28;
     let bmin = [-jaw_half_w * 1.04, jaw_y - 0.028 * hs, head[2] - 0.008 * hs];
     let bmax = [jaw_half_w * 1.04, eye_y - 0.018 * hs, mouth_z + 0.015 * hs];
     ((bmin, bmax), anchors)
@@ -951,14 +915,6 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Column-major 4x4 identity matrix.
-const MAT4_IDENTITY: [f32; 16] = [
-    1.0, 0.0, 0.0, 0.0, //
-    0.0, 1.0, 0.0, 0.0, //
-    0.0, 0.0, 1.0, 0.0, //
-    0.0, 0.0, 0.0, 1.0,
-];
-
 fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for col in 0..4 {
@@ -1038,7 +994,14 @@ fn node_local_matrix(node: &Value) -> [f32; 16] {
     ]
 }
 
-fn compute_node_world_transforms(doc: &Value, nodes: &[Value]) -> Vec<[f32; 16]> {
+fn node_world_matrix(idx: usize, locals: &[[f32; 16]], parents: &[Option<usize>]) -> [f32; 16] {
+    match parents[idx] {
+        Some(p) => mat4_mul(&node_world_matrix(p, locals, parents), &locals[idx]),
+        None => locals[idx],
+    }
+}
+
+fn compute_node_world_transforms(nodes: &[Value]) -> Vec<[f32; 16]> {
     let n = nodes.len();
     let locals: Vec<[f32; 16]> = nodes.iter().map(node_local_matrix).collect();
     let mut parents = vec![None; n];
@@ -1053,40 +1016,14 @@ fn compute_node_world_transforms(doc: &Value, nodes: &[Value]) -> Vec<[f32; 16]>
             }
         }
     }
-    let mut worlds = vec![MAT4_IDENTITY; n];
-    let mut computed = vec![false; n];
-    let _ = doc;
-    for idx in 0..n {
-        if computed[idx] {
-            continue;
-        }
-        let mut chain = Vec::new();
-        let mut cur = Some(idx);
-        let mut guard = 0;
-        while let Some(c) = cur {
-            if computed[c] || guard > n {
-                break;
-            }
-            chain.push(c);
-            cur = parents[c];
-            guard += 1;
-        }
-        let mut acc = cur.map_or(MAT4_IDENTITY, |p| worlds[p]);
-        for &c in chain.iter().rev() {
-            acc = mat4_mul(&acc, &locals[c]);
-            worlds[c] = acc;
-            computed[c] = true;
-        }
-    }
-    worlds
+    (0..n)
+        .map(|i| node_world_matrix(i, &locals, &parents))
+        .collect()
 }
 
-/// The JSON and BIN chunks of a GLB.
+/// The JSON and BIN chunks of a GLB (length-bounded without magic-byte checks).
 fn glb_chunks(glb: &[u8]) -> Option<(&[u8], &[u8])> {
     let word = |at: usize| Some(u32::from_le_bytes(glb.get(at..at + 4)?.try_into().ok()?));
-    if glb.get(0..4)? != b"glTF" {
-        return None;
-    }
     let json_length = word(12)? as usize;
     let json = glb.get(20..20 + json_length)?;
     let bin_at = 20 + json_length;

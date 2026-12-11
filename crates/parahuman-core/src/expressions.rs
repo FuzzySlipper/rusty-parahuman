@@ -440,6 +440,7 @@ fn build_brow(pos: &[f32], a: &FaceAnchors, up: bool) -> Vec<f32> {
     out
 }
 
+/// Ported from Asset Studio `packages/parahuman/src/kernel/expressions.ts::attachBeardExpressions`.
 fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; pos.len()];
     let jaw_span_x = a.eye_x * 2.45;
@@ -450,6 +451,9 @@ fn build_beard_jaw_delta(pos: &[f32], a: &FaceAnchors, deg: f32, pucker: bool) -
     for (i, c) in pos.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = (c[0], c[1], c[2]);
         let ax = x.abs();
+        if y > y_slit + 0.025 || ax > jaw_span_x {
+            continue;
+        }
         let x_norm = (ax / m_half_w).clamp(0.0, 1.4);
         let local_slit = y_slit + 0.0014 * x_norm * x_norm;
         let below_slit = smoothstep(local_slit + 0.002, local_slit - 0.004, y);

@@ -717,23 +717,31 @@ fn eyeballs_skin_to_optional_eye_joints_and_fit_22_joint_t_pose() {
 
     let iris_tex = body.iris_texture.as_ref().unwrap();
     let iris_png = encode_png_rgba(iris_tex.width, iris_tex.height, &iris_tex.rgba);
-    let glb = parahuman_core::write_character_glb(
-        &body.body,
-        &body.skinning,
-        &rig,
-        BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
-        &body.wardrobe,
-        &bundle.wardrobe_pieces,
-        false,
-        None,
-        parahuman_core::GlbExtras {
-            eyes: Some(&body.eyes),
-            iris_png: Some(&iris_png),
-            iris_nearest: true,
-            garments: None,
-            garment_textures: None,
-        },
-    );
+    let built = parahuman_core::build_character_glb(parahuman_core::CharacterGlbOptions {
+        body: &body.body,
+        skinning: &body.skinning,
+        rig: &rig,
+        surface: BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+        worn: &body.wardrobe,
+        pieces: &bundle.wardrobe_pieces,
+        piece_textures: false,
+        face: None,
+        eyes: Some(&body.eyes),
+        iris_png: Some(&iris_png),
+        iris_nearest: true,
+        garments: None,
+        garment_textures: None,
+    });
+    assert!(built
+        .materials
+        .iter()
+        .any(|m| m.name == "eye/sclera" && m.kind == parahuman_core::GlbMaterialKind::EyeSclera));
+    assert!(built
+        .materials
+        .iter()
+        .any(|m| m.name == "eye/iris" && m.kind == parahuman_core::GlbMaterialKind::EyeIris));
+    assert_eq!(built.joint_ids.len(), 24);
+    let glb = &built.bytes;
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     let mat_names: Vec<&str> = doc["materials"]
@@ -774,23 +782,24 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
 
     let rig = fit_rest(&mut rigid_char.body, &rigid_char.skinning, &t_pose()).unwrap();
     rig.repose_garments(&mut rigid_char.garments);
-    let glb = parahuman_core::write_character_glb(
-        &rigid_char.body,
-        &rigid_char.skinning,
-        &rig,
-        BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
-        &rigid_char.wardrobe,
-        &bundle.wardrobe_pieces,
-        false,
-        None,
-        parahuman_core::GlbExtras {
-            eyes: Some(&rigid_char.eyes),
-            iris_png: None,
-            iris_nearest: true,
-            garments: Some(&rigid_char.garments),
-            garment_textures: Some(bundle.garment_textures()),
-        },
-    );
+    let built = parahuman_core::build_character_glb(parahuman_core::CharacterGlbOptions {
+        body: &rigid_char.body,
+        skinning: &rigid_char.skinning,
+        rig: &rig,
+        surface: BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+        worn: &rigid_char.wardrobe,
+        pieces: &bundle.wardrobe_pieces,
+        piece_textures: false,
+        face: None,
+        eyes: Some(&rigid_char.eyes),
+        iris_png: None,
+        iris_nearest: true,
+        garments: Some(&rigid_char.garments),
+        garment_textures: Some(bundle.garment_textures()),
+    });
+    assert!(built.materials.iter().any(|m| m.name == "garment/tunic"));
+    assert!(built.materials.iter().any(|m| m.name == "garment/cloak"));
+    let glb = &built.bytes;
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     let mat_names: Vec<&str> = doc["materials"]
@@ -836,4 +845,60 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
         .joint_offset
         .iter()
         .all(|v| v.is_finite()));
+}
+
+#[test]
+fn unexpected_schemas_and_missing_optional_files_warn_instead_of_refusing() {
+    let mut files = bundle_files();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(files.get("manifest.json").unwrap()).unwrap();
+    manifest["schema"] = serde_json::json!("parahuman-data/99");
+    files.insert(
+        "manifest.json".to_owned(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let mut bmap: serde_json::Value =
+        serde_json::from_slice(files.get("bone-map.json").unwrap()).unwrap();
+    bmap["schema"] = serde_json::json!("parahuman-bone-map/99");
+    files.insert(
+        "bone-map.json".to_owned(),
+        serde_json::to_vec(&bmap).unwrap(),
+    );
+    files.remove("packs/garments.aspack");
+    files.remove("faces/irises/synth-iris.png");
+
+    let bundle = ParahumanBundle::load(|path| files.get(path).cloned())
+        .expect("trusted bundle warns instead of refusing on schema/missing optional files");
+    assert!(
+        bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("manifest.json") && w.contains("parahuman-data/99")),
+        "warnings={:?}",
+        bundle.warnings
+    );
+    assert!(
+        bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("bone-map.json") && w.contains("parahuman-bone-map/99")),
+        "warnings={:?}",
+        bundle.warnings
+    );
+    assert!(
+        bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("garmentsPack") && w.contains("missing")),
+        "warnings={:?}",
+        bundle.warnings
+    );
+    assert!(
+        bundle
+            .warnings
+            .iter()
+            .any(|w| w.contains("synth-iris") && w.contains("missing")),
+        "warnings={:?}",
+        bundle.warnings
+    );
 }

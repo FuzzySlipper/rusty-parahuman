@@ -45,9 +45,9 @@ impl ParsedAspack {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 16 || &bytes[0..4] != b"ASPK" || bytes[4] != 1 {
+        if bytes.len() < 16 {
             return Err(Error::InvalidAspack(
-                "expected magic \"ASPK\" with version 1".to_owned(),
+                "file is shorter than the 16-byte .aspack header".to_owned(),
             ));
         }
         let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -481,13 +481,20 @@ impl GarmentsPack {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut ignored = Vec::new();
+        Self::from_bytes_with_warnings(bytes, &mut ignored)
+    }
+
+    /// Reads `packs/garments.aspack`, recording non-fatal schema mismatches on
+    /// `warnings` instead of refusing trusted content.
+    pub fn from_bytes_with_warnings(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Self> {
         let pack = ParsedAspack::from_bytes(bytes)?;
         let meta: GarmentsPackMeta = serde_json::from_value(pack.meta.clone())?;
         if meta.schema != "parahuman-garments-pack/1" {
-            return Err(Error::InvalidAspack(format!(
-                "unsupported garments pack schema {:?}",
+            warnings.push(format!(
+                "packs/garments.aspack: unexpected schema {:?} (expected \"parahuman-garments-pack/1\")",
                 meta.schema
-            )));
+            ));
         }
         let mut garments = std::collections::BTreeMap::new();
         for (id, gm) in meta.garments {

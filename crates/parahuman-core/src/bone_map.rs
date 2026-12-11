@@ -7,7 +7,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::aspack::{RawBoneSpec, SkeletonPack};
-use crate::error::{Error, Result};
+#[cfg(feature = "fs")]
+use crate::error::Error;
+use crate::error::Result;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuntimeJointSpec {
@@ -72,12 +74,19 @@ impl BoneMap {
     }
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        let mut ignored = Vec::new();
+        Self::from_bytes_with_warnings(raw, &mut ignored)
+    }
+
+    /// Reads `bone-map.json`, recording an unexpected schema string on
+    /// `warnings` instead of refusing trusted content.
+    pub fn from_bytes_with_warnings(raw: &[u8], warnings: &mut Vec<String>) -> Result<Self> {
         let map: Self = serde_json::from_slice(raw)?;
         if map.schema != "parahuman-bone-map/1" {
-            return Err(Error::InvalidManifest(format!(
-                "unsupported bone-map schema {:?}",
+            warnings.push(format!(
+                "bone-map.json: unexpected schema {:?} (expected \"parahuman-bone-map/1\")",
                 map.schema
-            )));
+            ));
         }
         Ok(map)
     }

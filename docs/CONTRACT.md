@@ -46,15 +46,32 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 
 - **Joints:** `skeleton.aspack` carries `eye.L` and `eye.R` parented to `head` with forward (`+Z`) rest frames; `bone-map.json` maps them to optional runtime joints `mixamorig:LeftEye` (index 22) and `mixamorig:RightEye` (index 23), parent `mixamorig:Head`, `"optional": true`.
 - **Morphed pivot placement:** `JointRegions::refit_for_morph` snaps `mixamorig:LeftEye` and `mixamorig:RightEye` directly to the morphed `eye_l.center` / `eye_r.center` landmarks so gaze rotations pivot accurately around each morphed eyeball.
-- **Procedural eyeball meshes (`eyes::build_eyeballs`):** Generates paired sclera spheres (`r = placement.radius * 0.96`) and flattened iris domes (`r * 0.48`, Z scale `0.38`, offset `+Z = r * 0.88`) with LOD-scaled segment counts (`Low` vs `Medium`), 100% skinned to `mixamorig:LeftEye` / `mixamorig:RightEye`. Iris UVs match Asset Studio's spherical projection (`lon = (u - 0.25) * 2π`, `lat = (0.5 - v) * π`, `+Z` front pole at `(0.25, 0.5)`, `flipY = false`).
+- **Procedural eyeball meshes (`eyes::build_eyeballs`):** Generates paired sclera spheres (`r = placement.radius * 0.96`) and flattened iris domes (`r * 0.48`, Z scale `0.38`, offset `+Z = r * 0.88`) with LOD-scaled segment counts (`Low` vs `Medium`), 100% skinned to `mixamorig:LeftEye` / `mixamorig:RightEye` (falling back cleanly to `mixamorig:Head` if a bundle's `bone-map.json` omits eye joints). Iris UVs match Asset Studio's spherical projection (`lon = (u - 0.25) * 2π`, `lat = (0.5 - v) * π`, `+Z` front pole at `(0.25, 0.5)`, `flipY = false`).
 - **Iris compositing (`face_compose::compose_iris_texture`):** Decodes `faces/irises/*.png` (or synthesizes a matching radial iris + limbal ring + pupil + specular glint map when unset), preserves white specular glints (`lum > 0.92`), and tints the iris body by `style.eyeColor * 1.35`.
 
 ## Canonical Garment Shells & Soft-Body Opt-In (`garments`, #11512)
 
 - **Skin-cage refitting (`packs/garments.aspack`):** Each vertex stores `K = 4` allowed-region MPFB skin vertex indices (`srcV`), normalized Gaussian weights (`srcW`), and its rest offset (`offset = p_draped - Σ w * skin_ref`). At runtime on any morphed body, `p(v) = offset(v) + Σ w_k * skin_morphed[srcV_k]`, followed by normal-aligned skin-clearance pushout (`5.5 mm` single-shell cloth; `5.8 mm` outer / `2.2 mm` inner for solidified plate cuirass) and smooth normal recomputation.
 - **Rigid-baked by default for ALL slots:** Every garment shell carries pre-rolled Mixamo-22 top-4 skin weights (respecting Asset Studio's `legSplit` for trousers/breeches and `torso` binding for cloaks/tabards/cuirass) and is emitted in `AssembledCharacter.garments.rigid` and merged into the body GLB by `write_character_glb`.
-- **Opt-in soft-body extraction (`recipe.softSlots`):** Cloth-capable shells (`softCapable: true`: `cloak`, `cloak:short`, `cloak:tabard`, `skirt`, `robe*`, `tunic*`) carry per-vertex `pinW` (`0.0..=1.0`) and `pinJ` (Mixamo anchor joint). When a caller lists a slot/garment in `recipe.soft_slots`, `fit_garments` omits it from `rigid` and emits a `SoftGarmentMesh` in `garments.soft` with `positions`, `normals`, `uvs`, `indices`, `pin_weights`, `pin_joints`, and `attachments` (joint-local rest offsets updated by `FittedRig::repose_garments`).
+- **Opt-in soft-body extraction (`recipe.softSlots`):** Cloth-capable shells (`softCapable: true`: `cloak`, `cloak:short`, `cloak:tabard`, `skirt`, `robe*`, `tunic*`) carry per-vertex `pinW` (`0.0..=1.0`) and `pinJ` (Mixamo anchor joint). When a caller lists a slot/garment in `recipe.soft_slots`, `fit_garments` omits it from `rigid` and emits a `SoftGarmentMesh` in `garments.soft`:
+  - `positions` (`Vec<f32>`, `3 * N`) and `normals` (`Vec<f32>`, `3 * N`): Y-up metres in the character's rest model space (MPFB2 rest after `assemble`, or the clip pack's fitted rest after `FittedRig::repose_garments`).
+  - `uvs` (`Vec<f32>`, `2 * N`): garment texture UVs (`flipY = false`, matching `garments/*.png`).
+  - `indices` (`Vec<u32>`, `3 * T`): CCW outward triangle list.
+  - `pin_weights` (`Vec<f32>`, `N`) and `pin_joints` (`Vec<u16>`, `N`): per-vertex pin factor (`0.0` free cloth .. `1.0` rigidly pinned) and primary Mixamo joint index.
+  - `attachments` (`Vec<SoftJointAttachment>`): every vertex with `pin_weight > 0.01`, carrying `vertex`, `joint`, `joint_id`, `pin_weight`, and `joint_offset: [f32; 3]` in metres expressed in `joint`'s local rest frame (rotated by `conjugate(world_rotation[joint])` during `FittedRig::repose_garments`) — ready for Rusty Engine's `SoftBodies` (`Surface(...).WithSkin`, `SetSoftBodyJointAttachments`).
 - **Wardrobe interoperability:** Forearm sleeve vertices (`FLAG_SLEEVE_L` / `FLAG_SLEEVE_R`) automatically tuck inside equipped bracers via `tuck_garment_sleeves`; waist-band vertices (`FLAG_WAIST_BAND`) populate `BodyRest.waist_surface` so belts wrap cleanly outside cuirass and garments; trousers trim below equipped boot cuffs via `cut_trousers_under_boots`.
+
+## GLB Builder & Engine Seam (`glb::build_character_glb`)
+
+`build_character_glb(CharacterGlbOptions)` returns a `BuiltGlb` containing everything a downstream engine needs without re-parsing the GLB or re-deriving its layout:
+
+- `bytes`: deterministic glTF 2.0 binary bytes.
+- `bounds_min` / `bounds_max`: combined axis-aligned bounds across every emitted primitive (body, worn pieces, mouth, eyeballs, rigid garments) in fitted rest space (metres).
+- `materials`: ordered `Vec<GlbMaterialSlot>` matching glTF material indices `0..N` (`Skin`, `WardrobePiece { piece, tint_srgb }`, `Mouth`, `EyeSclera`, `EyeIris`, `Garment { id, slot, texture_file, nearest, color_srgb }`) with canonical names (`skin`, `<slot>/<id>`, `mouth`, `eye/sclera`, `eye/iris`, `garment/<id>`).
+- `joint_ids`: skin joint names in joint index order.
+- `morph_target_names`: expression morph target names when facial expressions are included.
+
+Non-fatal issues encountered during `ParahumanBundle::load` or `ParahumanBundle::assemble` (unexpected schema strings, missing named optional files or face/garment textures, unfound recipe wardrobe pieces) are returned on `bundle.warnings` / `assembled.warnings` rather than refusing trusted content.
 
 ## Wardrobe Fitting (`wardrobe`)
 
@@ -62,8 +79,8 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 - **`boots`**: Height/width/length scaled, outward toe yaw (`8.8°`), ankle + cuff rings aligned to sampled leg skin, cuff flare, foot-to-shin ankle blend, and body skin culled below `boot_height - 0.025 * hs`.
 - **`bracers`**: Oriented along sampled forearm skin centerline with `radialClearanceM` clearance; outputs `BracerFitInfo` and `tuck_inside_bracers()` for long-sleeve garments.
 - **`belt`**: Measures the 2nd–98th percentile X/Z waist band around `mixamorig:Hips` (preferring `BodyRest.waist_surface` for cuirass/garment layers, falling back to `body.skin` and then a joint box).
-- **`beard`**: Anchors to measured face landmarks (chin/jaw/eye/mouth), skins to `mixamorig:Head`, resolves runtime `tint_srgb` from `faceLayers.facialHairColor` / `style.beardColor` / `style.hairColor` when `fit.tintable` is true, and transfers `mouth_open`, `mouth_oh`, `mouth_smile`, `mouth_frown` morph target deltas so 3D beards move naturally during portrait speech.
-- **GLB piece reader**: Applies full glTF node world transforms (`matrix` or `T*R*S` along parent chains, flipping winding on negative-determinant transforms) and decodes `u8`/`u16`/`u32` index accessors natively.
+- **`beard`**: Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman` (`jawHalfW = eyeX * 2.28`) and `packages/parahuman/src/kernel/expressions.ts::attachBeardExpressions`. Skins to `mixamorig:Head`, replaces `baseColorFactor` RGB with linear `tint_srgb` when `fit.tintable` is true, and transfers `mouth_open`, `mouth_oh`, `mouth_smile`, `mouth_frown` morph target deltas so 3D beards move naturally during portrait speech.
+- **GLB piece reader**: Reads triangle-list primitives (`mode == 4`), applies plain recursive glTF node world transforms (`matrix` or `T*R*S` along parent chains, flipping winding on negative-determinant transforms), and decodes `u8`/`u16`/`u32` index accessors natively without magic-byte checks or speculative strip/fan/cycle-guard logic.
 
 ## Canonical Portrait Blendshapes (Fixed Order)
 

@@ -75,6 +75,8 @@ pub struct AssembledCharacter {
     /// The recipe's wardrobe, fitted to the body and skinned to its joints.
     /// The body's triangles under boots are already cut.
     pub wardrobe: Worn,
+    /// Non-fatal warnings recorded while assembling this character.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +119,9 @@ pub struct ParahumanBundle {
     /// Garment texture PNGs by their garments-index `file`.
     garment_textures: BTreeMap<String, Vec<u8>>,
     face_layer_cache: FaceLayerCache,
+    /// Non-fatal warnings recorded while loading this bundle (unexpected
+    /// schema strings, missing optional files listed by the manifest/indexes).
+    pub warnings: Vec<String>,
 }
 
 impl ParahumanBundle {
@@ -130,15 +135,17 @@ impl ParahumanBundle {
     /// Reads a bundle through `read`, which returns a file's bytes by its
     /// bundle-relative path (`manifest.json`, `packs/mesh.aspack`, ...).
     pub fn load<B: AsRef<[u8]>>(mut read: impl FnMut(&str) -> Option<B>) -> Result<Self> {
+        let mut warnings = Vec::new();
         let mut file = |path: &str| read(path).ok_or_else(|| Error::MissingFile(path.to_owned()));
         let manifest: BundleManifest = serde_json::from_slice(file("manifest.json")?.as_ref())?;
         if manifest.schema != "parahuman-data/1" {
-            return Err(Error::InvalidManifest(format!(
-                "expected schema \"parahuman-data/1\", got {:?}",
+            warnings.push(format!(
+                "manifest.json: unexpected schema {:?} (expected \"parahuman-data/1\")",
                 manifest.schema
-            )));
+            ));
         }
-        let bone_map = BoneMap::from_bytes(file(&manifest.bone_map)?.as_ref())?;
+        let bone_map =
+            BoneMap::from_bytes_with_warnings(file(&manifest.bone_map)?.as_ref(), &mut warnings)?;
         let pack = |name: &str| join(&manifest.packs_dir, name);
         let mesh = MeshPack::from_bytes(file(&pack("mesh.aspack"))?.as_ref())?;
         let low_proxy = match file(&pack("proxy-low.aspack")) {
@@ -149,13 +156,26 @@ impl ParahumanBundle {
         let targets_macro = TargetBank::from_bytes(file(&pack("targets-macro.aspack"))?.as_ref())?;
         let targets_detail =
             TargetBank::from_bytes(file(&pack("targets-detail.aspack"))?.as_ref())?;
-        let garments_pack_path = manifest
-            .garments_pack
-            .clone()
-            .unwrap_or_else(|| pack("garments.aspack"));
-        let garments_pack = match file(&garments_pack_path) {
-            Ok(bytes) => Some(GarmentsPack::from_bytes(bytes.as_ref())?),
-            Err(_) => None,
+        let garments_pack = match &manifest.garments_pack {
+            Some(path) => match file(path) {
+                Ok(bytes) => Some(GarmentsPack::from_bytes_with_warnings(
+                    bytes.as_ref(),
+                    &mut warnings,
+                )?),
+                Err(_) => {
+                    warnings.push(format!(
+                        "manifest.json names garmentsPack {path:?}, but the file is missing from the bundle"
+                    ));
+                    None
+                }
+            },
+            None => match file(&pack("garments.aspack")) {
+                Ok(bytes) => Some(GarmentsPack::from_bytes_with_warnings(
+                    bytes.as_ref(),
+                    &mut warnings,
+                )?),
+                Err(_) => None,
+            },
         };
 
         let (faces, face_layers) = match &manifest.faces_index {
@@ -164,8 +184,17 @@ impl ParahumanBundle {
                 let dir = parent(index);
                 let mut layers = BTreeMap::new();
                 for layer in &faces.layers {
-                    if let Ok(bytes) = file(&join(dir, &layer.file)) {
-                        layers.insert(layer.file.clone(), bytes.as_ref().to_vec());
+                    let rel = join(dir, &layer.file);
+                    match file(&rel) {
+                        Ok(bytes) => {
+                            layers.insert(layer.file.clone(), bytes.as_ref().to_vec());
+                        }
+                        Err(_) => {
+                            warnings.push(format!(
+                                "face layer {:?} ({}) listed in {index:?} is missing ({rel:?})",
+                                layer.id, layer.slot
+                            ));
+                        }
                     }
                 }
                 (faces, layers)
@@ -178,8 +207,17 @@ impl ParahumanBundle {
                 let dir = parent(index);
                 let mut textures = BTreeMap::new();
                 for tex in &garments.textures {
-                    if let Ok(bytes) = file(&join(dir, &tex.file)) {
-                        textures.insert(tex.file.clone(), bytes.as_ref().to_vec());
+                    let rel = join(dir, &tex.file);
+                    match file(&rel) {
+                        Ok(bytes) => {
+                            textures.insert(tex.file.clone(), bytes.as_ref().to_vec());
+                        }
+                        Err(_) => {
+                            warnings.push(format!(
+                                "garment texture {:?} ({}) listed in {index:?} is missing ({rel:?})",
+                                tex.id, tex.slot
+                            ));
+                        }
                     }
                 }
                 (garments, textures)
@@ -222,6 +260,7 @@ impl ParahumanBundle {
             face_layers,
             garment_textures,
             face_layer_cache: FaceLayerCache::default(),
+            warnings,
         })
     }
 
@@ -345,14 +384,22 @@ impl ParahumanBundle {
             ),
             None => FittedGarments::default(),
         };
+        let mut warnings = Vec::new();
         let equipped: Vec<usize> = recipe
             .wardrobe
             .iter()
             .filter_map(|(slot, id)| {
-                self.wardrobe
+                let found = self
+                    .wardrobe
                     .pieces
                     .iter()
-                    .position(|piece| &piece.slot == slot && &piece.id == id)
+                    .position(|piece| &piece.slot == slot && &piece.id == id);
+                if found.is_none() && !id.is_empty() {
+                    warnings.push(format!(
+                        "wardrobe piece {slot}/{id} requested by recipe is not in bundle"
+                    ));
+                }
+                found
             })
             .collect();
         let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
@@ -390,6 +437,7 @@ impl ParahumanBundle {
             iris_texture,
             garments,
             wardrobe,
+            warnings,
         })
     }
 }
