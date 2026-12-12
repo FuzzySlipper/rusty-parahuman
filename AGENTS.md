@@ -93,6 +93,22 @@ for all Engine and product runtime content applies here.
   parallel vision-critic subagents against blessed golden baselines in
   `/home/agent/dev/parahuman-baselines/`.
 
+## Workflow, tasks & git
+
+All repositories on this machine are Patch's solo repos. Err on the side of
+clean working trees with code pushed rather than asking permission to commit
+or push.
+
+- **Den tasks:** When starting a task, immediately set its status to
+  `in_progress`. Record progress, findings, and handoff notes as task messages
+  on the task. When the work is finished, run the checks below, commit on
+  `main` with `(#<task id>)` in the subject, push, and submit the task for
+  review with the check name `verify` automatically (no need to ask Patch to
+  okay committing, pushing, or submitting).
+- **Ad-hoc / non-task work:** Even outside a formal Den task, commit and push
+  any finished work on this repo (or sibling repos you edited) before ending a
+  turn or reaching out for input.
+
 ## Before review
 
 CI runs these on every push; run them first.
