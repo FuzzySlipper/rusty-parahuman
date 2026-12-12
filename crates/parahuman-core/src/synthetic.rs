@@ -95,6 +95,24 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         }
     }
     let base_bytes = f32s(base.iter().copied());
+    // Assign canonical MPFB2 region IDs to each of the 22 synthetic stick-figure
+    // vertices (0 torso, 1 head, 2 neck, 3/4 arms, 5/6 hands, 7/8 legs, 9/10 feet).
+    let regions: Vec<u8> = JOINTS
+        .iter()
+        .map(|(name, _, _)| match *name {
+            "Head" => 1,
+            "Neck" => 2,
+            "LeftShoulder" | "LeftArm" | "LeftForeArm" => 3,
+            "RightShoulder" | "RightArm" | "RightForeArm" => 4,
+            "LeftHand" => 5,
+            "RightHand" => 6,
+            "LeftUpLeg" | "LeftLeg" => 7,
+            "RightUpLeg" | "RightLeg" => 8,
+            "LeftFoot" | "LeftToeBase" => 9,
+            "RightFoot" | "RightToeBase" => 10,
+            _ => 0,
+        })
+        .collect();
     let mesh = aspack(
         json!({
             "skinVerts": n,
@@ -110,7 +128,7 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             ("uv", f32s((0..n).flat_map(|i| [i as f32 / n as f32, 0.5]))),
             ("tri", u16s(tri.iter().copied())),
             ("skinTri", u16s(tri.iter().copied())),
-            ("regions", vec![0u8; n]),
+            ("regions", regions),
         ],
     );
     let mut bones: Vec<_> = JOINTS

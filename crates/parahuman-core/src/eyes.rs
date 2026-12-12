@@ -57,6 +57,27 @@ pub struct Eyeballs {
 }
 
 impl Eyeballs {
+    /// Empty eyeball geometry (used in headless / FPS assembly so no floating
+    /// eyeballs appear in front of the camera).
+    pub fn empty(skinning: &QuantizedSkinning) -> Self {
+        let head = joint_index(skinning, HEAD_JOINT).unwrap_or(0);
+        let left_joint = joint_index(skinning, LEFT_EYE_JOINT).unwrap_or(head);
+        let right_joint = joint_index(skinning, RIGHT_EYE_JOINT).unwrap_or(head);
+        Self {
+            sclera: EyeballMesh::new(),
+            iris: EyeballMesh::new(),
+            left_joint,
+            right_joint,
+            sclera_srgb: SCLERA_DEFAULT_SRGB,
+            sclera_roughness: SCLERA_DEFAULT_ROUGHNESS,
+        }
+    }
+
+    /// Returns `true` when both sclera and iris meshes contain no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.sclera.indices.is_empty() && self.iris.indices.is_empty()
+    }
+
     /// Applies Asset Studio's skin-mode sclera styling (`amiga-pixel` warm matte
     /// `(218, 210, 200)` / `roughness = 0.42` vs neutral `(242, 240, 238)` / `0.15`).
     pub fn with_skin_mode(mut self, skin_mode: &str) -> Self {

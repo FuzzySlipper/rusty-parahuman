@@ -446,7 +446,7 @@ fn mat3_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
 /// Decodes model-space [`TargetJoint`] rest transforms from an animated clip
 /// pack GLB (matching `rusty-engine`'s `animation_pose::Rig::rest_joints`,
 /// absorbing any root Armature wrapper scale/rotation such as Mixamo's cm/Z-up).
-fn target_joints_from_clip_glb(path: &Path) -> Vec<TargetJoint> {
+pub(crate) fn target_joints_from_clip_glb(path: &Path) -> Vec<TargetJoint> {
     let raw = std::fs::read(path).unwrap_or_else(|e| {
         eprintln!("read clip pack {}: {e}", path.display());
         std::process::exit(1);
@@ -602,6 +602,7 @@ pub fn run(
     cast_path: &Path,
     only: Option<&BTreeSet<String>>,
     clip_pack: Option<&Path>,
+    headless: bool,
 ) {
     let t0 = Instant::now();
     let cast_raw = std::fs::read_to_string(cast_path).unwrap_or_else(|e| {
@@ -659,6 +660,7 @@ pub fn run(
                     lod,
                     build_expressions: false,
                     compose_skin_size: Some(512),
+                    headless,
                 },
             )
             .unwrap_or_else(|e| {
@@ -712,11 +714,16 @@ pub fn run(
             eprintln!("write {}: {e}", out_path.display());
             std::process::exit(1);
         });
+        let eye_anchor = ch.eye_anchor_rest();
         println!(
-            "exported {} ({:?}, {:.1} KB, {} warnings)",
+            "exported {} ({:?}, {:.1} KB, headless={}, eye_anchor_rest=[{:.4}, {:.4}, {:.4}], {} warnings)",
             entry.id,
             lod,
             built.bytes.len() as f64 / 1024.0,
+            headless,
+            eye_anchor[0],
+            eye_anchor[1],
+            eye_anchor[2],
             ch.warnings.len()
         );
         exported += 1;

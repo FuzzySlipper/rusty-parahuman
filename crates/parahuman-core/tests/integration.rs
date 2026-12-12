@@ -223,6 +223,7 @@ fn bundle_end_to_end_when_present() {
                 lod: Lod::Low,
                 build_expressions: false,
                 compose_skin_size: None,
+                headless: false,
             },
         )
         .expect("assemble low");
@@ -266,6 +267,7 @@ fn bundle_end_to_end_when_present() {
                         lod: Lod::Medium,
                         build_expressions: false,
                         compose_skin_size: None,
+                        headless: false,
                     },
                 )
                 .expect("assemble head-size check");
@@ -321,6 +323,7 @@ fn bundle_end_to_end_when_present() {
                         lod,
                         build_expressions: false,
                         compose_skin_size: None,
+                        headless: false,
                     },
                 )
                 .expect("assemble new garment templates");
@@ -356,6 +359,7 @@ fn bundle_end_to_end_when_present() {
                     lod: Lod::Medium,
                     build_expressions: false,
                     compose_skin_size: None,
+                    headless: false,
                 },
             )
             .expect("assemble knee-length skirt");
@@ -383,6 +387,7 @@ fn bundle_end_to_end_when_present() {
                     lod: Lod::Medium,
                     build_expressions: false,
                     compose_skin_size: None,
+                    headless: false,
                 },
             )
             .expect("assemble ankle-length skirt");
@@ -420,6 +425,7 @@ fn bundle_end_to_end_when_present() {
                     lod: Lod::Medium,
                     build_expressions: false,
                     compose_skin_size: None,
+                    headless: false,
                 },
             )
             .expect("assemble tintable hair");
@@ -438,6 +444,54 @@ fn bundle_end_to_end_when_present() {
         assert!(
             tunic_long.medium.uv_v1.is_some() && tunic_long.low.uv_v1.is_some(),
             "v2 pattern shell tunic:long should carry legacy uv_v1 fallback at both LODs"
+        );
+    }
+
+    // Den #11651: verify headless FPS mode on real MPFB2 Medium and proxy-low LODs.
+    for lod in [Lod::Low, Lod::Medium] {
+        let full = bundle
+            .assemble(
+                &hero,
+                AssembleOptions {
+                    lod,
+                    build_expressions: true,
+                    compose_skin_size: None,
+                    headless: false,
+                },
+            )
+            .expect("full hero assemble");
+        let headless = bundle
+            .assemble(
+                &hero,
+                AssembleOptions {
+                    lod,
+                    build_expressions: true,
+                    compose_skin_size: None,
+                    headless: true,
+                },
+            )
+            .expect("headless hero assemble");
+        assert!(!headless.body.indices.is_empty());
+        assert!(headless.body.indices.len() < full.body.indices.len());
+        assert_eq!(headless.body.indices, full.headless_body_indices());
+        assert_eq!(headless.body.positions.len(), full.body.positions.len());
+        for tri in headless.body.indices.as_chunks::<3>().0 {
+            for &idx in tri {
+                let r = headless.body.regions[idx as usize];
+                assert!(
+                    r != parahuman_core::REGION_HEAD && r != parahuman_core::REGION_NECK,
+                    "real bundle {lod:?} headless triangle touched region {r}"
+                );
+            }
+        }
+        assert!(headless.eyes.is_empty());
+        assert!(headless.expressions.is_none());
+        let anchor = headless.eye_anchor_rest();
+        let h = headless.landmarks.bounds_max[1] - headless.landmarks.bounds_min[1];
+        assert!(
+            anchor[1] >= 0.85 * h && anchor[1] <= 0.98 * h,
+            "real bundle {lod:?} eye_anchor_rest.y={:.4} out of range for H={h:.4}",
+            anchor[1]
         );
     }
 }

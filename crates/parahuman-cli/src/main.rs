@@ -5,20 +5,25 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use parahuman_core::face_compose::encode_png_rgba;
+use parahuman_core::synthetic::t_pose;
 use parahuman_core::{
-    generate_npc, AssembleOptions, CharacterRecipe, Gender, Lod, NpcArchetype, ParahumanBundle,
-    PortraitAnimController, PortraitMood,
+    build_character_glb, fit_rest, generate_npc, AssembleOptions, BodySurface, CharacterGlbOptions,
+    CharacterRecipe, Gender, Lod, NpcArchetype, ParahumanBundle, PortraitAnimController,
+    PortraitMood,
 };
+use serde_json::json;
 
 fn usage() {
     eprintln!(
         "parahuman — rusty-parahuman runtime verification & NPC benchmark CLI\n\n\
          Commands:\n  \
-           parahuman verify <bundle-dir>                 Verify manifest SHA-256s and load all packs\n  \
-           parahuman inspect <bundle-dir> [recipe.json]  Assemble a character and print mesh/skinning stats\n  \
-           parahuman gen-npc <bundle-dir> <seed> [role]  Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
-           parahuman bench <bundle-dir> [count]          Benchmark Low & Medium runtime character assembly\n  \
-           parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2]  Export canary GLBs for visual verification"
+           parahuman verify <bundle-dir>                                         Verify manifest SHA-256s and load all packs\n  \
+           parahuman inspect <bundle-dir> [recipe.json] [--headless] [--json]    Assemble a character and print mesh/skinning stats\n  \
+           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--expressions] [--clip-pack <glb>]\n  \
+           parahuman gen-npc <bundle-dir> <seed> [role]                          Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
+           parahuman bench <bundle-dir> [count]                                  Benchmark Low & Medium runtime character assembly\n  \
+           parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2] [--clip-pack <glb>] [--headless]"
     );
 }
 
@@ -83,12 +88,26 @@ fn main() {
         }
         "inspect" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
+            let mut recipe_path: Option<PathBuf> = None;
+            let mut headless = false;
+            let mut as_json = false;
+            for arg in args.iter().skip(2) {
+                match arg.as_str() {
+                    "--headless" => headless = true,
+                    "--json" => as_json = true,
+                    other if other.starts_with("--") => {
+                        eprintln!("unknown inspect flag: {other}");
+                        std::process::exit(2);
+                    }
+                    path => recipe_path = Some(PathBuf::from(path)),
+                }
+            }
             let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
-            let recipe = if let Some(rp) = args.get(2) {
-                CharacterRecipe::from_file(&PathBuf::from(rp)).unwrap_or_else(|e| {
+            let recipe = if let Some(rp) = recipe_path {
+                CharacterRecipe::from_file(&rp).unwrap_or_else(|e| {
                     eprintln!("recipe error: {e}");
                     std::process::exit(1);
                 })
@@ -104,56 +123,237 @@ fn main() {
             };
             let t0 = Instant::now();
             let assembled = bundle
-                .assemble(&recipe, AssembleOptions::default())
+                .assemble(
+                    &recipe,
+                    AssembleOptions {
+                        headless,
+                        ..AssembleOptions::default()
+                    },
+                )
                 .unwrap_or_else(|e| {
                     eprintln!("assemble error: {e}");
                     std::process::exit(1);
                 });
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let eye_anchor = assembled.eye_anchor_rest();
+            let height_m = assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1];
 
-            let mut ctrl = PortraitAnimController::new(recipe.seed.unwrap_or(1));
-            ctrl.set_mood(PortraitMood::Happy);
-            ctrl.talk_preview = true;
-            let frame = ctrl.tick(1.0 / 60.0);
+            if as_json {
+                let summary = json!({
+                    "recipeHash": format!("{:016x}", assembled.recipe_hash),
+                    "assembleMs": ms,
+                    "lod": format!("{:?}", assembled.body.lod),
+                    "headless": headless,
+                    "verts": assembled.body.positions.len() / 3,
+                    "tris": assembled.body.indices.len() / 3,
+                    "heightM": height_m,
+                    "eyeAnchorRest": eye_anchor,
+                    "joints": assembled.skinning.joint_ids.len(),
+                    "morphTargets": assembled.expressions.as_ref().map(|e| e.targets.len()).unwrap_or(0),
+                    "eyeballScleraVerts": assembled.eyes.sclera.vertex_count(),
+                    "eyeballIrisVerts": assembled.eyes.iris.vertex_count(),
+                    "garmentsRigid": assembled.garments.rigid.len(),
+                    "garmentsSoft": assembled.garments.soft.len(),
+                    "wardrobeMounts": assembled.wardrobe.parts.len(),
+                    "warnings": assembled.warnings,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                let mut ctrl = PortraitAnimController::new(recipe.seed.unwrap_or(1));
+                ctrl.set_mood(PortraitMood::Happy);
+                ctrl.talk_preview = true;
+                let frame = ctrl.tick(1.0 / 60.0);
 
-            println!(
-                "Assembled character (hash {:016x}) in {:.2} ms:\n  \
-                 LOD: {:?} | verts: {} | tris: {} | height: {:.3} m\n  \
-                 skinning: {} joints (4 weights/vert) | morph targets: {}\n  \
-                 eyeballs: {} sclera / {} iris verts | iris tex: {}\n  \
-                 garments: {} rigid, {} soft | skin texture: {} | wardrobe mounts: {}\n  \
-                 sample portrait tick: smile={:.2}, mouth_open={:.2}, eye_yaw={:.1}deg",
-                assembled.recipe_hash,
-                ms,
-                assembled.body.lod,
-                assembled.body.positions.len() / 3,
-                assembled.body.indices.len() / 3,
-                assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1],
-                assembled.skinning.joint_ids.len(),
-                assembled
-                    .expressions
-                    .as_ref()
-                    .map(|e| e.targets.len())
-                    .unwrap_or(0),
-                assembled.eyes.sclera.vertex_count(),
-                assembled.eyes.iris.vertex_count(),
-                assembled
+                println!(
+                    "Assembled character (hash {:016x}) in {:.2} ms:\n  \
+                     LOD: {:?} | headless: {} | verts: {} | tris: {} | height: {:.3} m\n  \
+                     eye_anchor_rest: [{:.4}, {:.4}, {:.4}]\n  \
+                     skinning: {} joints (4 weights/vert) | morph targets: {}\n  \
+                     eyeballs: {} sclera / {} iris verts | iris tex: {}\n  \
+                     garments: {} rigid, {} soft | skin texture: {} | wardrobe mounts: {}\n  \
+                     sample portrait tick: smile={:.2}, mouth_open={:.2}, eye_yaw={:.1}deg",
+                    assembled.recipe_hash,
+                    ms,
+                    assembled.body.lod,
+                    headless,
+                    assembled.body.positions.len() / 3,
+                    assembled.body.indices.len() / 3,
+                    height_m,
+                    eye_anchor[0],
+                    eye_anchor[1],
+                    eye_anchor[2],
+                    assembled.skinning.joint_ids.len(),
+                    assembled
+                        .expressions
+                        .as_ref()
+                        .map(|e| e.targets.len())
+                        .unwrap_or(0),
+                    assembled.eyes.sclera.vertex_count(),
+                    assembled.eyes.iris.vertex_count(),
+                    assembled
+                        .iris_texture
+                        .as_ref()
+                        .map(|t| format!("{}x{} RGBA8", t.width, t.height))
+                        .unwrap_or_else(|| "none".to_owned()),
+                    assembled.garments.rigid.len(),
+                    assembled.garments.soft.len(),
+                    assembled
+                        .skin_texture
+                        .as_ref()
+                        .map(|t| format!("{}x{} RGBA8 (nearest={})", t.width, t.height, t.nearest))
+                        .unwrap_or_else(|| "none".to_owned()),
+                    assembled.wardrobe.parts.len(),
+                    frame.weights[4],
+                    frame.weights[2],
+                    frame.eye_look.yaw_deg,
+                );
+            }
+        }
+        "export" => {
+            let bundle_dir = PathBuf::from(args.get(1).unwrap_or_else(|| {
+                eprintln!("export requires <bundle-dir> <recipe.json> <out.glb>");
+                std::process::exit(2);
+            }));
+            let recipe_path = PathBuf::from(args.get(2).unwrap_or_else(|| {
+                eprintln!("export requires <bundle-dir> <recipe.json> <out.glb>");
+                std::process::exit(2);
+            }));
+            let out_path = PathBuf::from(args.get(3).unwrap_or_else(|| {
+                eprintln!("export requires <bundle-dir> <recipe.json> <out.glb>");
+                std::process::exit(2);
+            }));
+            let mut lod = Lod::Medium;
+            let mut headless = false;
+            let mut build_expressions = false;
+            let mut clip_pack: Option<PathBuf> = None;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--headless" => headless = true,
+                    "--expressions" => build_expressions = true,
+                    "--lod" => {
+                        i += 1;
+                        let val = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--lod takes low|medium");
+                            std::process::exit(2);
+                        });
+                        lod = if val.eq_ignore_ascii_case("low") {
+                            Lod::Low
+                        } else {
+                            Lod::Medium
+                        };
+                    }
+                    "--clip-pack" => {
+                        i += 1;
+                        clip_pack = Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                            eprintln!("--clip-pack takes a path");
+                            std::process::exit(2);
+                        })));
+                    }
+                    other => {
+                        eprintln!("unknown export flag: {other}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let bundle = ParahumanBundle::open_dir(&bundle_dir).unwrap_or_else(|e| {
+                eprintln!("load error: {e}");
+                std::process::exit(1);
+            });
+            let recipe = CharacterRecipe::from_file(&recipe_path).unwrap_or_else(|e| {
+                eprintln!("recipe error: {e}");
+                std::process::exit(1);
+            });
+            let target = match &clip_pack {
+                Some(cp) => visual_cast::target_joints_from_clip_glb(cp),
+                None => t_pose(),
+            };
+            let mut ch = bundle
+                .assemble(
+                    &recipe,
+                    AssembleOptions {
+                        lod,
+                        build_expressions,
+                        compose_skin_size: Some(512),
+                        headless,
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("assemble error: {e}");
+                    std::process::exit(1);
+                });
+            let rig = fit_rest(&mut ch.body, &ch.skinning, &target).unwrap_or_else(|e| {
+                eprintln!("fit_rest error: {e}");
+                std::process::exit(1);
+            });
+            rig.repose_worn(&mut ch.wardrobe);
+            rig.repose_garments(&mut ch.garments);
+            rig.repose_eyeballs(&mut ch.eyes);
+            let face = ch.expressions.take().map(|expr| {
+                rig.fit_face(expr, &ch.skinning).unwrap_or_else(|e| {
+                    eprintln!("fit_face error: {e}");
+                    std::process::exit(1);
+                })
+            });
+            let skin_nearest = ch.skin_texture.as_ref().is_some_and(|t| t.nearest);
+            let skin_png = ch
+                .skin_texture
+                .as_ref()
+                .map(|t| encode_png_rgba(t.width, t.height, &t.rgba));
+            let iris_png = ch
+                .iris_texture
+                .as_ref()
+                .map(|t| encode_png_rgba(t.width, t.height, &t.rgba));
+            let surface = match &skin_png {
+                Some(png) => BodySurface::Texture {
+                    png,
+                    nearest: skin_nearest,
+                },
+                None => BodySurface::Color([0.82, 0.68, 0.56, 1.0]),
+            };
+            let built = build_character_glb(CharacterGlbOptions {
+                body: &ch.body,
+                skinning: &ch.skinning,
+                rig: &rig,
+                surface,
+                worn: &ch.wardrobe,
+                pieces: &bundle.wardrobe_pieces,
+                piece_textures: true,
+                face: face.as_ref(),
+                eyes: Some(&ch.eyes),
+                iris_png: iris_png.as_deref(),
+                iris_nearest: ch
                     .iris_texture
                     .as_ref()
-                    .map(|t| format!("{}x{} RGBA8", t.width, t.height))
-                    .unwrap_or_else(|| "none".to_owned()),
-                assembled.garments.rigid.len(),
-                assembled.garments.soft.len(),
-                assembled
-                    .skin_texture
-                    .as_ref()
-                    .map(|t| format!("{}x{} RGBA8 (nearest={})", t.width, t.height, t.nearest))
-                    .unwrap_or_else(|| "none".to_owned()),
-                assembled.wardrobe.parts.len(),
-                frame.weights[4],
-                frame.weights[2],
-                frame.eye_look.yaw_deg,
-            );
+                    .map_or(recipe.face_layers.nearest, |t| t.nearest),
+                garments: Some(&ch.garments),
+                garment_textures: Some(bundle.garment_textures()),
+            });
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+                    eprintln!("create {}: {e}", parent.display());
+                    std::process::exit(1);
+                });
+            }
+            std::fs::write(&out_path, &built.bytes).unwrap_or_else(|e| {
+                eprintln!("write {}: {e}", out_path.display());
+                std::process::exit(1);
+            });
+            let summary = json!({
+                "out": out_path.display().to_string(),
+                "bytes": built.bytes.len(),
+                "lod": format!("{:?}", lod),
+                "headless": headless,
+                "eyeAnchorRest": ch.eye_anchor_rest(),
+                "verts": ch.body.positions.len() / 3,
+                "tris": ch.body.indices.len() / 3,
+                "boundsMin": built.bounds_min,
+                "boundsMax": built.bounds_max,
+                "materials": built.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                "warnings": ch.warnings,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
         "gen-npc" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
@@ -199,6 +399,7 @@ fn main() {
                             lod: Lod::Low,
                             build_expressions: false,
                             compose_skin_size: None,
+                            headless: false,
                         },
                     )
                     .unwrap();
@@ -223,6 +424,7 @@ fn main() {
                             lod: Lod::Medium,
                             build_expressions: true,
                             compose_skin_size: None,
+                            headless: false,
                         },
                     )
                     .unwrap();
@@ -258,6 +460,7 @@ fn main() {
                             lod: Lod::Medium,
                             build_expressions: true,
                             compose_skin_size: Some(512),
+                            headless: false,
                         },
                     )
                     .unwrap();
@@ -280,9 +483,11 @@ fn main() {
             let mut cast_path = PathBuf::from("tests/visual_cast.json");
             let mut only: Option<BTreeSet<String>> = None;
             let mut clip_pack: Option<PathBuf> = None;
+            let mut headless = false;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--headless" => headless = true,
                     "--cast" => {
                         i += 1;
                         cast_path = PathBuf::from(args.get(i).unwrap_or_else(|| {
@@ -324,6 +529,7 @@ fn main() {
                 &cast_path,
                 only.as_ref(),
                 clip_pack.as_deref(),
+                headless,
             );
         }
         _ => {

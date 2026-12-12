@@ -185,6 +185,11 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         garments,
         garment_textures,
     } = opts;
+    let eyes = eyes.filter(|e| !e.is_empty());
+    let has_mouth = face.is_some_and(|f| !f.mouth.indices.is_empty());
+    let has_sclera = eyes.is_some_and(|e| !e.sclera.indices.is_empty());
+    let has_iris = eyes.is_some_and(|e| !e.iris.indices.is_empty());
+
     let mut bin = Binary::default();
     let mut bounds_min = [f32::INFINITY; 3];
     let mut bounds_max = [f32::NEG_INFINITY; 3];
@@ -196,43 +201,49 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             }
         }
     };
-    include_bounds(&body.positions);
-
-    let mut body_primitive = bin.primitive(
-        &body.positions,
-        &body.normals,
-        &body.uvs,
-        &skinning.joints_4,
-        &skinning.weights_4,
-        &body.indices,
-        0,
-    );
     let mut body_mesh = json!({ "name": "body" });
     let mut morph_target_names = Vec::new();
-    if let Some(face) = face {
-        let targets: Vec<Value> = face
-            .targets
-            .iter()
-            .map(|target| json!({ "POSITION": bin.sparse_vec3(&target.deltas) }))
-            .collect();
-        morph_target_names = face
-            .targets
-            .iter()
-            .map(|target| target.name.to_owned())
-            .collect();
-        body_primitive["targets"] = Value::Array(targets);
-        body_mesh["weights"] = json!(vec![0.0f32; face.targets.len()]);
-        body_mesh["extras"] = json!({
-            "targetNames": morph_target_names,
-        });
+    let mut body_primitives = Vec::new();
+    if !body.indices.is_empty() {
+        include_bounds(&body.positions);
+        let mut body_primitive = bin.primitive(
+            &body.positions,
+            &body.normals,
+            &body.uvs,
+            &skinning.joints_4,
+            &skinning.weights_4,
+            &body.indices,
+            0,
+        );
+        if let Some(face) = face {
+            let targets: Vec<Value> = face
+                .targets
+                .iter()
+                .map(|target| json!({ "POSITION": bin.sparse_vec3(&target.deltas) }))
+                .collect();
+            morph_target_names = face
+                .targets
+                .iter()
+                .map(|target| target.name.to_owned())
+                .collect();
+            body_primitive["targets"] = Value::Array(targets);
+            body_mesh["weights"] = json!(vec![0.0f32; face.targets.len()]);
+            body_mesh["extras"] = json!({
+                "targetNames": morph_target_names,
+            });
+        }
+        body_primitives.push(body_primitive);
     }
-    body_mesh["primitives"] = json!([body_primitive]);
+    body_mesh["primitives"] = Value::Array(body_primitives);
 
     let material_entries = worn_material_pieces(worn);
     let mut static_primitives = Vec::new();
     let mut morph_meshes: Vec<(&str, Value)> = Vec::new();
 
     for part in &worn.parts {
+        if part.indices.is_empty() {
+            continue;
+        }
         include_bounds(&part.positions);
         let entry = WornMaterialEntry {
             piece: part.piece,
@@ -275,8 +286,8 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
     }
 
     let mut next_slot = 1 + material_entries.len();
-    if let Some(face) = face {
-        let mouth = &face.mouth;
+    if has_mouth {
+        let mouth = &face.expect("has_mouth implies face is Some").mouth;
         include_bounds(&mouth.positions);
         static_primitives.push(bin.primitive(
             &mouth.positions,
@@ -290,29 +301,34 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         next_slot += 1;
     }
     if let Some(eyes) = eyes {
-        let sclera_slot = next_slot;
-        let iris_slot = next_slot + 1;
-        next_slot += 2;
-        include_bounds(&eyes.sclera.positions);
-        include_bounds(&eyes.iris.positions);
-        static_primitives.push(bin.primitive(
-            &eyes.sclera.positions,
-            &eyes.sclera.normals,
-            &eyes.sclera.uvs,
-            &eyes.sclera.joints_4,
-            &eyes.sclera.weights_4,
-            &eyes.sclera.indices,
-            sclera_slot,
-        ));
-        static_primitives.push(bin.primitive(
-            &eyes.iris.positions,
-            &eyes.iris.normals,
-            &eyes.iris.uvs,
-            &eyes.iris.joints_4,
-            &eyes.iris.weights_4,
-            &eyes.iris.indices,
-            iris_slot,
-        ));
+        if has_sclera {
+            let sclera_slot = next_slot;
+            next_slot += 1;
+            include_bounds(&eyes.sclera.positions);
+            static_primitives.push(bin.primitive(
+                &eyes.sclera.positions,
+                &eyes.sclera.normals,
+                &eyes.sclera.uvs,
+                &eyes.sclera.joints_4,
+                &eyes.sclera.weights_4,
+                &eyes.sclera.indices,
+                sclera_slot,
+            ));
+        }
+        if has_iris {
+            let iris_slot = next_slot;
+            next_slot += 1;
+            include_bounds(&eyes.iris.positions);
+            static_primitives.push(bin.primitive(
+                &eyes.iris.positions,
+                &eyes.iris.normals,
+                &eyes.iris.uvs,
+                &eyes.iris.joints_4,
+                &eyes.iris.weights_4,
+                &eyes.iris.indices,
+                iris_slot,
+            ));
+        }
     }
     if let Some(garments) = garments {
         for g in &garments.rigid {
@@ -477,7 +493,7 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             "doubleSided": surface.double_sided,
         }));
     }
-    if face.is_some() {
+    if has_mouth {
         material_table.push(GlbMaterialSlot {
             slot: materials.len() as u32,
             name: "mouth".to_owned(),
@@ -493,48 +509,52 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         }));
     }
     if let Some(eyeballs) = eyes {
-        material_table.push(GlbMaterialSlot {
-            slot: materials.len() as u32,
-            name: "eye/sclera".to_owned(),
-            kind: GlbMaterialKind::EyeSclera,
-        });
-        materials.push(json!({
-            "name": "eye/sclera",
-            "pbrMetallicRoughness": {
-                "baseColorFactor": eyeballs.sclera_color_linear(),
-                "metallicFactor": 0.0,
-                "roughnessFactor": eyeballs.sclera_roughness,
-            },
-        }));
-        let mut iris_pbr = json!({
-            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-            "metallicFactor": 0.0,
-            "roughnessFactor": 0.12,
-        });
-        if let Some(png) = iris_png {
-            let filter = if iris_nearest { NEAREST } else { LINEAR };
-            let index = texture(
-                &mut bin,
-                png,
-                "image/png",
-                json!({
-                    "magFilter": filter,
-                    "minFilter": filter,
-                    "wrapS": CLAMP_TO_EDGE,
-                    "wrapT": CLAMP_TO_EDGE,
-                }),
-            );
-            iris_pbr["baseColorTexture"] = json!({ "index": index });
+        if has_sclera {
+            material_table.push(GlbMaterialSlot {
+                slot: materials.len() as u32,
+                name: "eye/sclera".to_owned(),
+                kind: GlbMaterialKind::EyeSclera,
+            });
+            materials.push(json!({
+                "name": "eye/sclera",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": eyeballs.sclera_color_linear(),
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": eyeballs.sclera_roughness,
+                },
+            }));
         }
-        material_table.push(GlbMaterialSlot {
-            slot: materials.len() as u32,
-            name: "eye/iris".to_owned(),
-            kind: GlbMaterialKind::EyeIris,
-        });
-        materials.push(json!({
-            "name": "eye/iris",
-            "pbrMetallicRoughness": iris_pbr,
-        }));
+        if has_iris {
+            let mut iris_pbr = json!({
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.12,
+            });
+            if let Some(png) = iris_png {
+                let filter = if iris_nearest { NEAREST } else { LINEAR };
+                let index = texture(
+                    &mut bin,
+                    png,
+                    "image/png",
+                    json!({
+                        "magFilter": filter,
+                        "minFilter": filter,
+                        "wrapS": CLAMP_TO_EDGE,
+                        "wrapT": CLAMP_TO_EDGE,
+                    }),
+                );
+                iris_pbr["baseColorTexture"] = json!({ "index": index });
+            }
+            material_table.push(GlbMaterialSlot {
+                slot: materials.len() as u32,
+                name: "eye/iris".to_owned(),
+                kind: GlbMaterialKind::EyeIris,
+            });
+            materials.push(json!({
+                "name": "eye/iris",
+                "pbrMetallicRoughness": iris_pbr,
+            }));
+        }
     }
     if let Some(garments) = garments {
         for g in &garments.rigid {

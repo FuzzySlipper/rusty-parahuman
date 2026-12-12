@@ -466,6 +466,29 @@ fn mirror_mixamo_joint(joint_id: &str) -> Option<String> {
     }
 }
 
+/// Returns `true` if `piece` mounts onto the head joint (`hair`, `beard`,
+/// `helmet`, `hat`, `eyewear`, or any custom open slot whose resolved attach
+/// bone is `head` / `mixamorig:Head`) and should be hidden in headless FPS mode.
+///
+/// Ported from Asset Studio `packages/parahuman/src/human.ts::syncHeadlessState`
+/// and `packages/editors/src/parahuman-wardrobe.ts`.
+pub fn is_head_mounted_piece(piece: &WardrobePiece) -> bool {
+    match piece.slot.as_str() {
+        "hair" | "beard" | "helmet" | "hat" => true,
+        "boots" | "bracers" | "pauldrons" | "belt" => false,
+        _ => {
+            let preset = default_slot_attach_preset(&piece.slot);
+            let bone = piece
+                .attach
+                .as_ref()
+                .and_then(|a| a.bone.as_deref())
+                .or_else(|| preset.as_ref().and_then(|p| p.bone.as_deref()))
+                .unwrap_or("chest");
+            bone.eq_ignore_ascii_case("head") || bone.eq_ignore_ascii_case("mixamorig:Head")
+        }
+    }
+}
+
 /// Fits `equipped` pieces (indices into `pieces`) to `body`.
 ///
 /// Supports specialized fitters for `boots`, `bracers`, `pauldrons`, `belt`,

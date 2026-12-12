@@ -23,7 +23,9 @@ use crate::morph::{
     build_body_mesh, evaluate_morph, measure_natural_waist_y, BodyMeshData, FaceLandmarks,
 };
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
-use crate::wardrobe::{cut_below, fit_wardrobe, BodyRest, WardrobePiece, Worn};
+use crate::wardrobe::{
+    cut_below, fit_wardrobe, is_head_mounted_piece, BodyRest, WardrobePiece, Worn,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestFileEntry {
@@ -83,11 +85,34 @@ pub struct AssembledCharacter {
     pub warnings: Vec<String>,
 }
 
+impl AssembledCharacter {
+    /// Rest-space eye midpoint `0.5 * (eye_l.center + eye_r.center)` in Y-up
+    /// metres relative to root `(0, 0, 0)`, for tethering a headless FPS body
+    /// behind the player camera.
+    pub fn eye_anchor_rest(&self) -> [f32; 3] {
+        self.landmarks.eye_anchor_rest()
+    }
+
+    /// Returns a headless (head + neck culled) body triangle index buffer
+    /// sharing `self.body`'s vertex and skinning buffers, so an engine can
+    /// assemble once with `headless: false` and upload two index buffers for
+    /// dual-view FPS + shadow/inventory rendering.
+    pub fn headless_body_indices(&self) -> Vec<u32> {
+        self.body.headless_indices()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AssembleOptions {
     pub lod: Lod,
     pub build_expressions: bool,
     pub compose_skin_size: Option<u32>,
+    /// Assemble in headless / first-person (FPS) mode: cull head & neck skin
+    /// regions (`1` and `2`), omit eyeballs and facial expressions/mouth
+    /// backing, and skip head-mounted wardrobe slots (`hair`, `beard`,
+    /// `helmet`, `hat`, and custom slots attached to `Head`), while keeping
+    /// the vertex buffer, skeleton, garments, and torso/limb wardrobe intact.
+    pub headless: bool,
 }
 
 impl Default for AssembleOptions {
@@ -96,6 +121,7 @@ impl Default for AssembleOptions {
             lod: Lod::Medium,
             build_expressions: true,
             compose_skin_size: Some(512),
+            headless: false,
         }
     }
 }
@@ -520,18 +546,26 @@ impl ParahumanBundle {
             .bone_map
             .quantize_skin_weights(&self.skeleton, &body.uv_map, joints);
 
-        let expressions = opts
-            .build_expressions
-            .then(|| build_expression_rig(&body.positions, &morph.landmarks));
+        let build_expressions = !opts.headless && opts.build_expressions;
+        let expressions =
+            build_expressions.then(|| build_expression_rig(&body.positions, &morph.landmarks));
         let skin_texture = match opts.compose_skin_size {
             Some(size) if size > 0 => Some(self.compose_skin(recipe, size)?),
             _ => None,
         };
-        let eyes = build_eyeballs(&morph.landmarks, &skinning, opts.lod)
-            .with_skin_mode(&recipe.face_layers.skin_mode);
-        let iris_texture = match opts.compose_skin_size {
-            Some(size) if size > 0 => Some(self.compose_iris(recipe, 128)?),
-            _ => None,
+        let eyes = if opts.headless {
+            Eyeballs::empty(&skinning)
+        } else {
+            build_eyeballs(&morph.landmarks, &skinning, opts.lod)
+        }
+        .with_skin_mode(&recipe.face_layers.skin_mode);
+        let iris_texture = if opts.headless {
+            None
+        } else {
+            match opts.compose_skin_size {
+                Some(size) if size > 0 => Some(self.compose_iris(recipe, 128)?),
+                _ => None,
+            }
         };
         let mut garments = match &self.garments_pack {
             Some(pack) => fit_garments(
@@ -563,6 +597,7 @@ impl ParahumanBundle {
                 }
                 found
             })
+            .filter(|&idx| !opts.headless || !is_head_mounted_piece(&self.wardrobe_pieces[idx]))
             .collect();
         let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
         let waist_center_y = measure_natural_waist_y(
@@ -580,7 +615,7 @@ impl ParahumanBundle {
                 landmarks: Some(&morph.landmarks),
                 hair_color_hex: recipe.hair_color_hex(),
                 beard_color_hex: recipe.beard_color_hex(),
-                build_expressions: opts.build_expressions,
+                build_expressions,
                 waist_surface: (!garments.waist_surface.is_empty())
                     .then_some(&garments.waist_surface),
                 waist_center_y,
@@ -610,6 +645,9 @@ impl ParahumanBundle {
         if let Some(y) = wardrobe.skin_cut_y {
             cut_below(&mut body.indices, &body.positions, y);
             cut_trousers_under_boots(&mut garments, y);
+        }
+        if opts.headless {
+            body.indices = body.headless_indices();
         }
         crate::garments::clear_greaves_over_boots(
             &mut garments,

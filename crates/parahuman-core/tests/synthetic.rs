@@ -23,6 +23,7 @@ fn options() -> AssembleOptions {
         lod: Lod::Medium,
         build_expressions: false,
         compose_skin_size: None,
+        headless: false,
     }
 }
 
@@ -266,6 +267,7 @@ fn beard_fits_head_carries_tint_and_transfers_jaw_morph_deltas() {
                 lod: Lod::Medium,
                 build_expressions: true,
                 compose_skin_size: None,
+                headless: false,
             },
         )
         .unwrap();
@@ -693,6 +695,7 @@ fn eyeballs_skin_to_optional_eye_joints_and_fit_22_joint_t_pose() {
                 lod: Lod::Medium,
                 build_expressions: false,
                 compose_skin_size: Some(64),
+                headless: false,
             },
         )
         .unwrap();
@@ -856,6 +859,7 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
                 lod: Lod::Medium,
                 build_expressions: false,
                 compose_skin_size: None,
+                headless: false,
             },
         )
         .unwrap();
@@ -910,6 +914,7 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
                 lod: Lod::Medium,
                 build_expressions: false,
                 compose_skin_size: None,
+                headless: false,
             },
         )
         .unwrap();
@@ -2884,4 +2889,254 @@ fn the_synthetic_overlay_tucks_hair_under_a_hat_tints_it_and_picks_each_texture_
         Some("tunic/overlay-tunic.png")
     );
     assert!(!tunic.nearest);
+}
+
+#[test]
+fn headless_fps_mode_culls_head_and_neck_hides_head_slots_and_exports_valid_glb() {
+    use parahuman_core::catalogs::WardrobeAttachSpec;
+    use parahuman_core::glb::{build_character_glb, CharacterGlbOptions, GlbMaterialKind};
+    use parahuman_core::synthetic::overlay_files;
+    use parahuman_core::{
+        is_head_mounted_piece, REGION_ARM_L, REGION_ARM_R, REGION_HAND_L, REGION_HAND_R,
+        REGION_HEAD, REGION_NECK,
+    };
+
+    let mut bundle = load();
+    let overlay = overlay_files();
+    bundle
+        .extend_with_overlay(|path| overlay.get(path).cloned())
+        .unwrap();
+
+    // Add a custom open-slot head accessory (`crown`, attach.bone = "head")
+    // and a custom non-head torso accessory (`satchel`, attach.bone = "hips")
+    // plus `belt` and `bracers` pieces so we verify all head vs non-head rules.
+    let template_piece = bundle.wardrobe_pieces[0].clone();
+    let mut add_piece = |slot: &str, id: &str, bone: Option<&str>| {
+        let mut p = template_piece.clone();
+        p.slot = slot.to_owned();
+        p.id = id.to_owned();
+        p.mirror = false;
+        p.attach = bone.map(|b| WardrobeAttachSpec {
+            bone: Some(b.to_owned()),
+            ..Default::default()
+        });
+        bundle.wardrobe.pieces.push(WardrobeIndexEntry {
+            id: id.to_owned(),
+            slot: slot.to_owned(),
+            label: id.to_owned(),
+            file: format!("{slot}/{id}.glb"),
+            meta: None,
+            mirror: false,
+            tags: Vec::new(),
+            tris: 0,
+            fit: None,
+            attach: p.attach.clone(),
+        });
+        bundle.wardrobe_pieces.push(p);
+    };
+    add_piece("crown", "gold-circlet", Some("head"));
+    add_piece("visor", "iron-visor", Some("mixamorig:Head"));
+    add_piece("satchel", "herb-pouch", Some("hips"));
+    add_piece("belt", "leather", None);
+    add_piece("bracers", "leather", None);
+
+    // Check is_head_mounted_piece predicate directly.
+    for p in &bundle.wardrobe_pieces {
+        let expected = matches!(
+            p.slot.as_str(),
+            "hair" | "beard" | "helmet" | "hat" | "crown" | "visor"
+        );
+        assert_eq!(
+            is_head_mounted_piece(p),
+            expected,
+            "unexpected head-mounted classification for {}/{}",
+            p.slot,
+            p.id
+        );
+    }
+
+    let mut recipe = CharacterRecipe::default();
+    for (slot, id) in [
+        ("boots", "box"),
+        ("bracers", "leather"),
+        ("belt", "leather"),
+        ("satchel", "herb-pouch"),
+        ("hair", "box"),
+        ("beard", "box"),
+        ("helmet", "box"),
+        ("hat", "synth-hat"),
+        ("crown", "gold-circlet"),
+        ("visor", "iron-visor"),
+    ] {
+        recipe.wardrobe.insert(slot.to_owned(), id.to_owned());
+    }
+    recipe
+        .params
+        .insert("outfit.top".to_owned(), serde_json::json!("tunic"));
+    recipe
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("long"));
+
+    for lod in [Lod::Low, Lod::Medium] {
+        let full = bundle
+            .assemble(
+                &recipe,
+                AssembleOptions {
+                    lod,
+                    build_expressions: true,
+                    compose_skin_size: Some(64),
+                    headless: false,
+                },
+            )
+            .unwrap();
+        let mut headless = bundle
+            .assemble(
+                &recipe,
+                AssembleOptions {
+                    lod,
+                    build_expressions: true,
+                    compose_skin_size: Some(64),
+                    headless: true,
+                },
+            )
+            .unwrap();
+
+        // 1. Region culling: zero triangles touching head (1) or neck (2), exact
+        //    vertex/UV/skinning buffer lockstep, and shared-vertex dual-view match.
+        assert!(!headless.body.indices.is_empty());
+        assert!(headless.body.indices.len() < full.body.indices.len());
+        for tri in headless.body.indices.as_chunks::<3>().0 {
+            for &idx in tri {
+                let r = headless.body.regions[idx as usize];
+                assert!(
+                    r != REGION_HEAD && r != REGION_NECK,
+                    "headless triangle touched forbidden region {r} at {lod:?}"
+                );
+            }
+        }
+        assert_eq!(headless.body.positions, full.body.positions);
+        assert_eq!(headless.body.uvs, full.body.uvs);
+        assert_eq!(headless.skinning.joints_4, full.skinning.joints_4);
+        assert_eq!(headless.skinning.weights_4, full.skinning.weights_4);
+        assert_eq!(headless.body.indices, full.headless_body_indices());
+
+        // Arms-only helper keeps only arm/hand triangles (3|4|5|6).
+        let arms = full.body.arms_only_indices();
+        assert!(!arms.is_empty());
+        for tri in arms.as_chunks::<3>().0 {
+            for &idx in tri {
+                let r = full.body.regions[idx as usize];
+                assert!(
+                    matches!(
+                        r,
+                        REGION_ARM_L | REGION_ARM_R | REGION_HAND_L | REGION_HAND_R
+                    ),
+                    "arms_only_indices included non-arm region {r}"
+                );
+            }
+        }
+
+        // 2. Omitted head-only assemblies and head-mounted wardrobe slots,
+        //    while non-head wardrobe and garments stay intact.
+        assert!(headless.eyes.is_empty());
+        assert_eq!(headless.eyes.sclera.vertex_count(), 0);
+        assert_eq!(headless.eyes.iris.vertex_count(), 0);
+        assert!(headless.iris_texture.is_none());
+        assert!(headless.expressions.is_none());
+        assert!(!full.eyes.is_empty());
+        assert!(full.expressions.is_some());
+
+        let headless_slots: Vec<&str> = headless
+            .wardrobe
+            .parts
+            .iter()
+            .map(|p| bundle.wardrobe_pieces[p.piece].slot.as_str())
+            .collect();
+        for forbidden in ["hair", "beard", "helmet", "hat", "crown", "visor"] {
+            assert!(
+                !headless_slots.contains(&forbidden),
+                "headless must omit head-mounted slot `{forbidden}`, got {headless_slots:?}"
+            );
+        }
+        for kept in ["boots", "bracers", "belt", "satchel"] {
+            assert!(
+                headless_slots.contains(&kept),
+                "headless must keep non-head slot `{kept}`, got {headless_slots:?}"
+            );
+        }
+        assert_eq!(headless.garments.rigid.len(), full.garments.rigid.len());
+
+        // 3. eye_anchor_rest sits cleanly between eye_l and eye_r at ~0.85..0.98 * H.
+        let anchor = headless.eye_anchor_rest();
+        assert_eq!(anchor, full.eye_anchor_rest());
+        let expected = [
+            0.5 * (headless.landmarks.eye_l.center[0] + headless.landmarks.eye_r.center[0]),
+            0.5 * (headless.landmarks.eye_l.center[1] + headless.landmarks.eye_r.center[1]),
+            0.5 * (headless.landmarks.eye_l.center[2] + headless.landmarks.eye_r.center[2]),
+        ];
+        for a in 0..3 {
+            assert!((anchor[a] - expected[a]).abs() < 1e-6);
+        }
+        let h = headless.landmarks.bounds_max[1] - headless.landmarks.bounds_min[1];
+        assert!(
+            anchor[0].abs() < 1e-5 && anchor[1] >= 0.85 * h,
+            "eye_anchor_rest ({anchor:?}) should sit on the midline at eye height for H={h:.4}"
+        );
+
+        // 4. GLB export on a headless character produces a valid GLB with zero
+        //    empty primitives/accessors and no eye or mouth materials.
+        let rig = fit_rest(&mut headless.body, &headless.skinning, &t_pose()).unwrap();
+        rig.repose_worn(&mut headless.wardrobe);
+        rig.repose_garments(&mut headless.garments);
+        rig.repose_eyeballs(&mut headless.eyes);
+        let built = build_character_glb(CharacterGlbOptions {
+            body: &headless.body,
+            skinning: &headless.skinning,
+            rig: &rig,
+            surface: BodySurface::Color([0.8, 0.65, 0.55, 1.0]),
+            worn: &headless.wardrobe,
+            pieces: &bundle.wardrobe_pieces,
+            piece_textures: true,
+            face: None,
+            eyes: Some(&headless.eyes),
+            iris_png: None,
+            iris_nearest: true,
+            garments: Some(&headless.garments),
+            garment_textures: Some(bundle.garment_textures()),
+        });
+        assert_eq!(&built.bytes[0..4], b"glTF");
+        assert!(
+            !built.materials.iter().any(|m| matches!(
+                m.kind,
+                GlbMaterialKind::EyeSclera | GlbMaterialKind::EyeIris | GlbMaterialKind::Mouth
+            )),
+            "headless GLB must not emit eye or mouth materials: {:?}",
+            built.materials
+        );
+        let json_len = u32::from_le_bytes(built.bytes[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value =
+            serde_json::from_slice(&built.bytes[20..20 + json_len]).unwrap();
+        let accessors = doc["accessors"].as_array().unwrap();
+        for (ai, acc) in accessors.iter().enumerate() {
+            assert!(
+                acc["count"].as_u64().unwrap_or(0) > 0,
+                "accessor {ai} must not be empty"
+            );
+        }
+        for mesh in doc["meshes"].as_array().unwrap() {
+            let prims = mesh["primitives"].as_array().unwrap();
+            assert!(
+                !prims.is_empty(),
+                "mesh {:?} has zero primitives",
+                mesh["name"]
+            );
+            for prim in prims {
+                let idx_acc = prim["indices"].as_u64().unwrap() as usize;
+                assert!(
+                    accessors[idx_acc]["count"].as_u64().unwrap() > 0,
+                    "primitive has empty index buffer"
+                );
+            }
+        }
+    }
 }

@@ -3,6 +3,22 @@
 use crate::aspack::{EyeAnchorSpec, LowProxyPack, MeshPack, TargetBank};
 use crate::recipe::{CharacterRecipe, Lod};
 
+/// Canonical MPFB2 anatomical region IDs carried in `BodyMeshData::regions`.
+pub const REGION_TORSO: u8 = 0;
+pub const REGION_HEAD: u8 = 1;
+pub const REGION_NECK: u8 = 2;
+pub const REGION_ARM_L: u8 = 3;
+pub const REGION_ARM_R: u8 = 4;
+pub const REGION_HAND_L: u8 = 5;
+pub const REGION_HAND_R: u8 = 6;
+pub const REGION_LEG_L: u8 = 7;
+pub const REGION_LEG_R: u8 = 8;
+pub const REGION_FOOT_L: u8 = 9;
+pub const REGION_FOOT_R: u8 = 10;
+
+/// Regions culled in headless / first-person (FPS) mode (head + neck).
+pub const HEADLESS_EXCLUDED_REGIONS: [u8; 2] = [REGION_HEAD, REGION_NECK];
+
 #[derive(Debug, Clone, Copy)]
 pub struct EyePlacement {
     pub center: [f32; 3],
@@ -19,6 +35,21 @@ pub struct FaceLandmarks {
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub head_size_m: [f32; 3],
+}
+
+impl FaceLandmarks {
+    /// Rest-space midpoint between `eye_l.center` and `eye_r.center` in Y-up
+    /// metres relative to root `(0, 0, 0)`, used to tether a headless FPS body
+    /// behind the player camera.
+    ///
+    /// Ported from Asset Studio `packages/parahuman/src/human.ts::getEyeAnchorRest`.
+    pub fn eye_anchor_rest(&self) -> [f32; 3] {
+        [
+            0.5 * (self.eye_l.center[0] + self.eye_r.center[0]),
+            0.5 * (self.eye_l.center[1] + self.eye_r.center[1]),
+            0.5 * (self.eye_l.center[2] + self.eye_r.center[2]),
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +77,63 @@ pub struct BodyMeshData {
     pub uv_map: Vec<u16>,
     /// Per-render-vertex MPFB2 anatomical region ID (for clothing occlusion culling).
     pub regions: Vec<u8>,
+}
+
+impl BodyMeshData {
+    /// Returns a filtered triangle index buffer keeping every triangle `(a, b, c)`
+    /// where none of `self.regions[a|b|c]` is in `excluded`.
+    ///
+    /// Keeps the exact same vertex, UV, and skinning buffers so filtered views
+    /// stay in 1:1 animation lockstep with the full body mesh.
+    ///
+    /// Ported from Asset Studio `packages/parahuman/src/human.ts::applyHeadlessToMesh`.
+    pub fn indices_without_regions(&self, excluded: &[u8]) -> Vec<u32> {
+        if excluded.is_empty() || self.regions.is_empty() {
+            return self.indices.clone();
+        }
+        let mut kept = Vec::with_capacity(self.indices.len());
+        for tri in self.indices.as_chunks::<3>().0 {
+            let ra = self.regions.get(tri[0] as usize).copied().unwrap_or(0);
+            let rb = self.regions.get(tri[1] as usize).copied().unwrap_or(0);
+            let rc = self.regions.get(tri[2] as usize).copied().unwrap_or(0);
+            if excluded.contains(&ra) || excluded.contains(&rb) || excluded.contains(&rc) {
+                continue;
+            }
+            kept.extend_from_slice(tri);
+        }
+        kept
+    }
+
+    /// Returns a headless (FPS) triangle index buffer with head (`1`) and neck (`2`)
+    /// regions culled while leaving torso, arms, hands, legs, and feet intact on
+    /// the same vertex and skinning buffers.
+    pub fn headless_indices(&self) -> Vec<u32> {
+        self.indices_without_regions(&HEADLESS_EXCLUDED_REGIONS)
+    }
+
+    /// Returns a triangle index buffer keeping only arm and hand triangles
+    /// (`regions` in `3 | 4 | 5 | 6`) for floating FPS viewmodel arms.
+    pub fn arms_only_indices(&self) -> Vec<u32> {
+        if self.regions.is_empty() {
+            return Vec::new();
+        }
+        let is_arm_hand = |r: u8| {
+            matches!(
+                r,
+                REGION_ARM_L | REGION_ARM_R | REGION_HAND_L | REGION_HAND_R
+            )
+        };
+        let mut kept = Vec::new();
+        for tri in self.indices.as_chunks::<3>().0 {
+            let ra = self.regions.get(tri[0] as usize).copied().unwrap_or(0);
+            let rb = self.regions.get(tri[1] as usize).copied().unwrap_or(0);
+            let rc = self.regions.get(tri[2] as usize).copied().unwrap_or(0);
+            if is_arm_hand(ra) && is_arm_hand(rb) && is_arm_hand(rc) {
+                kept.extend_from_slice(tri);
+            }
+        }
+        kept
+    }
 }
 
 #[inline]

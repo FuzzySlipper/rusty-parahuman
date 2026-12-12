@@ -64,6 +64,16 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
   - `attachments` (`Vec<SoftJointAttachment>`): every vertex with `pin_weight > 0.01`, carrying `vertex`, `joint`, `joint_id`, `pin_weight`, and `joint_offset: [f32; 3]` in metres expressed in `joint`'s local rest frame (rotated by `conjugate(world_rotation[joint])` during `FittedRig::repose_garments`) — ready for Rusty Engine's `SoftBodies` (`Surface(...).WithSkin`, `SetSoftBodyJointAttachments`).
 - **Wardrobe interoperability:** Forearm sleeve vertices (`FLAG_SLEEVE_L` / `FLAG_SLEEVE_R`) automatically tuck inside equipped bracers via `tuck_garment_sleeves`; waist-band vertices (`FLAG_WAIST_BAND`) populate `BodyRest.waist_surface` for belt sizing and cloth `top`/`bottom` waist vertices cinch smoothly inside the fitted belt's inner ring via `tuck_garment_waist_under_belt`; trousers trim below equipped boot cuffs via `cut_trousers_under_boots`.
 
+## Headless / First-Person (FPS) Mode (`morph`, `bundle`, `wardrobe`, `glb`)
+
+Ported from Asset Studio `packages/parahuman/src/human.ts` (`headless`, `applyHeadlessToMesh`, `getEyeAnchorRest`) and `packages/editors/src/parahuman-wardrobe.ts`:
+
+- **Region-filtered index buffers (`BodyMeshData`):** `indices_without_regions(&[u8])`, `headless_indices()` (culls MPFB2 region `1` head and `2` neck across both `Lod::Low` and `Lod::Medium`), and `arms_only_indices()` (regions `3 | 4 | 5 | 6`) return filtered triangle index buffers sharing the exact same vertex, UV, and Mixamo-22 skinning buffers so FPS bodies stay in 1:1 animation lockstep with full-headed clones.
+- **`AssembleOptions::headless` (default `false`):** When `true`, `ParahumanBundle::assemble` filters `body.indices` via `headless_indices()`, skips facial expressions / mouth backing (`expressions = None`), emits empty `Eyeballs` (`eyes.is_empty() == true`, `iris_texture = None`), and omits head-mounted wardrobe slots (`is_head_mounted_piece`: `hair`, `beard`, `helmet`, `hat`, `eyewear`, and any custom slot whose resolved attach bone is `head` / `mixamorig:Head`) while keeping torso/limb/foot wardrobe (`boots`, `bracers`, `pauldrons`, `belt`, `neck`, `pack`, etc.) and all garments intact.
+- **Dual-view single assembly:** Engines rendering both an FPS main pass and a full-headed shadow/inventory pass from one `headless: false` assembly can upload `character.headless_body_indices()` alongside the full `body.indices` sharing one GPU vertex buffer, and filter `wardrobe.parts` with `is_head_mounted_piece`.
+- **FPS camera tether (`eye_anchor_rest`):** `FaceLandmarks::eye_anchor_rest()` and `AssembledCharacter::eye_anchor_rest()` return the rest-pose midpoint `0.5 * (eye_l.center + eye_r.center)` in Y-up metres relative to root `(0, 0, 0)`.
+- **GLB & CLI:** `build_character_glb` skips empty `eyes`, `mouth`, or part meshes without emitting empty accessors/primitives or unused materials. `parahuman inspect`, `parahuman export`, and `parahuman visual-cast` accept `--headless` and emit `eyeAnchorRest` in JSON summaries.
+
 ## GLB Builder & Engine Seam (`glb::build_character_glb`)
 
 `build_character_glb(CharacterGlbOptions)` returns a `BuiltGlb` containing everything a downstream engine needs without re-parsing the GLB or re-deriving its layout:

@@ -52,11 +52,15 @@ pub use glb::{
     build_character_glb, worn_material_pieces, write_body_glb, BodySurface, BuiltGlb,
     CharacterGlbOptions, GlbMaterialKind, GlbMaterialSlot, WornMaterialEntry,
 };
-pub use morph::{BodyMeshData, FaceLandmarks};
+pub use morph::{
+    BodyMeshData, FaceLandmarks, HEADLESS_EXCLUDED_REGIONS, REGION_ARM_L, REGION_ARM_R,
+    REGION_FOOT_L, REGION_FOOT_R, REGION_HAND_L, REGION_HAND_R, REGION_HEAD, REGION_LEG_L,
+    REGION_LEG_R, REGION_NECK, REGION_TORSO,
+};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
 pub use wardrobe::{
-    apply_hat_crown_tuck, measure_skull_bounds, BeltFitInfo, BracerFitInfo, Side, SkullBounds,
-    WardrobePiece, Worn, WornPart,
+    apply_hat_crown_tuck, is_head_mounted_piece, measure_skull_bounds, BeltFitInfo, BracerFitInfo,
+    Side, SkullBounds, WardrobePiece, Worn, WornPart,
 };
