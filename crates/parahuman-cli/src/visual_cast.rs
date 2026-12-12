@@ -83,7 +83,7 @@ fn build_glb(positions: &[f32], normals: &[f32], indices: &[u16], base_color: [f
     let nv = positions.len() / 3;
     let mut min_p = [f32::INFINITY; 3];
     let mut max_p = [f32::NEG_INFINITY; 3];
-    for p in positions.chunks_exact(3) {
+    for p in positions.as_chunks::<3>().0 {
         for a in 0..3 {
             min_p[a] = min_p[a].min(p[a]);
             max_p[a] = max_p[a].max(p[a]);
