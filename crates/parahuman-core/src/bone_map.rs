@@ -21,7 +21,7 @@ pub struct RuntimeJointSpec {
     pub optional: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct EyeLookLimitsDeg {
     #[serde(rename = "yawMin")]
     pub yaw_min: f32,

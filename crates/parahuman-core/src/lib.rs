@@ -28,7 +28,7 @@ pub mod synthetic;
 pub mod wardrobe;
 
 pub use aspack::GarmentsPack;
-pub use bone_map::{BoneMap, JointRegions, QuantizedSkinning};
+pub use bone_map::{BoneMap, EyeLookLimitsDeg, JointRegions, QuantizedSkinning};
 pub use bundle::{AssembleOptions, AssembledCharacter, BundleManifest, ParahumanBundle};
 pub use catalogs::{
     default_slot_attach_preset, FacesIndex, GarmentUvBounds, GarmentsIndex, HairPolicy,
@@ -55,7 +55,7 @@ pub use glb::{
 pub use morph::{BodyMeshData, FaceLandmarks};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
-pub use rest::{fit_rest, Face, FacePart, FittedRig, TargetJoint};
+pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
 pub use wardrobe::{
     apply_hat_crown_tuck, measure_skull_bounds, BeltFitInfo, BracerFitInfo, Side, SkullBounds,
     WardrobePiece, Worn, WornPart,

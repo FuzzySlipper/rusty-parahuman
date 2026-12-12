@@ -13,9 +13,10 @@
 //! from a standard 22-joint Mixamo clip pack inherit their parent joint's rest
 //! orientation and parent-relative local offset instead of failing the build.
 
-use crate::bone_map::QuantizedSkinning;
+use crate::bone_map::{EyeLookLimitsDeg, QuantizedSkinning};
 use crate::error::{Error, Result};
-use crate::expressions::{ExpressionRigData, MorphTargetDeltas};
+use crate::expressions::{ExpressionRigData, EyeLookState, MorphTargetDeltas};
+use crate::eyes::{LEFT_EYE_JOINT, RIGHT_EYE_JOINT};
 use crate::morph::BodyMeshData;
 
 /// The joint a body's mouth interior is skinned to.
@@ -130,6 +131,23 @@ impl FittedRig {
         );
     }
 
+    /// The body's eyes as a gaze turns them: its `mixamorig:LeftEye` and
+    /// `mixamorig:RightEye` joints, their rest orientations in this rest and
+    /// the bundle's look limits. `None` when the body has no eye joints.
+    pub fn eye_gaze(&self, limits: &EyeLookLimitsDeg) -> Option<EyeGaze> {
+        let joint = |id: &str| {
+            let index = self.joint_ids.iter().position(|joint| joint == id)?;
+            Some((u16::try_from(index).ok()?, self.world_rotations[index]))
+        };
+        let (left, left_rest) = joint(LEFT_EYE_JOINT)?;
+        let (right, right_rest) = joint(RIGHT_EYE_JOINT)?;
+        Some(EyeGaze {
+            joints: [left, right],
+            rest: [left_rest, right_rest],
+            limits: *limits,
+        })
+    }
+
     /// Re-poses every part of `worn` (and any morph target deltas on it, such
     /// as a 3D beard's jaw expressions) into this rest.
     pub fn repose_worn(&self, worn: &mut crate::wardrobe::Worn) {
@@ -219,6 +237,50 @@ impl FittedRig {
             &self.turns,
             &self.world_translations,
         );
+    }
+}
+
+/// A fitted body's eyes as a gaze turns them (Den #11530).
+///
+/// A look is a yaw and pitch in degrees relative to the head, as Asset
+/// Studio's `applyEyeLook` (`packages/parahuman/src/kernel/expressions.ts`)
+/// turns `eye.L` / `eye.R`: yaw about the body's up axis (`+Y`, positive
+/// toward the body's left, `+X`, as it faces `+Z`), then pitch about its
+/// side axis (positive looking up). Unlike Asset Studio it clamps to the
+/// bundle's `eyeLookLimitsDeg` rather than fixed limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeGaze {
+    /// `mixamorig:LeftEye` and `mixamorig:RightEye`, by joint index.
+    pub joints: [u16; 2],
+    /// Each eye joint's rest orientation in model space.
+    rest: [[f32; 4]; 2],
+    pub limits: EyeLookLimitsDeg,
+}
+
+impl EyeGaze {
+    /// `yaw_deg` and `pitch_deg` within the bundle's limits.
+    pub fn clamp(&self, yaw_deg: f32, pitch_deg: f32) -> EyeLookState {
+        let limits = &self.limits;
+        EyeLookState {
+            yaw_deg: yaw_deg.clamp(limits.yaw_min, limits.yaw_max),
+            pitch_deg: pitch_deg.clamp(limits.pitch_min, limits.pitch_max),
+        }
+    }
+
+    /// Each eye joint's turn from its rest that looks `look` (clamped),
+    /// `[x, y, z, w]` in the joint's own frame: composed after its local
+    /// rest rotation (`local * turn`).
+    pub fn turns(&self, look: EyeLookState) -> [[f32; 4]; 2] {
+        let look = self.clamp(look.yaw_deg, look.pitch_deg);
+        let half = |degrees: f32| (degrees.to_radians() * 0.5).sin_cos();
+        let (yaw_sin, yaw_cos) = half(look.yaw_deg);
+        let (pitch_sin, pitch_cos) = half(-look.pitch_deg);
+        let turn = mul(
+            [0.0, yaw_sin, 0.0, yaw_cos],
+            [pitch_sin, 0.0, 0.0, pitch_cos],
+        );
+        self.rest
+            .map(|rest| normalize(mul(conjugate(rest), mul(turn, rest))))
     }
 }
 

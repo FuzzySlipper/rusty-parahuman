@@ -759,6 +759,84 @@ fn eyeballs_skin_to_optional_eye_joints_and_fit_22_joint_t_pose() {
     assert!(mat_names.contains(&"eye/iris"), "materials={mat_names:?}");
 }
 
+/// `a * b`, `[x, y, z, w]`.
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let p = quat_mul(
+        quat_mul(q, [v[0], v[1], v[2], 0.0]),
+        [-q[0], -q[1], -q[2], q[3]],
+    );
+    [p[0], p[1], p[2]]
+}
+
+#[test]
+fn gaze_turns_the_eye_joints_about_the_bodys_axes_within_the_bundles_limits() {
+    let bundle = load();
+    let mut body = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    // A head resting turned in the clip rig's frame, as Mixamo packs do:
+    // the gaze still turns about the body's own up and side axes.
+    let mut target = t_pose();
+    let head = target
+        .iter_mut()
+        .find(|joint| joint.name == "mixamorig:Head")
+        .unwrap();
+    let (s, c) = (0.5f32.sin(), 0.5f32.cos());
+    head.rotation = [s * 0.6, s * 0.8, 0.0, c];
+    let rig = fit_rest(&mut body.body, &body.skinning, &target).unwrap();
+    let mut limits = bundle.bone_map.eye_look_limits_deg;
+    limits.yaw_max = 20.0;
+    let gaze = rig.eye_gaze(&limits).expect("the synthetic body has eyes");
+    assert_eq!(gaze.joints, [22, 23]);
+
+    // Where an eye looks: its rest orientation turned, applied to the
+    // direction the body faces in the eye's own frame.
+    let looks = |yaw: f32, pitch: f32| {
+        let turns = gaze.turns(parahuman_core::EyeLookState {
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+        });
+        gaze.joints.map(|joint| {
+            let rest = rig.world_rotations[usize::from(joint)];
+            let ahead = quat_rotate([-rest[0], -rest[1], -rest[2], rest[3]], [0.0, 0.0, 1.0]);
+            quat_rotate(quat_mul(rest, turns[usize::from(joint == 23)]), ahead)
+        })
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+    for look in looks(0.0, 0.0) {
+        assert!(near(look, [0.0, 0.0, 1.0]), "{look:?}");
+    }
+    let left = 15f32.to_radians();
+    for look in looks(15.0, 0.0) {
+        assert!(near(look, [left.sin(), 0.0, left.cos()]), "{look:?}");
+    }
+    let up = 10f32.to_radians();
+    for look in looks(0.0, 10.0) {
+        assert!(near(look, [0.0, up.sin(), up.cos()]), "{look:?}");
+    }
+    // Past the limits: held at them.
+    let (yaw, pitch) = (20f32.to_radians(), (-16f32).to_radians());
+    for look in looks(40.0, -30.0) {
+        let expected = [
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ];
+        assert!(near(look, expected), "{look:?}");
+    }
+    assert_eq!(gaze.clamp(40.0, -30.0).yaw_deg, 20.0);
+    assert_eq!(gaze.clamp(-40.0, 30.0).pitch_deg, 16.0);
+}
+
 #[test]
 fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
     let bundle = load();
