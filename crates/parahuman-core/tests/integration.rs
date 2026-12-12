@@ -431,4 +431,13 @@ fn bundle_end_to_end_when_present() {
             .expect("fitted hair part");
         assert_eq!(part.tint_srgb, Some([0x7c, 0x3b, 0x20]));
     }
+
+    // Phase 2: verify dual-UV v2 + uv_v1 chunks unpack cleanly on canonical pattern shells.
+    if let Some(tunic_long) = gpack.garments.get("tunic:long") {
+        assert_eq!(tunic_long.uv_layout, "v2");
+        assert!(
+            tunic_long.medium.uv_v1.is_some() && tunic_long.low.uv_v1.is_some(),
+            "v2 pattern shell tunic:long should carry legacy uv_v1 fallback at both LODs"
+        );
+    }
 }

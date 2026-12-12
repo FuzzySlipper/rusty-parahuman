@@ -427,10 +427,26 @@ pub fn tuck_garment_waist_under_belt(
         };
         let y0 = belt.y_min - pad_below;
         let y1 = belt.y_max + pad_above;
+        let arm_x_gate = target_rx + 0.08 * hs;
         let mut changed = false;
-        for p in garment.positions.as_chunks_mut::<3>().0 {
+        for (v, p) in garment
+            .positions
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            // Never cinch arm/forearm sleeve vertices that hang down to natural
+            // waist height in MPFB2 A-pose.
+            if (garment.flags.get(v).copied().unwrap_or(0) & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                continue;
+            }
             let y = p[1];
             if y < y0 || y > y1 {
+                continue;
+            }
+            let dx = p[0] - belt.center_x;
+            if dx.abs() > arm_x_gate {
                 continue;
             }
             let wy = if y < belt.y_min {
@@ -443,7 +459,6 @@ pub fn tuck_garment_waist_under_belt(
             if wy <= 1e-4 {
                 continue;
             }
-            let dx = p[0] - belt.center_x;
             let dz = p[2] - belt.center_z;
             let r = (dx / target_rx).hypot(dz / target_rz);
             if r > 1.0 {
@@ -705,9 +720,12 @@ fn clear_top_over_skirt(
     )
 }
 
-/// Returns final UV coordinates for a fitted garment, applying a linear CPU
-/// V-remap when a legacy `"v1"` texture declares `uvBounds` (`vMin..vMax`)
-/// differing from the canonical shell's packed V range.
+/// Returns final single `TEXCOORD_0` UV coordinates for a fitted garment:
+/// - If the texture declares `uvLayout: "v2"` (or no texture is bound), uses
+///   the shell's primary `uv` buffer (`packTwoPanelsV2` on v2 shells).
+/// - If the texture declares `uvLayout: "v1"` (or omits `uvLayout`), selects
+///   `lod_mesh.uv_v1` when present (falling back to `lod_mesh.uv`), and applies
+///   the linear CPU V-remap when `uvBounds` (`vMin..vMax`) is declared.
 fn resolve_garment_uvs(
     template: &GarmentTemplate,
     lod_mesh: &GarmentLodMesh,
@@ -717,13 +735,15 @@ fn resolve_garment_uvs(
         return lod_mesh.uv.clone();
     };
     let tex_layout = entry.uv_layout.as_deref().unwrap_or("v1");
-    let Some(bounds) = entry.uv_bounds else {
-        return lod_mesh.uv.clone();
-    };
-    if tex_layout != "v1" || template.uv_layout != "v1" {
+    if tex_layout != "v1" {
         return lod_mesh.uv.clone();
     }
-    remap_v1_uvs_to_bounds(&lod_mesh.uv, bounds)
+    let has_v1_uvs = lod_mesh.uv_v1.is_some() || template.uv_layout == "v1";
+    let base_uv = lod_mesh.uv_v1.as_deref().unwrap_or(&lod_mesh.uv);
+    if let Some(bounds) = entry.uv_bounds.filter(|_| has_v1_uvs) {
+        return remap_v1_uvs_to_bounds(base_uv, bounds);
+    }
+    base_uv.to_vec()
 }
 
 /// Linearly maps vertex V coordinates from `[shell_v_min, shell_v_max]` into

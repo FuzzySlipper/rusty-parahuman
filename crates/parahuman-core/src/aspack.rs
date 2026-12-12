@@ -392,8 +392,13 @@ pub struct GarmentLodMesh {
     pub verts: usize,
     pub triangles: usize,
     pub outer_verts: usize,
-    /// Garment texture UV coordinates (`verts * 2`, `flipY = false`).
+    /// Primary garment texture UV coordinates (`verts * 2`, `flipY = false`).
+    /// Holds decoupled semantic UV Atlas `v2` when `template.uv_layout == "v2"`,
+    /// or `v1` when `template.uv_layout == "v1"`.
     pub uv: Vec<f32>,
+    /// Optional legacy `packTwoPanels` `v1` UV coordinates (`verts * 2`) on the
+    /// same vertex buffer, used for legacy `"v1"` textures on `"v2"` shells.
+    pub uv_v1: Option<Vec<f32>>,
     /// Triangle index buffer (`triangles * 3`).
     pub tri: Vec<u16>,
     /// Skin-cage source skin vertex indices (`verts * bind_k`).
@@ -461,6 +466,8 @@ struct GarmentTemplateMeta {
     hem: String,
     #[serde(rename = "uvLayout", default = "default_uv_layout_meta")]
     uv_layout: String,
+    #[serde(rename = "hasUvV1", default)]
+    has_uv_v1: bool,
     #[serde(rename = "skinClearance", default = "default_true_meta")]
     skin_clearance: bool,
     #[serde(default)]
@@ -651,11 +658,18 @@ fn unpack_garment_lod(
     } else {
         (None, None)
     };
+    let uv_v1_key = format!("{p}.uv_v1");
+    let uv_v1 = if gm.has_uv_v1 || pack.chunks.contains_key(&uv_v1_key) {
+        Some(pack.read_f32(&uv_v1_key)?)
+    } else {
+        None
+    };
     Ok(GarmentLodMesh {
         verts: lm.verts,
         triangles: lm.triangles,
         outer_verts: lm.outer_verts,
         uv: pack.read_f32(&format!("{p}.uv"))?,
+        uv_v1,
         tri: pack.read_u16(&format!("{p}.tri"))?,
         src_v: pack.read_u16(&format!("{p}.srcV"))?,
         src_w: pack.read_f32(&format!("{p}.srcW"))?,

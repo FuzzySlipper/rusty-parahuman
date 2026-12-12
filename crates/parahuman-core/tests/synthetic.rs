@@ -1118,6 +1118,7 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
             triangles: tri.len() / 3,
             outer_verts: nv,
             uv,
+            uv_v1: None,
             tri,
             src_v,
             src_w,
@@ -1950,6 +1951,7 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
         outer_verts: 3,
         tri: vec![0, 1, 2],
         uv: vec![0.0, 0.0, 1.0, 0.0, 0.5, 1.0],
+        uv_v1: None,
         src_v: vec![0; 12],
         src_w: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         offset: vec![0.0, 0.95, 0.14, 0.12, 0.95, 0.14, 0.06, 1.15, 0.14],
@@ -2112,7 +2114,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         verts: 3,
         triangles: 1,
         outer_verts: 3,
-        uv: vec![0.1, 0.015, 0.4, 0.015, 0.25, v_max],
+        uv: vec![0.1, 0.02, 0.4, 0.02, 0.25, 0.66],
+        uv_v1: Some(vec![0.1, 0.015, 0.4, 0.015, 0.25, v_max]),
         tri: vec![0, 1, 2],
         src_v: vec![0; 12],
         src_w: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
@@ -2148,7 +2151,7 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
             variant: variant.to_owned(),
             sleeve: sleeve.to_owned(),
             hem: hem.to_owned(),
-            uv_layout: "v1".to_owned(),
+            uv_layout: "v2".to_owned(),
             skin_clearance: false,
             solidified: false,
             soft_capable: false,
@@ -2257,6 +2260,19 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
                 shell: None,
                 sleeve: None,
                 uv_layout: None,
+                uv_bounds: None,
+            },
+            GarmentTextureEntry {
+                id: "frontier-tunic-v2".to_owned(),
+                garment: "tunic".to_owned(),
+                slot: "top".to_owned(),
+                label: None,
+                file: "tunic/frontier-v2.png".to_owned(),
+                pixelated: false,
+                tags: vec![],
+                shell: Some("tunic:long".to_owned()),
+                sleeve: Some("long".to_owned()),
+                uv_layout: Some("v2".to_owned()),
                 uv_bounds: None,
             },
         ],
@@ -2375,6 +2391,32 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         "greaves should share the armor material texture when no separate greaves texture is set"
     );
 
+    // 2b. Phase 2: uvLayout="v2" selects primary v2 `uv` directly without v1 remap.
+    let mut v2_rec = CharacterRecipe::default();
+    v2_rec
+        .params
+        .insert("outfit.top".to_owned(), "tunic".into());
+    v2_rec
+        .garment_textures
+        .insert("top".to_owned(), "frontier-tunic-v2".to_owned());
+    let fitted_v2 = fit_garments(
+        &pack,
+        &catalog,
+        &bundle.mesh,
+        &assembled.body.positions,
+        &assembled.skinning,
+        &v2_rec,
+        Lod::Medium,
+        &[],
+    );
+    let tunic_v2 = fitted_v2.rigid.iter().find(|g| g.slot == "top").unwrap();
+    assert_eq!(tunic_v2.id, "tunic:long");
+    assert!(
+        (tunic_v2.uvs[5] - 0.66).abs() < 1e-4,
+        "uvLayout=v2 must select primary v2 uv buffer directly (got {})",
+        tunic_v2.uvs[5]
+    );
+
     // 3. Den #11614: fit.tintable on hair slot receives style.hairColor.
     let mat = PieceMaterial {
         base_color: [1.0; 4],
@@ -2437,5 +2479,40 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
     assert!(
         (belt_h - expected_h).abs() < 0.005,
         "belt height ({belt_h:.4}) must match Studio slender span ({expected_h:.4})"
+    );
+
+    // 4. Sleeve-suction guard: forearm sleeve vertices hanging at natural waist
+    //    height in MPFB2 A-pose must never be pulled inward by belt waist cinching.
+    use parahuman_core::garments::{
+        tuck_garment_waist_under_belt, FittedGarment, FittedGarments, FLAG_SLEEVE_L,
+    };
+    let sleeve_pos = vec![
+        0.38, waist_y, 0.05, 0.36, waist_y, 0.04, 0.40, waist_y, 0.06,
+    ];
+    let mut sleeve_garments = FittedGarments {
+        rigid: vec![FittedGarment {
+            id: "tunic:long".to_owned(),
+            garment: "tunic".to_owned(),
+            slot: "top".to_owned(),
+            texture_id: None,
+            texture_file: None,
+            nearest: false,
+            color_srgb: [255, 255, 255],
+            positions: sleeve_pos.clone(),
+            normals: vec![0.0; 9],
+            uvs: vec![0.0; 6],
+            indices: vec![0, 1, 2],
+            joints_4: vec![[0; 4]; 3],
+            weights_4: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            flags: vec![FLAG_SLEEVE_L, 0, FLAG_SLEEVE_L],
+            soft_capable: false,
+        }],
+        soft: Vec::new(),
+        waist_surface: Vec::new(),
+    };
+    tuck_garment_waist_under_belt(&mut sleeve_garments, &belt, height);
+    assert_eq!(
+        sleeve_garments.rigid[0].positions, sleeve_pos,
+        "forearm sleeve vertices at waist height must not be cinched into the belt"
     );
 }
