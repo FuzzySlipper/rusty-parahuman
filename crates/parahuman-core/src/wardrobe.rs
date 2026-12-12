@@ -810,43 +810,35 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
 }
 
 /// Ensures the fitted belt's inner leather wall clears bare skin across its
-/// vertical span (including the top garment cinch ease band above the belt)
-/// by at least `BELT_INNER_MIN_SKIN_CLEARANCE_M * hs` so layered cloth
-/// garments (`top` over `bottom`) never dip inside bare skin when cinched.
+/// vertical span by at least `BELT_INNER_MIN_SKIN_CLEARANCE_M * hs` so
+/// layered cloth garments (`top` over `bottom`) always have room inside the
+/// belt without pressing onto bare skin, without over-inflating belt width at
+/// ribcage corners.
 fn ensure_belt_clears_skin(belt: &mut Geometry, skin: &[f32], hs: f32) -> BeltFitInfo {
     let mut ring = measure_fitted_belt_ring(belt, hs);
     let y_lo = ring.y_min - 0.015 * hs;
-    let y_hi = ring.y_max + 0.025 * hs;
+    let y_hi = ring.y_max + 0.015 * hs;
     let trunk_max_x = ring.inner_rx + 0.08 * hs;
-    let min_clear = BELT_INNER_MIN_SKIN_CLEARANCE_M * hs;
     let mut max_dx = 0.0f32;
     let mut max_dz = 0.0f32;
-    let mut max_ellip_scale = 1.0f32;
     for p in skin.as_chunks::<3>().0 {
         if p[1] >= y_lo && p[1] <= y_hi && (p[0] - ring.center_x).abs() <= trunk_max_x {
-            let dx = (p[0] - ring.center_x).abs();
-            let dz = (p[2] - ring.center_z).abs();
-            max_dx = max_dx.max(dx);
-            max_dz = max_dz.max(dz);
-            let rx_avail = (ring.inner_rx - min_clear).max(0.02);
-            let rz_avail = (ring.inner_rz - min_clear).max(0.02);
-            let er = (dx / rx_avail).hypot(dz / rz_avail);
-            if er > max_ellip_scale {
-                max_ellip_scale = er;
-            }
+            max_dx = max_dx.max((p[0] - ring.center_x).abs());
+            max_dz = max_dz.max((p[2] - ring.center_z).abs());
         }
     }
+    let min_clear = BELT_INNER_MIN_SKIN_CLEARANCE_M * hs;
     let req_rx = max_dx + min_clear;
     let req_rz = max_dz + min_clear;
     let sx = if req_rx > ring.inner_rx && ring.inner_rx > 1e-4 {
-        (req_rx / ring.inner_rx).max(max_ellip_scale)
+        req_rx / ring.inner_rx
     } else {
-        max_ellip_scale
+        1.0
     };
     let sz = if req_rz > ring.inner_rz && ring.inner_rz > 1e-4 {
-        (req_rz / ring.inner_rz).max(max_ellip_scale)
+        req_rz / ring.inner_rz
     } else {
-        max_ellip_scale
+        1.0
     };
     if sx > 1.001 || sz > 1.001 {
         let cx = ring.center_x;

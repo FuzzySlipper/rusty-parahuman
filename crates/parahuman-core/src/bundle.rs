@@ -527,7 +527,8 @@ impl ParahumanBundle {
             Some(size) if size > 0 => Some(self.compose_skin(recipe, size)?),
             _ => None,
         };
-        let eyes = build_eyeballs(&morph.landmarks, &skinning, opts.lod);
+        let eyes = build_eyeballs(&morph.landmarks, &skinning, opts.lod)
+            .with_skin_mode(&recipe.face_layers.skin_mode);
         let iris_texture = match opts.compose_skin_size {
             Some(size) if size > 0 => Some(self.compose_iris(recipe, 128)?),
             _ => None,
@@ -592,6 +593,13 @@ impl ParahumanBundle {
         }
         if let Some(belt) = &wardrobe.belt_fit {
             tuck_garment_waist_under_belt(&mut garments, belt, height);
+            crate::garments::ensure_garment_waist_clears_skin(
+                &mut garments,
+                belt,
+                &morph.skin_positions,
+                &self.mesh.regions,
+                height,
+            );
             crate::garments::clear_cloak_over_belt(
                 &mut garments,
                 &wardrobe,

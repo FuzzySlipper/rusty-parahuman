@@ -2594,3 +2594,197 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         "forearm sleeve vertices at waist height must not be cinched into the belt"
     );
 }
+
+#[test]
+fn amiga_pixel_iris_quantization_sclera_and_waist_skin_clearance() {
+    use parahuman_core::eyes::{
+        build_eyeballs, SCLERA_AMIGA_ROUGHNESS, SCLERA_AMIGA_SRGB, SCLERA_DEFAULT_ROUGHNESS,
+        SCLERA_DEFAULT_SRGB,
+    };
+    use parahuman_core::face_compose::{
+        compose_iris_texture, iris_texture_key, AMIGA_IRIS_QUANT_SIZE,
+    };
+    use parahuman_core::garments::{
+        ensure_garment_waist_clears_skin, FittedGarment, FittedGarments,
+    };
+    use parahuman_core::glb::{build_character_glb, srgb_to_linear_rgb, CharacterGlbOptions};
+    use parahuman_core::wardrobe::BeltFitInfo;
+
+    let bundle = load();
+    let layers = BTreeMap::new();
+    let faces = FacesIndex::default();
+
+    // 1. amiga-pixel iris compositing: 18x18 blocky Bayer-16 quantization + nearest=true.
+    let mut amiga_recipe = CharacterRecipe::default();
+    amiga_recipe
+        .params
+        .insert("style.eyeColor".to_owned(), "#4d78b0".into());
+    amiga_recipe.face_layers.skin_mode = "amiga-pixel".to_owned();
+    amiga_recipe.face_layers.nearest = false;
+
+    let mut smooth_recipe = amiga_recipe.clone();
+    smooth_recipe.face_layers.skin_mode = "painterly".to_owned();
+
+    assert_ne!(
+        iris_texture_key(&amiga_recipe, 128),
+        iris_texture_key(&smooth_recipe, 128),
+        "iris_texture_key must distinguish amiga-pixel from painterly"
+    );
+
+    let amiga_iris = compose_iris_texture(&layers, &faces, &amiga_recipe, 128, None).unwrap();
+    let smooth_iris = compose_iris_texture(&layers, &faces, &smooth_recipe, 128, None).unwrap();
+    assert!(
+        amiga_iris.nearest,
+        "amiga-pixel iris must force nearest filtering"
+    );
+    assert!(
+        !smooth_iris.nearest,
+        "painterly iris with face_layers.nearest=false must stay linear"
+    );
+    assert_ne!(
+        amiga_iris.rgba, smooth_iris.rgba,
+        "amiga-pixel iris must be quantized differently from painterly"
+    );
+
+    // Every pixel within the same 18x18 quantized block must be identical.
+    let size = 128usize;
+    let q_size = AMIGA_IRIS_QUANT_SIZE as usize;
+    for sy in 0..q_size {
+        for sx in 0..q_size {
+            let mut first: Option<[u8; 4]> = None;
+            for y in 0..size {
+                if ((y * q_size) / size).min(q_size - 1) != sy {
+                    continue;
+                }
+                for x in 0..size {
+                    if ((x * q_size) / size).min(q_size - 1) != sx {
+                        continue;
+                    }
+                    let i = (y * size + x) * 4;
+                    let px = [
+                        amiga_iris.rgba[i],
+                        amiga_iris.rgba[i + 1],
+                        amiga_iris.rgba[i + 2],
+                        amiga_iris.rgba[i + 3],
+                    ];
+                    if let Some(exp) = first {
+                        assert_eq!(px, exp, "block ({sx},{sy}) must have uniform nearest color");
+                    } else {
+                        first = Some(px);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Eyeballs sclera warm matte styling in amiga-pixel vs neutral in painterly,
+    //    verified through build_character_glb's emitted eye/sclera material.
+    let mut assembled = bundle.assemble(&amiga_recipe, options()).unwrap();
+    let rig = fit_rest(&mut assembled.body, &assembled.skinning, &t_pose()).unwrap();
+
+    let eyes_amiga = build_eyeballs(&assembled.landmarks, &assembled.skinning, Lod::Medium)
+        .with_skin_mode("amiga-pixel");
+    assert_eq!(eyes_amiga.sclera_srgb, SCLERA_AMIGA_SRGB);
+    assert!((eyes_amiga.sclera_roughness - SCLERA_AMIGA_ROUGHNESS).abs() < 1e-6);
+
+    let eyes_smooth = build_eyeballs(&assembled.landmarks, &assembled.skinning, Lod::Medium)
+        .with_skin_mode("painterly");
+    assert_eq!(eyes_smooth.sclera_srgb, SCLERA_DEFAULT_SRGB);
+    assert!((eyes_smooth.sclera_roughness - SCLERA_DEFAULT_ROUGHNESS).abs() < 1e-6);
+
+    let inspect_sclera = |eyeballs: &parahuman_core::eyes::Eyeballs| -> ([f32; 4], f32) {
+        let built = build_character_glb(CharacterGlbOptions {
+            body: &assembled.body,
+            skinning: &assembled.skinning,
+            rig: &rig,
+            surface: BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+            worn: &assembled.wardrobe,
+            pieces: &bundle.wardrobe_pieces,
+            piece_textures: false,
+            face: None,
+            eyes: Some(eyeballs),
+            iris_png: None,
+            iris_nearest: true,
+            garments: None,
+            garment_textures: None,
+        });
+        let json_len = u32::from_le_bytes(built.bytes[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value =
+            serde_json::from_slice(&built.bytes[20..20 + json_len]).unwrap();
+        let mat = doc["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "eye/sclera")
+            .expect("eye/sclera material");
+        let pbr = &mat["pbrMetallicRoughness"];
+        let c = pbr["baseColorFactor"].as_array().unwrap();
+        (
+            [
+                c[0].as_f64().unwrap() as f32,
+                c[1].as_f64().unwrap() as f32,
+                c[2].as_f64().unwrap() as f32,
+                c[3].as_f64().unwrap() as f32,
+            ],
+            pbr["roughnessFactor"].as_f64().unwrap() as f32,
+        )
+    };
+
+    let (amiga_col, amiga_rough) = inspect_sclera(&eyes_amiga);
+    let exp_amiga = srgb_to_linear_rgb(SCLERA_AMIGA_SRGB);
+    for ch in 0..3 {
+        assert!((amiga_col[ch] - exp_amiga[ch]).abs() < 1e-4);
+    }
+    assert!((amiga_rough - SCLERA_AMIGA_ROUGHNESS).abs() < 1e-4);
+
+    let (smooth_col, smooth_rough) = inspect_sclera(&eyes_smooth);
+    let exp_smooth = srgb_to_linear_rgb(SCLERA_DEFAULT_SRGB);
+    for ch in 0..3 {
+        assert!((smooth_col[ch] - exp_smooth[ch]).abs() < 1e-4);
+    }
+    assert!((smooth_rough - SCLERA_DEFAULT_ROUGHNESS).abs() < 1e-4);
+
+    // 3. ensure_garment_waist_clears_skin pushes a cinched top vertex outside bare torso skin.
+    let mut skin_pts = Vec::new();
+    for i in 0..16 {
+        let a = (i as f32 / 16.0) * std::f32::consts::TAU;
+        skin_pts.extend_from_slice(&[a.cos() * 0.14, 1.05, a.sin() * 0.11]);
+    }
+    let skin_regions = vec![0u8; 16];
+    let belt = BeltFitInfo {
+        center_x: 0.0,
+        center_z: 0.0,
+        inner_rx: 0.15,
+        inner_rz: 0.12,
+        y_min: 1.02,
+        y_max: 1.08,
+    };
+    let mut garments = FittedGarments {
+        rigid: vec![FittedGarment {
+            id: "robe".to_owned(),
+            garment: "robe".to_owned(),
+            slot: "top".to_owned(),
+            texture_id: None,
+            texture_file: None,
+            nearest: false,
+            color_srgb: [255, 255, 255],
+            // Vertex 0 is inside bare skin at angle 0 (r = 0.132 < skin 0.14).
+            positions: vec![0.132, 1.05, 0.0, 0.0, 1.05, 0.13, -0.16, 1.05, 0.0],
+            normals: vec![0.0; 9],
+            uvs: vec![0.0; 6],
+            indices: vec![0, 1, 2],
+            joints_4: vec![[0; 4]; 3],
+            weights_4: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            flags: vec![0; 3],
+            soft_capable: false,
+        }],
+        soft: Vec::new(),
+        waist_surface: Vec::new(),
+    };
+    ensure_garment_waist_clears_skin(&mut garments, &belt, &skin_pts, &skin_regions, 1.68);
+    assert!(
+        garments.rigid[0].positions[0] >= 0.14 + 0.0065,
+        "cinched top vertex must clear bare torso skin by ~7mm, got {:.4}",
+        garments.rigid[0].positions[0]
+    );
+}

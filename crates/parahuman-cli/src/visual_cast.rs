@@ -700,7 +700,10 @@ pub fn run(
             face: None,
             eyes: Some(&ch.eyes),
             iris_png: iris_png.as_deref(),
-            iris_nearest: true,
+            iris_nearest: ch
+                .iris_texture
+                .as_ref()
+                .map_or(recipe.face_layers.nearest, |t| t.nearest),
             garments: Some(&ch.garments),
             garment_textures: Some(bundle.garment_textures()),
         });

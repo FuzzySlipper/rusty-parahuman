@@ -235,15 +235,85 @@ pub fn skin_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
     crate::recipe::fnv1a(inputs.to_string().as_bytes())
 }
 
+/// Target quantized iris resolution in `amiga-pixel` mode so eyeball sharpness
+/// matches ~512px eyelid skin texels (Asset Studio `parahuman-faces.ts::applyFaceLayersLive`).
+pub const AMIGA_IRIS_QUANT_SIZE: u32 = 18;
+/// Bayer-dithered per-channel quantization levels for `amiga-pixel` irises.
+pub const AMIGA_IRIS_BAYER_LEVELS: u32 = 16;
+
 /// The compositor's inputs for `recipe`'s iris texture at `size`.
 pub fn iris_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
     let inputs = serde_json::json!({
         "size": size,
         "eyeColor": recipe.param_str("style.eyeColor", "#4d78b0"),
         "irises": recipe.face_layers.irises,
+        "skinMode": recipe.face_layers.skin_mode,
         "nearest": recipe.face_layers.nearest,
     });
     crate::recipe::fnv1a(inputs.to_string().as_bytes())
+}
+
+/// Applies Asset Studio's 4×4 ordered Bayer palette quantization (`quantizeBayerAmiga`,
+/// `packages/editors/src/parahuman-faces.ts`) to a square `size × size` RGBA buffer.
+fn quantize_bayer_amiga(rgba: &mut [u8], size: u32, levels: u32) {
+    let step = 255.0 / levels.max(1) as f32;
+    for y in 0..size {
+        let by = ((y & 3) * 4) as usize;
+        for x in 0..size {
+            let b = (f32::from(BAYER_4X4[by + (x & 3) as usize]) / 16.0 - 0.5) * step * 0.45;
+            let i = ((y * size + x) * 4) as usize;
+            for ch in 0..3 {
+                let q = ((f32::from(rgba[i + ch]) + b) / step).round() * step;
+                rgba[i + ch] = q.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Downsamples a `size × size` RGBA iris buffer to `AMIGA_IRIS_QUANT_SIZE²` via
+/// box averaging, applies Bayer-16 quantization, and nearest-upsamples back to
+/// `size × size`, matching Asset Studio `packages/editors/src/parahuman-faces.ts::applyFaceLayersLive`
+/// and `workers/py/vdtm_math/face_layers.py::compose`.
+fn pixelate_iris_amiga(rgba: &mut [u8], size: u32) {
+    let q_size = AMIGA_IRIS_QUANT_SIZE;
+    let mut small = vec![255u8; (q_size * q_size * 4) as usize];
+    for sy in 0..q_size {
+        let y0 = (sy * size) / q_size;
+        let y1 = (((sy + 1) * size) / q_size).max(y0 + 1).min(size);
+        for sx in 0..q_size {
+            let x0 = (sx * size) / q_size;
+            let x1 = (((sx + 1) * size) / q_size).max(x0 + 1).min(size);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * size + x) * 4) as usize;
+                    r += u32::from(rgba[idx]);
+                    g += u32::from(rgba[idx + 1]);
+                    b += u32::from(rgba[idx + 2]);
+                    cnt += 1;
+                }
+            }
+            let si = ((sy * q_size + sx) * 4) as usize;
+            let cnt_f = cnt.max(1) as f32;
+            small[si] = (r as f32 / cnt_f).round().clamp(0.0, 255.0) as u8;
+            small[si + 1] = (g as f32 / cnt_f).round().clamp(0.0, 255.0) as u8;
+            small[si + 2] = (b as f32 / cnt_f).round().clamp(0.0, 255.0) as u8;
+            small[si + 3] = 255;
+        }
+    }
+    quantize_bayer_amiga(&mut small, q_size, AMIGA_IRIS_BAYER_LEVELS);
+    for y in 0..size {
+        let sy = ((y * q_size) / size).min(q_size - 1);
+        for x in 0..size {
+            let sx = ((x * q_size) / size).min(q_size - 1);
+            let si = ((sy * q_size + sx) * 4) as usize;
+            let di = ((y * size + x) * 4) as usize;
+            rgba[di..di + 4].copy_from_slice(&small[si..si + 4]);
+        }
+    }
 }
 
 /// Composite a tinted `size x size` RGBA8 iris texture for the 3D eyeballs
@@ -266,7 +336,8 @@ pub fn compose_iris_texture(
         recipe.param_str("style.eyeColor", "#4d78b0"),
         [77, 120, 176],
     );
-    let nearest = recipe.face_layers.nearest;
+    let amiga_pixel = recipe.face_layers.skin_mode == "amiga-pixel";
+    let nearest = recipe.face_layers.nearest || amiga_pixel;
 
     let mut rgba = vec![255u8; (size * size * 4) as usize];
 
@@ -300,6 +371,9 @@ pub fn compose_iris_texture(
                         .clamp(0.0, 255.0) as u8;
                     d[3] = 255;
                 }
+            }
+            if amiga_pixel {
+                pixelate_iris_amiga(&mut rgba, size);
             }
             return Ok(RgbaTexture {
                 width: size,
@@ -354,6 +428,10 @@ pub fn compose_iris_texture(
                 rgba[o + 3] = 255;
             }
         }
+    }
+
+    if amiga_pixel {
+        pixelate_iris_amiga(&mut rgba, size);
     }
 
     Ok(RgbaTexture {

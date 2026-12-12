@@ -181,6 +181,21 @@ pub fn fit_garments(
             {
                 normals = compute_smooth_normals(&positions, &indices);
             }
+            if slot == "armor"
+                && clear_armor_over_inner_garments(
+                    &template.garment,
+                    template.solidified,
+                    &mut positions,
+                    &normals,
+                    &indices,
+                    &lod_mesh.flags,
+                    &out.rigid,
+                    &skinning.joint_ids,
+                    lod,
+                )
+            {
+                normals = compute_smooth_normals(&positions, &indices);
+            }
             if slot == "cloak"
                 && clear_cloak_over_inner_garments(
                     &mut positions,
@@ -474,6 +489,101 @@ pub fn tuck_garment_waist_under_belt(
     }
 }
 
+/// Ensures no `top` or `bottom` garment vertex inside the belt cinch band
+/// dipped inside the bare torso skin (e.g. where the lower ribcage flares
+/// slightly above the narrow waist belt), pushing any encroaching vertex
+/// radially outward so snug belts never cause ribcage skin poke-through.
+/// Ensures cinched cloth `top`/`bottom` waist vertices never dip inside bare
+/// torso skin after `tuck_garment_waist_under_belt`, without inflating the belt.
+pub fn ensure_garment_waist_clears_skin(
+    garments: &mut FittedGarments,
+    belt: &BeltFitInfo,
+    skin_positions: &[f32],
+    skin_regions: &[u8],
+    height: f32,
+) {
+    let hs = height / 1.68;
+    let y_lo = belt.y_min - BELT_CINCH_BOTTOM_PAD_BELOW_M * hs - 0.015 * hs;
+    let y_hi = belt.y_max + BELT_CINCH_BOTTOM_PAD_ABOVE_M * hs + 0.015 * hs;
+    let trunk_max_x = belt.inner_rx + 0.10 * hs;
+    let has_regions = skin_regions.len() == skin_positions.len() / 3;
+
+    // Collect bare torso/hip skin points in the waist cinch band.
+    let mut band_skin: Vec<[f32; 3]> = Vec::new();
+    for (v, &p) in skin_positions.as_chunks::<3>().0.iter().enumerate() {
+        if has_regions && !matches!(skin_regions[v], 0 | 7 | 8) {
+            continue;
+        }
+        if p[1] >= y_lo && p[1] <= y_hi && (p[0] - belt.center_x).abs() <= trunk_max_x {
+            band_skin.push(p);
+        }
+    }
+    if band_skin.len() < 8 {
+        return;
+    }
+
+    for garment in &mut garments.rigid {
+        let min_clear = match garment.slot.as_str() {
+            "top" => 0.007 * hs,
+            "bottom" => 0.0035 * hs,
+            _ => continue,
+        };
+        let mut changed = false;
+        let arm_x_gate = belt.inner_rx + 0.08 * hs;
+        for (v, p) in garment
+            .positions
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            if (garment.flags.get(v).copied().unwrap_or(0) & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                continue;
+            }
+            if p[1] < y_lo || p[1] > y_hi || (p[0] - belt.center_x).abs() > arm_x_gate {
+                continue;
+            }
+            let dx = p[0] - belt.center_x;
+            let dz = p[2] - belt.center_z;
+            let r_g = dx.hypot(dz);
+            if r_g < 1e-4 {
+                continue;
+            }
+            let dir_x = dx / r_g;
+            let dir_z = dz / r_g;
+            let mut max_skin_r = 0.0f32;
+            for s in &band_skin {
+                if (s[1] - p[1]).abs() > 0.022 * hs {
+                    continue;
+                }
+                let sdx = s[0] - belt.center_x;
+                let sdz = s[2] - belt.center_z;
+                let s_r = sdx.hypot(sdz);
+                if s_r < 1e-4 {
+                    continue;
+                }
+                // Only compare skin points within ~18 deg azimuth of this garment vertex.
+                let cos_a = (sdx * dir_x + sdz * dir_z) / s_r;
+                if cos_a > 0.95 {
+                    let proj = sdx * dir_x + sdz * dir_z;
+                    if proj > max_skin_r {
+                        max_skin_r = proj;
+                    }
+                }
+            }
+            let req_r = max_skin_r + min_clear;
+            if max_skin_r > 0.0 && r_g < req_r {
+                p[0] = belt.center_x + dir_x * req_r;
+                p[2] = belt.center_z + dir_z * req_r;
+                changed = true;
+            }
+        }
+        if changed {
+            garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+        }
+    }
+}
+
 /// Trim lower trouser/breeches triangles below `cut_y` when boots are equipped
 /// so pant legs tuck cleanly inside boot shafts without poke-through.
 pub fn cut_trousers_under_boots(garments: &mut FittedGarments, cut_y: f32) {
@@ -717,6 +827,93 @@ fn clear_top_over_skirt(
         lod,
         0.010,
         0.010,
+        false,
+    )
+}
+
+/// Smoothly lifts solidified `cuirass` shells over fitted inner torso `top`
+/// garments (excluding arm/sleeve vertices) so quilted tunics never poke
+/// through plate breastplates without flaring the armpit corners outward,
+/// matching Asset Studio `track2-fitter.ts::buildCuirassMesh`.
+#[allow(clippy::too_many_arguments)]
+fn clear_armor_over_inner_garments(
+    garment_kind: &str,
+    solidified: bool,
+    armor_positions: &mut [f32],
+    armor_normals: &[f32],
+    armor_indices: &[u32],
+    armor_flags: &[u8],
+    inner_garments: &[FittedGarment],
+    joint_ids: &[String],
+    lod: Lod,
+) -> bool {
+    if garment_kind != "cuirass" {
+        return false;
+    }
+    let is_arm_joint = |j: u16| -> bool {
+        joint_ids.get(usize::from(j)).is_some_and(|id| {
+            matches!(
+                id.as_str(),
+                "mixamorig:LeftArm"
+                    | "mixamorig:LeftForeArm"
+                    | "mixamorig:LeftHand"
+                    | "mixamorig:RightArm"
+                    | "mixamorig:RightForeArm"
+                    | "mixamorig:RightHand"
+            )
+        })
+    };
+    let mut inner_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    for g in inner_garments {
+        if g.slot != "top" {
+            continue;
+        }
+        let pos_c = g.positions.as_chunks::<3>().0;
+        let nrm_c = g.normals.as_chunks::<3>().0;
+        for (v, (&p, &n)) in pos_c.iter().zip(nrm_c.iter()).enumerate() {
+            if (g.flags.get(v).copied().unwrap_or(0) & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                continue;
+            }
+            // Exclude upper-arm / short-sleeve vertices weighted to arm joints
+            // so sleeves never flare the cuirass's lateral armpit edges outward.
+            let arm_w: f32 = (0..4)
+                .filter(|&k| is_arm_joint(g.joints_4[v][k]))
+                .map(|k| g.weights_4[v][k])
+                .sum();
+            if arm_w >= 0.15 {
+                continue;
+            }
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nl >= 1e-5 {
+                inner_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
+            }
+        }
+    }
+    if inner_pts.len() < 4 {
+        return false;
+    }
+    // Flip inner-face normals outward on solidified plate armor so inner and
+    // outer faces lift together without collapsing plate thickness.
+    let mut outward_normals = armor_normals.to_vec();
+    if solidified {
+        for (v, &flag) in armor_flags.iter().enumerate() {
+            if (flag & FLAG_OUTER_SHELL) == 0 {
+                let o = v * 3;
+                outward_normals[o] = -outward_normals[o];
+                outward_normals[o + 1] = -outward_normals[o + 1];
+                outward_normals[o + 2] = -outward_normals[o + 2];
+            }
+        }
+    }
+    clear_cloak_over_points(
+        armor_positions,
+        &outward_normals,
+        armor_indices,
+        &inner_pts,
+        lod,
+        0.005,
+        0.006,
+        false,
     )
 }
 
@@ -854,6 +1051,7 @@ pub(crate) fn clear_cloak_over_belt(
             lod,
             0.012,
             0.012,
+            true,
         ) {
             garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
         }
@@ -909,6 +1107,7 @@ pub(crate) fn clear_greaves_over_boots(
             lod,
             0.008,
             0.008,
+            false,
         ) {
             garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
         }
@@ -983,9 +1182,11 @@ fn clear_cloak_over_inner_garments(
         lod,
         base_margin,
         shoulder_margin,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clear_cloak_over_points(
     cloak_positions: &mut [f32],
     cloak_normals: &[f32],
@@ -994,6 +1195,7 @@ fn clear_cloak_over_points(
     lod: Lod,
     base_margin: f32,
     shoulder_margin: f32,
+    clamp_front_inward_x: bool,
 ) -> bool {
     const BUCKETS: usize = 16;
     const H_MAX: f32 = 0.068;
@@ -1084,6 +1286,25 @@ fn clear_cloak_over_points(
             };
         }
         std::mem::swap(&mut dirs, &mut dirs_next);
+    }
+
+    // Prevent open-front coat/waistcoat lapels (whose edge normals curl inward
+    // toward the torso centerline) from being pushed sideways across the chest
+    // opening; push them forward (+Z) out over the inner shirt instead.
+    if clamp_front_inward_x {
+        for v in 0..nv {
+            let rx = pos_chunks[v][0] - cx;
+            let rz = pos_chunks[v][2] - cz;
+            if rz > 0.02 && rx.abs() > 0.025 && rx * dirs[v][0] < 0.0 {
+                let d = [0.0, dirs[v][1], dirs[v][2].max(0.0)];
+                let len = (d[1] * d[1] + d[2] * d[2]).sqrt();
+                if len > 1e-4 {
+                    dirs[v] = [0.0, d[1] / len, d[2] / len];
+                } else {
+                    dirs[v] = [0.0, 0.0, 1.0];
+                }
+            }
+        }
     }
 
     let (r_core, r_outer) = match lod {

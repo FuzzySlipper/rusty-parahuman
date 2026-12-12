@@ -20,6 +20,15 @@ pub const LEFT_EYE_JOINT: &str = "mixamorig:LeftEye";
 pub const RIGHT_EYE_JOINT: &str = "mixamorig:RightEye";
 const HEAD_JOINT: &str = "mixamorig:Head";
 
+/// Default neutral off-white sclera sRGB colour matching Asset Studio (`#f2f0ee`).
+pub const SCLERA_DEFAULT_SRGB: [u8; 3] = [242, 240, 238];
+/// Default glossy sclera roughness for non-pixel modes.
+pub const SCLERA_DEFAULT_ROUGHNESS: f32 = 0.15;
+/// Warm matte sclera sRGB colour for `amiga-pixel` mode matching Asset Studio
+/// `packages/editors/src/parahuman-faces.ts::applyFaceLayersLive` (`#dad2c8`).
+pub const SCLERA_AMIGA_SRGB: [u8; 3] = [218, 210, 200];
+/// Matte sclera roughness for `amiga-pixel` mode matching Asset Studio (`0.42`).
+pub const SCLERA_AMIGA_ROUGHNESS: f32 = 0.42;
 /// Linear off-white sclera base colour matching Asset Studio (`#f3f1ee`).
 pub const SCLERA_COLOR_LINEAR: [f32; 4] = [0.90, 0.885, 0.86, 1.0];
 
@@ -41,6 +50,31 @@ pub struct Eyeballs {
     pub iris: EyeballMesh,
     pub left_joint: u16,
     pub right_joint: u16,
+    /// Sclera sRGB base colour (`[218, 210, 200]` in `amiga-pixel`, `[242, 240, 238]` otherwise).
+    pub sclera_srgb: [u8; 3],
+    /// Sclera PBR roughness (`0.42` in `amiga-pixel`, `0.15` otherwise).
+    pub sclera_roughness: f32,
+}
+
+impl Eyeballs {
+    /// Applies Asset Studio's skin-mode sclera styling (`amiga-pixel` warm matte
+    /// `(218, 210, 200)` / `roughness = 0.42` vs neutral `(242, 240, 238)` / `0.15`).
+    pub fn with_skin_mode(mut self, skin_mode: &str) -> Self {
+        if skin_mode == "amiga-pixel" {
+            self.sclera_srgb = SCLERA_AMIGA_SRGB;
+            self.sclera_roughness = SCLERA_AMIGA_ROUGHNESS;
+        } else {
+            self.sclera_srgb = SCLERA_DEFAULT_SRGB;
+            self.sclera_roughness = SCLERA_DEFAULT_ROUGHNESS;
+        }
+        self
+    }
+
+    /// Linear RGBA baseColorFactor for the sclera material.
+    pub fn sclera_color_linear(&self) -> [f32; 4] {
+        let [r, g, b] = crate::glb::srgb_to_linear_rgb(self.sclera_srgb);
+        [r, g, b, 1.0]
+    }
 }
 
 impl EyeballMesh {
@@ -102,6 +136,8 @@ pub fn build_eyeballs(
         iris,
         left_joint,
         right_joint,
+        sclera_srgb: SCLERA_DEFAULT_SRGB,
+        sclera_roughness: SCLERA_DEFAULT_ROUGHNESS,
     }
 }
 

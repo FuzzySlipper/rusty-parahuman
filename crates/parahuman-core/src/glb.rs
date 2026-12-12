@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::bone_map::QuantizedSkinning;
-use crate::eyes::{Eyeballs, SCLERA_COLOR_LINEAR};
+use crate::eyes::Eyeballs;
 use crate::garments::FittedGarments;
 use crate::morph::BodyMeshData;
 use crate::rest::{Face, FittedRig};
@@ -492,7 +492,7 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             },
         }));
     }
-    if eyes.is_some() {
+    if let Some(eyeballs) = eyes {
         material_table.push(GlbMaterialSlot {
             slot: materials.len() as u32,
             name: "eye/sclera".to_owned(),
@@ -501,9 +501,9 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         materials.push(json!({
             "name": "eye/sclera",
             "pbrMetallicRoughness": {
-                "baseColorFactor": SCLERA_COLOR_LINEAR,
+                "baseColorFactor": eyeballs.sclera_color_linear(),
                 "metallicFactor": 0.0,
-                "roughnessFactor": 0.15,
+                "roughnessFactor": eyeballs.sclera_roughness,
             },
         }));
         let mut iris_pbr = json!({
