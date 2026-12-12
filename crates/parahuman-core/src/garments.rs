@@ -525,13 +525,12 @@ fn resolve_slot_garment<'a>(
             ("bottom", "long-skirt") => "skirt",
             _ => param_val,
         }
-    } else if let Some(entry) = tex_entry {
+    } else {
+        let entry = tex_entry?;
         match (slot, entry.garment.as_str()) {
             ("cloak", "coat" | "waistcoat" | "apron") => "cloak",
             (_, g) => g,
         }
-    } else {
-        return None;
     };
 
     // Map explicit breeches / long-skirt styles when requested in outfit.bottom
