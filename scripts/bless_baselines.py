@@ -34,7 +34,8 @@ def main() -> None:
 
     sheets_dir = Path(ns.sheets)
     base_dir = Path(ns.baselines)
-    base_dir.mkdir(parents=True, exist_ok=True)
+    base_sheets_dir = base_dir / "sheets"
+    base_sheets_dir.mkdir(parents=True, exist_ok=True)
 
     wanted = {s.strip() for s in ns.only.split(",") if s.strip()} if ns.only else None
     manifest_path = base_dir / "baselines.json"
@@ -56,10 +57,10 @@ def main() -> None:
         cid = png.stem
         if wanted is not None and cid not in wanted:
             continue
-        dst = base_dir / png.name
+        dst = base_sheets_dir / png.name
         shutil.copy2(png, dst)
         manifest["entries"][cid] = {
-            "file": png.name,
+            "file": f"sheets/{png.name}",
             "commit": commit,
             "blessed_at": now,
             "garments_pack_bytes": garments_size,
@@ -69,7 +70,7 @@ def main() -> None:
 
     manifest["updated_at"] = now
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"Blessed {len(blessed)} baseline(s) in {base_dir}: {', '.join(blessed)}")
+    print(f"Blessed {len(blessed)} baseline(s) in {base_sheets_dir}: {', '.join(blessed)}")
 
 
 if __name__ == "__main__":

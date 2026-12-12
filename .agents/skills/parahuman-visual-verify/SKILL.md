@@ -21,8 +21,11 @@ brittle pixel-diff checks.
 - Local export bundle present at `./data` (never committed).
 - Sibling `rusty-engine` checkout at `/home/agent/dev/rusty-engine` containing
   `examples/parahuman_proof.rs`.
-- Out-of-repo golden baselines at `/home/agent/dev/parahuman-baselines/`
-  (optional on first run; standalone defect inspection still runs).
+- Out-of-repo baselines repo at `/home/agent/dev/parahuman-baselines/`
+  (holds the textured demo characters in `characters/`, the default textured
+  cast `visual_cast.json`, and blessed golden 2×2 sheets in `sheets/`). When
+  `parahuman-baselines/visual_cast.json` is absent, falls back to
+  `tests/visual_cast.json`.
 
 ## Procedure
 

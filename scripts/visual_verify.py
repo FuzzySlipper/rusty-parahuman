@@ -27,8 +27,16 @@ from pathlib import Path
 
 repo_root = Path(WORKSPACES[0]) if WORKSPACES else Path("/home/agent/dev/rusty-parahuman")
 bundle_dir = Path(args.get("bundle_dir", str(repo_root / "data")))
-cast_path = Path(args.get("cast_path", str(repo_root / "tests/visual_cast.json")))
-baselines_dir = Path(args.get("baselines_dir", "/home/agent/dev/parahuman-baselines"))
+baselines_root = Path(args.get("baselines_dir", "/home/agent/dev/parahuman-baselines"))
+baselines_sheets_dir = (
+    baselines_root / "sheets" if (baselines_root / "sheets").is_dir() else baselines_root
+)
+default_cast = (
+    baselines_root / "visual_cast.json"
+    if (baselines_root / "visual_cast.json").exists()
+    else repo_root / "tests/visual_cast.json"
+)
+cast_path = Path(args.get("cast_path", str(default_cast)))
 engine_dir = Path(args.get("engine_dir", "/home/agent/dev/rusty-engine"))
 out_dir = Path(args.get("out_dir", str(repo_root / "target/visual-verify")))
 only = (args.get("only") or "").strip()
@@ -102,8 +110,8 @@ render_cmd = [
     "--tile",
     str(tile),
 ]
-if baselines_dir.exists():
-    render_cmd.extend(["--baselines", str(baselines_dir)])
+if baselines_sheets_dir.exists():
+    render_cmd.extend(["--baselines", str(baselines_sheets_dir)])
 if only:
     render_cmd.extend(["--only", only])
 run_checked(render_cmd, cwd=engine_dir)
@@ -238,7 +246,7 @@ for r in all_results:
 report = {
     "schema": "parahuman-visual-verify/1",
     "bundle_dir": str(bundle_dir),
-    "baselines_dir": str(baselines_dir),
+    "baselines_dir": str(baselines_sheets_dir),
     "sheets_dir": str(sheets_dir),
     "model": critic_model,
     "counts": counts,

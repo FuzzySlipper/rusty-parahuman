@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,11 +9,22 @@ use parahuman_core::{
     CharacterRecipe, Lod, ParahumanBundle,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 struct VisualCastFile {
     characters: Vec<CastEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecipeOverrides {
+    #[serde(default)]
+    params: BTreeMap<String, Value>,
+    #[serde(default)]
+    wardrobe: BTreeMap<String, String>,
+    #[serde(default)]
+    garment_textures: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -23,7 +34,49 @@ struct CastEntry {
     lod: String,
     #[serde(default)]
     overlay: bool,
-    recipe: CharacterRecipe,
+    recipe_file: Option<String>,
+    recipe: Option<CharacterRecipe>,
+    #[serde(default)]
+    overrides: RecipeOverrides,
+}
+
+impl CastEntry {
+    fn resolve_recipe(&self, cast_dir: &Path) -> CharacterRecipe {
+        let mut recipe = if let Some(rel) = &self.recipe_file {
+            let path = cast_dir.join(rel);
+            let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                eprintln!("read recipe {} for {}: {e}", path.display(), self.id);
+                std::process::exit(1);
+            });
+            serde_json::from_str(&raw).unwrap_or_else(|e| {
+                eprintln!("parse recipe {} for {}: {e}", path.display(), self.id);
+                std::process::exit(1);
+            })
+        } else if let Some(inline) = &self.recipe {
+            inline.clone()
+        } else {
+            eprintln!("cast entry {} needs `recipe_file` or `recipe`", self.id);
+            std::process::exit(1);
+        };
+        for (k, v) in &self.overrides.params {
+            recipe.params.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.overrides.wardrobe {
+            if v.is_empty() {
+                recipe.wardrobe.remove(k);
+            } else {
+                recipe.wardrobe.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.overrides.garment_textures {
+            if v.is_empty() {
+                recipe.garment_textures.remove(k);
+            } else {
+                recipe.garment_textures.insert(k.clone(), v.clone());
+            }
+        }
+        recipe
+    }
 }
 
 fn build_glb(positions: &[f32], normals: &[f32], indices: &[u16], base_color: [f32; 4]) -> Vec<u8> {
@@ -332,6 +385,7 @@ pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BT
         std::process::exit(1);
     });
 
+    let cast_dir = cast_path.parent().unwrap_or_else(|| Path::new("."));
     let target = t_pose();
     let mut exported = 0usize;
     for entry in &cast.characters {
@@ -345,9 +399,10 @@ pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BT
         } else {
             Lod::Medium
         };
+        let recipe = entry.resolve_recipe(cast_dir);
         let mut ch = bundle
             .assemble(
-                &entry.recipe,
+                &recipe,
                 AssembleOptions {
                     lod,
                     build_expressions: false,
@@ -366,6 +421,7 @@ pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BT
         rig.repose_garments(&mut ch.garments);
         rig.repose_eyeballs(&mut ch.eyes);
 
+        let skin_nearest = ch.skin_texture.as_ref().is_some_and(|t| t.nearest);
         let skin_png = ch
             .skin_texture
             .as_ref()
@@ -377,7 +433,7 @@ pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BT
         let surface = match &skin_png {
             Some(png) => BodySurface::Texture {
                 png,
-                nearest: false,
+                nearest: skin_nearest,
             },
             None => BodySurface::Color([0.82, 0.68, 0.56, 1.0]),
         };
