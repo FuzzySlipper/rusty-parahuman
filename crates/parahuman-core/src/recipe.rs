@@ -192,6 +192,12 @@ impl CharacterRecipe {
         }
     }
 
+    /// Effective hex color string for tintable hairpieces (`params["style.hairColor"]`).
+    pub fn hair_color_hex(&self) -> Option<&str> {
+        let s = self.param_str("style.hairColor", "").trim();
+        (!s.is_empty()).then_some(s)
+    }
+
     /// Effective hex color string for tintable beards (`faceLayers.facialHairColor`,
     /// falling back to `params["style.beardColor"]`, then `params["style.hairColor"]`).
     pub fn beard_color_hex(&self) -> Option<&str> {

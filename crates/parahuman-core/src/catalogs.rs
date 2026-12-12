@@ -56,6 +56,16 @@ impl FacesIndex {
     }
 }
 
+/// Measured vertical UV bounds (`[vMin, vMax]`) for legacy `v1` `packTwoPanels`
+/// garment textures whose baked sleeve/hem scale differs from the canonical shell.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub struct GarmentUvBounds {
+    #[serde(rename = "vMin")]
+    pub v_min: f32,
+    #[serde(rename = "vMax")]
+    pub v_max: f32,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GarmentTextureEntry {
     pub id: String,
@@ -67,6 +77,18 @@ pub struct GarmentTextureEntry {
     pub pixelated: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional canonical template ID hint in `packs/garments.aspack` (e.g. `"robe:mandarin:long"`).
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// Optional sleeve-length bucket (`"sleeveless"`, `"short"`, `"long"`).
+    #[serde(default)]
+    pub sleeve: Option<String>,
+    /// Optional UV atlas layout version (`"v1"` or `"v2"`, defaults to `"v1"`).
+    #[serde(rename = "uvLayout", default)]
+    pub uv_layout: Option<String>,
+    /// Optional vertical UV span for remapping legacy `"v1"` textures onto canonical shells.
+    #[serde(rename = "uvBounds", default)]
+    pub uv_bounds: Option<GarmentUvBounds>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -597,6 +597,98 @@ pub fn evaluate_morph(
     }
 }
 
+/// Measures the natural waist center Y (`centerY`) for 3D belt placement directly
+/// from the morphed torso (`region == 0`) skin vertices and MPFB2 landmarks.
+///
+/// Ported from Asset Studio `packages/parahuman/src/kernel/pattern-garments.ts::detectBodyLandmarks`
+/// (continuous torso narrowest-width scan) and `wardrobe-patterns.ts::buildPatternBelt`
+/// (`clamp(waistY, crotchY + 0.08 * H, bustY - 0.068 * H)`).
+pub fn measure_natural_waist_y(
+    skin_positions: &[f32],
+    regions: &[u8],
+    landmarks: &std::collections::HashMap<String, Vec<usize>>,
+    height: f32,
+) -> Option<f32> {
+    let n_verts = skin_positions.len() / 3;
+    if regions.len() != n_verts || n_verts < 32 || height <= 0.2 {
+        return None;
+    }
+
+    let mut torso_pts: Vec<[f32; 2]> = Vec::new();
+    let mut torso_min_y = f32::INFINITY;
+    let mut ly = f32::INFINITY;
+    for (v, p) in skin_positions.as_chunks::<3>().0.iter().enumerate() {
+        if p[1] < ly {
+            ly = p[1];
+        }
+        if regions[v] == 0 {
+            torso_pts.push([p[0], p[1]]);
+            if p[1] < torso_min_y {
+                torso_min_y = p[1];
+            }
+        }
+    }
+    if torso_pts.len() < 16 || !torso_min_y.is_finite() {
+        return None;
+    }
+
+    let landmark_y = |name: &str| -> Option<f32> {
+        let idxs = landmarks.get(name)?;
+        if idxs.is_empty() {
+            return None;
+        }
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for &idx in idxs {
+            let o = idx * 3 + 1;
+            if let Some(&y) = skin_positions.get(o) {
+                sum += y;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| sum / count as f32)
+    };
+
+    let crotch_y = (torso_min_y + 0.017 * height).max(ly + 0.44 * height);
+    let shoulder_y = match (landmark_y("shoulderL"), landmark_y("shoulderR")) {
+        (Some(l), Some(r)) => 0.5 * (l + r),
+        _ => ly + 0.82 * height,
+    };
+    let armpit_y = shoulder_y - 0.065 * height;
+    let bust_y = match (landmark_y("breastL"), landmark_y("breastR")) {
+        (Some(l), Some(r)) => 0.5 * (l + r),
+        _ => ly + 0.707 * height,
+    };
+
+    let scan_lo = crotch_y + 0.12 * height;
+    let scan_hi = armpit_y - 0.07 * height;
+    let mut waist_y = crotch_y + (armpit_y - crotch_y) * 0.52;
+    let mut min_half_w = f32::INFINITY;
+    let mut y = scan_lo;
+    while y <= scan_hi {
+        let mut x_lo = f32::INFINITY;
+        let mut x_hi = f32::NEG_INFINITY;
+        for &[px, py] in &torso_pts {
+            if (py - y).abs() <= 0.015 {
+                x_lo = x_lo.min(px);
+                x_hi = x_hi.max(px);
+            }
+        }
+        if x_hi > x_lo {
+            let half_w = 0.5 * (x_hi - x_lo);
+            if half_w < min_half_w {
+                min_half_w = half_w;
+                waist_y = y;
+            }
+        }
+        y += 0.004;
+    }
+
+    let clamp_lo = crotch_y + 0.08 * height;
+    let clamp_hi = (bust_y - 0.068 * height).max(clamp_lo);
+    Some(waist_y.clamp(clamp_lo, clamp_hi))
+}
+
 /// Build GPU-ready render mesh (`positions`, `normals`, `uvs`, `indices`, `uv_map`, `regions`)
 /// for either `Lod::Medium` (~26k tris) or `Lod::Low` (~3k tris via `proxy-low.aspack` transfer).
 pub fn build_body_mesh(

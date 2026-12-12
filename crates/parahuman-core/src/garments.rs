@@ -13,7 +13,7 @@
 
 use crate::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack, MeshPack};
 use crate::bone_map::QuantizedSkinning;
-use crate::catalogs::{GarmentTextureEntry, GarmentsIndex};
+use crate::catalogs::{GarmentTextureEntry, GarmentUvBounds, GarmentsIndex};
 use crate::face_compose::parse_hex_rgb;
 use crate::morph::compute_smooth_normals;
 use crate::recipe::{CharacterRecipe, Lod};
@@ -132,187 +132,220 @@ pub fn fit_garments(
         return out;
     }
 
-    // Precompute morphed skin vertex normals once if any garment needs clearance.
+    // Precompute morphed skin vertex normals and body height once.
     let skin_indices: Vec<u32> = mesh.skin_tri.iter().map(|&i| u32::from(i)).collect();
     let skin_normals = compute_smooth_normals(skin_positions, &skin_indices);
+    let mut skin_y_min = f32::INFINITY;
+    let mut skin_y_max = f32::NEG_INFINITY;
+    for p in skin_positions.as_chunks::<3>().0 {
+        skin_y_min = skin_y_min.min(p[1]);
+        skin_y_max = skin_y_max.max(p[1]);
+    }
+    let body_h = if skin_y_max > skin_y_min {
+        skin_y_max - skin_y_min
+    } else {
+        1.68
+    };
+    let waist_band_lo = skin_y_min + 0.46 * body_h;
+    let waist_band_hi = skin_y_min + 0.72 * body_h;
 
-    // Process in canonical layering order: bottom -> top -> armor -> cloak.
+    // Process in canonical layering order: bottom -> top -> armor (+ greaves) -> cloak.
     for slot in ["bottom", "top", "armor", "cloak"] {
-        let Some((template, tex_entry, color_srgb)) =
-            resolve_slot_garment(pack, catalog, recipe, slot)
-        else {
-            continue;
-        };
-
-        let lod_mesh = match lod {
-            Lod::Low => &template.low,
-            Lod::Medium => &template.medium,
-        };
-        let (mut positions, mut normals) = refit_shell_positions(
-            lod_mesh,
-            pack.bind_k,
-            template.skin_clearance,
-            template.solidified,
-            slot,
-            skin_positions,
-            &skin_normals,
-        );
-        let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
-        if slot == "cloak"
-            && clear_cloak_over_inner_garments(
-                &mut positions,
-                &normals,
-                &indices,
-                &out.rigid,
-                &skinning.joint_ids,
-                lod,
-            )
-        {
-            normals = compute_smooth_normals(&positions, &indices);
+        let mut resolved = Vec::new();
+        if let Some(primary) = resolve_slot_garment(pack, catalog, recipe, slot) {
+            resolved.push(primary);
+        }
+        if slot == "armor" && recipe.param_str("outfit.armor", "none").trim() == "plate" {
+            if let Some(greaves) = resolve_plate_greaves(pack, catalog, recipe) {
+                resolved.push(greaves);
+            }
         }
 
-        // Collect waist-band vertices from non-cloak garments for belt fitting.
-        if template.slot != "cloak" {
-            for (v, &flag) in lod_mesh.flags.iter().enumerate() {
-                if (flag & FLAG_WAIST_BAND) != 0 {
+        for (template, tex_entry, color_srgb) in resolved {
+            let lod_mesh = match lod {
+                Lod::Low => &template.low,
+                Lod::Medium => &template.medium,
+            };
+            let (mut positions, mut normals) = refit_shell_positions(
+                lod_mesh,
+                pack.bind_k,
+                template.skin_clearance,
+                template.solidified,
+                slot,
+                skin_positions,
+                &skin_normals,
+            );
+            let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
+            if slot == "top"
+                && clear_top_over_skirt(&mut positions, &normals, &indices, &out.rigid, lod)
+            {
+                normals = compute_smooth_normals(&positions, &indices);
+            }
+            if slot == "cloak"
+                && clear_cloak_over_inner_garments(
+                    &mut positions,
+                    &normals,
+                    &indices,
+                    &out.rigid,
+                    &skinning.joint_ids,
+                    lod,
+                )
+            {
+                normals = compute_smooth_normals(&positions, &indices);
+            }
+
+            // Collect waist-band vertices from non-cloak torso/armor garments for
+            // belt fitting, covering the full natural-waist range (0.46..0.72*H)
+            // in addition to FLAG_WAIST_BAND while excluding forearm sleeves.
+            if template.slot != "cloak" && template.garment != "greaves" {
+                for (v, &flag) in lod_mesh.flags.iter().enumerate() {
+                    if (flag & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
+                        continue;
+                    }
                     let o = v * 3;
-                    out.waist_surface.extend_from_slice(&positions[o..o + 3]);
+                    let y = positions[o + 1];
+                    if (flag & FLAG_WAIST_BAND) != 0 || (y >= waist_band_lo && y <= waist_band_hi) {
+                        out.waist_surface.extend_from_slice(&positions[o..o + 3]);
+                    }
                 }
             }
-        }
 
-        let texture_id = tex_entry.map(|e| e.id.clone());
-        let texture_file = tex_entry.map(|e| e.file.clone());
-        let nearest = tex_entry.map_or(recipe.face_layers.nearest, |e| e.pixelated);
-        let eff_color = if tex_entry.is_some() {
-            [255, 255, 255]
-        } else {
-            color_srgb
-        };
+            let uvs = resolve_garment_uvs(template, lod_mesh, tex_entry);
 
-        let wants_soft = template.soft_capable
-            && soft_slots.iter().any(|s| {
-                s.eq_ignore_ascii_case(slot)
-                    || s.eq_ignore_ascii_case(&template.garment)
-                    || s.eq_ignore_ascii_case(&template.id)
-            });
+            let texture_id = tex_entry.map(|e| e.id.clone());
+            let texture_file = tex_entry.map(|e| e.file.clone());
+            let nearest = tex_entry.map_or(recipe.face_layers.nearest, |e| e.pixelated);
+            let eff_color = if tex_entry.is_some() {
+                [255, 255, 255]
+            } else {
+                color_srgb
+            };
 
-        if wants_soft {
-            let pin_weights = lod_mesh
-                .pin_weights
-                .clone()
-                .unwrap_or_else(|| vec![1.0; lod_mesh.verts]);
-            let pin_joints: Vec<u16> = lod_mesh
-                .pin_joints
-                .as_ref()
-                .map(|pj| pj.iter().map(|&j| u16::from(j)).collect())
-                .unwrap_or_else(|| {
-                    lod_mesh
-                        .joints
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|j| u16::from(j[0]))
-                        .collect()
+            let wants_soft = template.soft_capable
+                && soft_slots.iter().any(|s| {
+                    s.eq_ignore_ascii_case(slot)
+                        || s.eq_ignore_ascii_case(&template.garment)
+                        || s.eq_ignore_ascii_case(&template.id)
                 });
-            let mut attachments = Vec::new();
-            for v in 0..lod_mesh.verts {
-                let pw = pin_weights.get(v).copied().unwrap_or(0.0);
-                if pw <= 0.01 {
-                    continue;
-                }
-                let j = pin_joints
-                    .get(v)
-                    .copied()
-                    .unwrap_or(0)
-                    .min(skinning.joint_ids.len().saturating_sub(1) as u16);
-                let j_rest = skinning
-                    .joint_rest_positions
-                    .get(usize::from(j))
-                    .copied()
-                    .unwrap_or([0.0; 3]);
-                let o = v * 3;
-                attachments.push(SoftJointAttachment {
-                    vertex: v as u32,
-                    joint: j,
-                    joint_id: skinning
-                        .joint_ids
+
+            if wants_soft {
+                let pin_weights = lod_mesh
+                    .pin_weights
+                    .clone()
+                    .unwrap_or_else(|| vec![1.0; lod_mesh.verts]);
+                let pin_joints: Vec<u16> = lod_mesh
+                    .pin_joints
+                    .as_ref()
+                    .map(|pj| pj.iter().map(|&j| u16::from(j)).collect())
+                    .unwrap_or_else(|| {
+                        lod_mesh
+                            .joints
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|j| u16::from(j[0]))
+                            .collect()
+                    });
+                let mut attachments = Vec::new();
+                for v in 0..lod_mesh.verts {
+                    let pw = pin_weights.get(v).copied().unwrap_or(0.0);
+                    if pw <= 0.01 {
+                        continue;
+                    }
+                    let j = pin_joints
+                        .get(v)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(skinning.joint_ids.len().saturating_sub(1) as u16);
+                    let j_rest = skinning
+                        .joint_rest_positions
                         .get(usize::from(j))
-                        .cloned()
-                        .unwrap_or_default(),
-                    pin_weight: pw,
-                    joint_offset: [
-                        positions[o] - j_rest[0],
-                        positions[o + 1] - j_rest[1],
-                        positions[o + 2] - j_rest[2],
-                    ],
+                        .copied()
+                        .unwrap_or([0.0; 3]);
+                    let o = v * 3;
+                    attachments.push(SoftJointAttachment {
+                        vertex: v as u32,
+                        joint: j,
+                        joint_id: skinning
+                            .joint_ids
+                            .get(usize::from(j))
+                            .cloned()
+                            .unwrap_or_default(),
+                        pin_weight: pw,
+                        joint_offset: [
+                            positions[o] - j_rest[0],
+                            positions[o + 1] - j_rest[1],
+                            positions[o + 2] - j_rest[2],
+                        ],
+                    });
+                }
+                out.soft.push(SoftGarmentMesh {
+                    id: template.id.clone(),
+                    garment: template.garment.clone(),
+                    slot: template.slot.clone(),
+                    texture_id,
+                    texture_file,
+                    nearest,
+                    color_srgb: eff_color,
+                    positions,
+                    normals,
+                    uvs,
+                    indices,
+                    pin_weights,
+                    pin_joints,
+                    attachments,
+                });
+            } else {
+                let mut joints_4: Vec<[u16; 4]> = lod_mesh
+                    .joints
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|j| {
+                        [
+                            u16::from(j[0]),
+                            u16::from(j[1]),
+                            u16::from(j[2]),
+                            u16::from(j[3]),
+                        ]
+                    })
+                    .collect();
+                let mut weights_4: Vec<[f32; 4]> = lod_mesh
+                    .weights
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| [w[0], w[1], w[2], w[3]])
+                    .collect();
+                // Flowing cape/tabard/apron cloaks (`cloak`, `cloak:short`,
+                // `cloak:tabard`, `cloak:apron`) must never skin to arm/shoulder/leg
+                // joints: lifting arms from A-pose to T-pose (or swinging them in walk
+                // clips) otherwise drags the sides outward like wings. Fitted coats
+                // (`cloak:coat`) and waistcoats (`cloak:waistcoat`) keep their packed
+                // rolled-up shoulder/arm/upper-leg weights so coat sleeves follow the
+                // arms and waistcoat shoulder straps lift with inner shirts in T-pose.
+                if slot == "cloak" && template.garment != "coat" && template.garment != "waistcoat"
+                {
+                    restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
+                }
+                out.rigid.push(FittedGarment {
+                    id: template.id.clone(),
+                    garment: template.garment.clone(),
+                    slot: template.slot.clone(),
+                    texture_id,
+                    texture_file,
+                    nearest,
+                    color_srgb: eff_color,
+                    positions,
+                    normals,
+                    uvs,
+                    indices,
+                    joints_4,
+                    weights_4,
+                    flags: lod_mesh.flags.clone(),
+                    soft_capable: template.soft_capable,
                 });
             }
-            out.soft.push(SoftGarmentMesh {
-                id: template.id.clone(),
-                garment: template.garment.clone(),
-                slot: template.slot.clone(),
-                texture_id,
-                texture_file,
-                nearest,
-                color_srgb: eff_color,
-                positions,
-                normals,
-                uvs: lod_mesh.uv.clone(),
-                indices,
-                pin_weights,
-                pin_joints,
-                attachments,
-            });
-        } else {
-            let mut joints_4: Vec<[u16; 4]> = lod_mesh
-                .joints
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|j| {
-                    [
-                        u16::from(j[0]),
-                        u16::from(j[1]),
-                        u16::from(j[2]),
-                        u16::from(j[3]),
-                    ]
-                })
-                .collect();
-            let mut weights_4: Vec<[f32; 4]> = lod_mesh
-                .weights
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| [w[0], w[1], w[2], w[3]])
-                .collect();
-            // Flowing cape/tabard/apron cloaks (`cloak`, `cloak:short`,
-            // `cloak:tabard`, `cloak:apron`) must never skin to arm/shoulder/leg
-            // joints: lifting arms from A-pose to T-pose (or swinging them in walk
-            // clips) otherwise drags the sides outward like wings. Fitted coats
-            // (`cloak:coat`) and waistcoats (`cloak:waistcoat`) keep their packed
-            // rolled-up shoulder/arm/upper-leg weights so coat sleeves follow the
-            // arms and waistcoat shoulder straps lift with inner shirts in T-pose.
-            if slot == "cloak" && template.garment != "coat" && template.garment != "waistcoat" {
-                restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
-            }
-            out.rigid.push(FittedGarment {
-                id: template.id.clone(),
-                garment: template.garment.clone(),
-                slot: template.slot.clone(),
-                texture_id,
-                texture_file,
-                nearest,
-                color_srgb: eff_color,
-                positions,
-                normals,
-                uvs: lod_mesh.uv.clone(),
-                indices,
-                joints_4,
-                weights_4,
-                flags: lod_mesh.flags.clone(),
-                soft_capable: template.soft_capable,
-            });
         }
     }
 
@@ -483,25 +516,29 @@ fn resolve_slot_garment<'a>(
     let color_srgb = parse_hex_rgb(recipe.param_str(color_key, ""), default_color);
 
     let param_val = recipe.param_str(param_key, "none").trim();
-    let mut garment_kind = if let Some(entry) = tex_entry {
-        match (slot, entry.garment.as_str()) {
-            ("cloak", "coat" | "waistcoat" | "apron") => "cloak",
-            (_, g) => g,
-        }
-    } else if !param_val.is_empty() && param_val != "none" {
+    let has_explicit_param = !param_val.is_empty() && param_val != "none";
+    let mut garment_kind = if has_explicit_param {
         match (slot, param_val) {
             ("armor", "plate") => "cuirass",
             ("cloak", "long" | "short" | "tabard" | "coat" | "waistcoat" | "apron") => "cloak",
             ("bottom", "jeans") => "trousers",
+            ("bottom", "long-skirt") => "skirt",
             _ => param_val,
+        }
+    } else if let Some(entry) = tex_entry {
+        match (slot, entry.garment.as_str()) {
+            ("cloak", "coat" | "waistcoat" | "apron") => "cloak",
+            (_, g) => g,
         }
     } else {
         return None;
     };
 
-    // Map explicit breeches style when requested in outfit.bottom
+    // Map explicit breeches / long-skirt styles when requested in outfit.bottom
     if slot == "bottom" && param_val == "breeches" {
         garment_kind = "breeches";
+    } else if slot == "bottom" && param_val == "long-skirt" {
+        garment_kind = "skirt";
     } else if slot == "bottom"
         && tex_entry.is_some_and(|e| e.tags.iter().any(|t| t == "breeches"))
         && param_val == "none"
@@ -510,11 +547,11 @@ fn resolve_slot_garment<'a>(
         // share the trousers pattern layout unless breeches was explicitly requested.
     }
 
+    let explicit_neckline = recipe.param_str("outfit.neckline", "").trim();
     let variant = match slot {
         "top" => {
-            let explicit = recipe.param_str("outfit.neckline", "").trim();
-            if !explicit.is_empty() && explicit != "crew" {
-                explicit
+            if !explicit_neckline.is_empty() && explicit_neckline != "crew" {
+                explicit_neckline
             } else if let Some(entry) = tex_entry {
                 if entry.tags.iter().any(|t| t == "v-neck") {
                     "v-neck"
@@ -522,12 +559,21 @@ fn resolve_slot_garment<'a>(
                     "mandarin"
                 } else if entry.tags.iter().any(|t| t == "folded") {
                     "folded"
+                } else if entry.tags.iter().any(|t| t == "scoop") {
+                    "scoop"
                 } else {
                     "crew"
                 }
             } else {
                 "crew"
             }
+        }
+        "bottom"
+            if garment_kind == "skirt"
+                && (param_val == "long-skirt"
+                    || recipe.param_f32("outfit.hemLength", 0.0) >= 0.14) =>
+        {
+            "long"
         }
         "cloak" => match param_val {
             "short" => "short",
@@ -545,8 +591,167 @@ fn resolve_slot_garment<'a>(
         _ => "default",
     };
 
-    let template = pack.resolve(garment_kind, variant)?;
+    let sleeve_opt = if slot == "top" {
+        if recipe.params.contains_key("outfit.sleeveLength") {
+            let slv_param = recipe.param_f32("outfit.sleeveLength", 1.0);
+            if slv_param > 1.02 {
+                Some("long")
+            } else {
+                Some("short")
+            }
+        } else {
+            tex_entry.and_then(|e| e.sleeve.as_deref())
+        }
+    } else {
+        None
+    };
+
+    let hem_opt = if slot == "top" && garment_kind == "robe" {
+        (recipe.param_f32("outfit.hemLength", 0.0) <= -0.10).then_some("calf")
+    } else if slot == "bottom" && garment_kind == "skirt" && variant == "long" {
+        Some("long")
+    } else {
+        None
+    };
+
+    // Honor `tex_entry.shell` only when its garment matches the resolved
+    // `garment_kind` and the recipe did not explicitly override the slot's
+    // neckline, sleeve length, skirt length, or cloak silhouette.
+    let shell_hint = tex_entry.and_then(|e| e.shell.as_deref()).filter(|sh| {
+        let matches_kind = *sh == garment_kind || sh.starts_with(&format!("{garment_kind}:"));
+        if !matches_kind {
+            return false;
+        }
+        match slot {
+            "top" => {
+                let neck_ok = explicit_neckline.is_empty()
+                    || explicit_neckline == "crew"
+                    || sh.contains(explicit_neckline);
+                let sleeve_ok = if recipe.params.contains_key("outfit.sleeveLength") {
+                    let want_long = sleeve_opt == Some("long");
+                    sh.ends_with(":long") == want_long || garment_kind == "shirt"
+                } else {
+                    true
+                };
+                neck_ok && sleeve_ok
+            }
+            "bottom" => !(variant == "long" && *sh != "skirt:long"),
+            "cloak" => !has_explicit_param,
+            _ => true,
+        }
+    });
+
+    let template =
+        pack.resolve_with_options(shell_hint, garment_kind, variant, sleeve_opt, hem_opt)?;
     Some((template, tex_entry, color_srgb))
+}
+
+/// Resolves the plate shin greaves shell (`"greaves"`) alongside `cuirass`
+/// when `outfit.armor == "plate"`, matching Asset Studio's `drapeFullWardrobe`
+/// (which applies the shared `armor` material texture to both `cuirass` and `greaves`).
+fn resolve_plate_greaves<'a>(
+    pack: &'a GarmentsPack,
+    catalog: &'a GarmentsIndex,
+    recipe: &CharacterRecipe,
+) -> Option<(
+    &'a GarmentTemplate,
+    Option<&'a GarmentTextureEntry>,
+    [u8; 3],
+)> {
+    let template = pack.garments.get("greaves")?;
+    let tex_entry = recipe
+        .garment_textures
+        .get("greaves")
+        .or_else(|| recipe.garment_textures.get("armor"))
+        .filter(|id| !id.is_empty())
+        .and_then(|id| catalog.textures.iter().find(|t| t.id == *id));
+    let color_srgb = parse_hex_rgb(recipe.param_str("outfit.armorColor", ""), [154, 163, 175]);
+    Some((template, tex_entry, color_srgb))
+}
+
+/// Smoothly lifts a `top` garment's lower hem/peplum outside a layered `skirt`
+/// bottom so tunics drape cleanly over flared skirts instead of interpenetrating.
+fn clear_top_over_skirt(
+    top_positions: &mut [f32],
+    top_normals: &[f32],
+    top_indices: &[u32],
+    inner_garments: &[FittedGarment],
+    lod: Lod,
+) -> bool {
+    let mut skirt_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    for g in inner_garments {
+        if g.slot != "bottom" || g.garment != "skirt" {
+            continue;
+        }
+        let pos_c = g.positions.as_chunks::<3>().0;
+        let nrm_c = g.normals.as_chunks::<3>().0;
+        for (&p, &n) in pos_c.iter().zip(nrm_c.iter()) {
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nl >= 1e-5 {
+                skirt_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
+            }
+        }
+    }
+    if skirt_pts.len() < 4 {
+        return false;
+    }
+    clear_cloak_over_points(
+        top_positions,
+        top_normals,
+        top_indices,
+        &skirt_pts,
+        lod,
+        0.010,
+        0.010,
+    )
+}
+
+/// Returns final UV coordinates for a fitted garment, applying a linear CPU
+/// V-remap when a legacy `"v1"` texture declares `uvBounds` (`vMin..vMax`)
+/// differing from the canonical shell's packed V range.
+fn resolve_garment_uvs(
+    template: &GarmentTemplate,
+    lod_mesh: &GarmentLodMesh,
+    tex_entry: Option<&GarmentTextureEntry>,
+) -> Vec<f32> {
+    let Some(entry) = tex_entry else {
+        return lod_mesh.uv.clone();
+    };
+    let tex_layout = entry.uv_layout.as_deref().unwrap_or("v1");
+    let Some(bounds) = entry.uv_bounds else {
+        return lod_mesh.uv.clone();
+    };
+    if tex_layout != "v1" || template.uv_layout != "v1" {
+        return lod_mesh.uv.clone();
+    }
+    remap_v1_uvs_to_bounds(&lod_mesh.uv, bounds)
+}
+
+/// Linearly maps vertex V coordinates from `[shell_v_min, shell_v_max]` into
+/// `[bounds.v_min, bounds.v_max]` so legacy `"v1"` textures baked with varied
+/// `packTwoPanels` scales align cleanly on canonical shells while keeping
+/// single `TEXCOORD_0` and cuff U endpoints intact.
+pub fn remap_v1_uvs_to_bounds(uvs: &[f32], bounds: GarmentUvBounds) -> Vec<f32> {
+    let dst_span = bounds.v_max - bounds.v_min;
+    if dst_span <= 1e-4 || uvs.len() < 2 {
+        return uvs.to_vec();
+    }
+    let mut src_min = f32::INFINITY;
+    let mut src_max = f32::NEG_INFINITY;
+    for pair in uvs.as_chunks::<2>().0 {
+        src_min = src_min.min(pair[1]);
+        src_max = src_max.max(pair[1]);
+    }
+    let src_span = src_max - src_min;
+    if src_span <= 1e-4 {
+        return uvs.to_vec();
+    }
+    let scale = dst_span / src_span;
+    let mut out = uvs.to_vec();
+    for pair in out.as_chunks_mut::<2>().0 {
+        pair[1] = bounds.v_min + (pair[1] - src_min) * scale;
+    }
+    out
 }
 
 /// Strips non-torso joint influences from rigid cloak skinning so arm rest
@@ -630,6 +835,61 @@ pub(crate) fn clear_cloak_over_belt(
             lod,
             0.012,
             0.012,
+        ) {
+            garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+        }
+    }
+}
+
+/// Smoothly lifts plate shin `greaves` over fitted `boots` wardrobe geometry
+/// so boot shafts/cuffs never poke through the front of the greaves, matching
+/// Asset Studio `track2-fitter.ts` (where greaves clear boots & trousers).
+pub(crate) fn clear_greaves_over_boots(
+    garments: &mut FittedGarments,
+    wardrobe: &crate::wardrobe::Worn,
+    pieces: &[crate::wardrobe::WardrobePiece],
+    lod: Lod,
+) {
+    let mut boot_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    for part in &wardrobe.parts {
+        if pieces.get(part.piece).is_some_and(|p| p.slot == "boots") {
+            let pos_c = part.positions.as_chunks::<3>().0;
+            let nrm_c = part.normals.as_chunks::<3>().0;
+            for (&p, &n) in pos_c.iter().zip(nrm_c.iter()) {
+                let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if nl >= 1e-5 {
+                    boot_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
+                }
+            }
+        }
+    }
+    if boot_pts.len() < 4 {
+        return;
+    }
+    for garment in &mut garments.rigid {
+        if garment.garment != "greaves" {
+            continue;
+        }
+        // Solidified greaves have outward normals on FLAG_OUTER_SHELL and inward
+        // normals on the inner face; flip inner normals so both faces lift outward
+        // together while preserving plate thickness.
+        let mut outward_normals = garment.normals.clone();
+        for (v, &flag) in garment.flags.iter().enumerate() {
+            if (flag & FLAG_OUTER_SHELL) == 0 {
+                let o = v * 3;
+                outward_normals[o] = -outward_normals[o];
+                outward_normals[o + 1] = -outward_normals[o + 1];
+                outward_normals[o + 2] = -outward_normals[o + 2];
+            }
+        }
+        if clear_cloak_over_points(
+            &mut garment.positions,
+            &outward_normals,
+            &garment.indices,
+            &boot_pts,
+            lod,
+            0.008,
+            0.008,
         ) {
             garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
         }

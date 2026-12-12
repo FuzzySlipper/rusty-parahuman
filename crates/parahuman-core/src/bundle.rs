@@ -19,7 +19,9 @@ use crate::garments::{
     cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, tuck_garment_waist_under_belt,
     FittedGarments,
 };
-use crate::morph::{build_body_mesh, evaluate_morph, BodyMeshData, FaceLandmarks};
+use crate::morph::{
+    build_body_mesh, evaluate_morph, measure_natural_waist_y, BodyMeshData, FaceLandmarks,
+};
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
 use crate::wardrobe::{cut_below, fit_wardrobe, BodyRest, WardrobePiece, Worn};
 
@@ -562,6 +564,12 @@ impl ParahumanBundle {
             })
             .collect();
         let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
+        let waist_center_y = measure_natural_waist_y(
+            &morph.skin_positions,
+            &self.mesh.regions,
+            &self.mesh.landmarks,
+            height,
+        );
         let wardrobe = fit_wardrobe(
             &BodyRest {
                 skin: &morph.skin_positions,
@@ -569,10 +577,12 @@ impl ParahumanBundle {
                 joint_rest: &skinning.joint_rest_positions,
                 height,
                 landmarks: Some(&morph.landmarks),
+                hair_color_hex: recipe.hair_color_hex(),
                 beard_color_hex: recipe.beard_color_hex(),
                 build_expressions: opts.build_expressions,
                 waist_surface: (!garments.waist_surface.is_empty())
                     .then_some(&garments.waist_surface),
+                waist_center_y,
             },
             &self.wardrobe_pieces,
             &equipped,
@@ -593,6 +603,12 @@ impl ParahumanBundle {
             cut_below(&mut body.indices, &body.positions, y);
             cut_trousers_under_boots(&mut garments, y);
         }
+        crate::garments::clear_greaves_over_boots(
+            &mut garments,
+            &wardrobe,
+            &self.wardrobe_pieces,
+            opts.lod,
+        );
 
         Ok(AssembledCharacter {
             recipe_hash: recipe.cache_key(),

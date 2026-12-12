@@ -227,6 +227,8 @@ pub struct BodyRest<'a> {
     pub height: f32,
     /// Optional face landmarks for beard anchoring and jaw morph transfer.
     pub landmarks: Option<&'a FaceLandmarks>,
+    /// Optional hex color for tintable hair pieces (`style.hairColor`).
+    pub hair_color_hex: Option<&'a str>,
     /// Optional hex color for tintable beard pieces (`facialHairColor` / `style.hairColor`).
     pub beard_color_hex: Option<&'a str>,
     /// Whether to generate facial morph target deltas for fitted 3D beards.
@@ -234,6 +236,9 @@ pub struct BodyRest<'a> {
     /// Optional outer torso/garment vertices (`verts * 3`) so belts measure
     /// over a cuirass/tunic layer when present.
     pub waist_surface: Option<&'a [f32]>,
+    /// Optional natural waist center Y in metres (measured from MPFB2 torso
+    /// skin & landmarks matching Asset Studio `buildPatternBelt`).
+    pub waist_center_y: Option<f32>,
 }
 
 impl BodyRest<'_> {
@@ -669,7 +674,11 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                         active_tuck_scale,
                     );
                 }
-                worn.parts.push(make_part(None, fitted, head.0));
+                let mut part = make_part(None, fitted, head.0);
+                if piece.fit.tintable {
+                    part.tint_srgb = body.hair_color_hex.and_then(parse_hex_rgb_opt);
+                }
+                worn.parts.push(part);
             }
             "beard" => {
                 let Some(head) = body.joint("mixamorig:Head") else {
@@ -741,12 +750,17 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
     worn
 }
 
-/// Waist sampling band lower offset relative to `mixamorig:Hips` (scaled by `hs`).
+/// Waist sampling band lower offset relative to belt center Y (scaled by `hs`).
 pub const BELT_SAMPLE_Y_LO_M: f32 = -0.025;
-/// Waist sampling band upper offset relative to `mixamorig:Hips` (scaled by `hs`).
-pub const BELT_SAMPLE_Y_HI_M: f32 = 0.055;
+/// Waist sampling band upper offset relative to belt center Y (scaled by `hs`).
+pub const BELT_SAMPLE_Y_HI_M: f32 = 0.025;
+/// Half-height of the canonical Studio `garment.belt` target box as a fraction
+/// of standing height (`bandHalfH * 1.24 = 0.013 * 1.24 * H`, matching
+/// Asset Studio `wardrobe-patterns.ts::buildPatternBelt` including buckle height).
+pub const BELT_TARGET_HALF_H_FRAC: f32 = 0.013 * 1.24;
 /// Lower/upper percentiles used when sampling `waist_surface` for belt width/depth.
 pub const BELT_SAMPLE_PERCENTILE_LO: f32 = 0.03;
+/// Upper percentile used when sampling `waist_surface` for belt width/depth.
 pub const BELT_SAMPLE_PERCENTILE_HI: f32 = 0.97;
 /// Clearance subtracted from the belt's measured inner leather wall for garment cinching.
 pub const BELT_INNER_CLEARANCE_M: f32 = 0.0015;
@@ -755,15 +769,19 @@ pub const BELT_INNER_CLEARANCE_M: f32 = 0.0015;
 /// onto the skin or onto each other when cinched.
 pub const BELT_INNER_MIN_SKIN_CLEARANCE_M: f32 = 0.012;
 
-/// Measures the torso waist ring strictly inside the belt's waist center band
-/// (`[hips.y + BELT_SAMPLE_Y_LO_M * hs, hips.y + BELT_SAMPLE_Y_HI_M * hs]`,
-/// 3rd–97th percentile, zero extra outward margin) on `body.waist_surface`
-/// (when wearing a cuirass/garment) or `body.skin` so belts sit snugly on the
-/// garment instead of hovering.
+/// Measures the torso waist ring at the natural waist height (`body.waist_center_y`,
+/// falling back to `mixamorig:Hips` when absent on synthetic figures) with the
+/// slender vertical box span of Asset Studio's procedural `garment.belt`
+/// (`wardrobe-patterns.ts::buildPatternBelt` + `parahuman-wardrobe.ts::mountWardrobeOnHuman`).
 fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f32; 3], [f32; 3]) {
-    let fallback = joint_box(hips, [-0.18, -0.04, -0.13], [0.18, 0.06, 0.13], hs);
-    let y_lo = hips[1] + BELT_SAMPLE_Y_LO_M * hs;
-    let y_hi = hips[1] + BELT_SAMPLE_Y_HI_M * hs;
+    let center_y = body.waist_center_y.unwrap_or(hips[1]);
+    let half_h = BELT_TARGET_HALF_H_FRAC * body.height.max(0.5);
+    let fallback = (
+        [hips[0] - 0.18 * hs, center_y - half_h, hips[2] - 0.13 * hs],
+        [hips[0] + 0.18 * hs, center_y + half_h, hips[2] + 0.13 * hs],
+    );
+    let y_lo = center_y + BELT_SAMPLE_Y_LO_M * hs;
+    let y_hi = center_y + BELT_SAMPLE_Y_HI_M * hs;
     let trunk_max_x = fallback.0[0].abs().max(fallback.1[0].abs()) + 0.045 * hs;
 
     let sample_surface = |verts: &[f32]| -> Option<([f32; 3], [f32; 3])> {
@@ -792,34 +810,43 @@ fn measure_belt_target_box(body: &BodyRest<'_>, hips: [f32; 3], hs: f32) -> ([f3
 }
 
 /// Ensures the fitted belt's inner leather wall clears bare skin across its
-/// vertical span by at least `BELT_INNER_MIN_SKIN_CLEARANCE_M * hs` so
-/// layered cloth garments (`top` over `bottom`) always have room inside the
-/// belt without pressing onto bare skin.
+/// vertical span (including the top garment cinch ease band above the belt)
+/// by at least `BELT_INNER_MIN_SKIN_CLEARANCE_M * hs` so layered cloth
+/// garments (`top` over `bottom`) never dip inside bare skin when cinched.
 fn ensure_belt_clears_skin(belt: &mut Geometry, skin: &[f32], hs: f32) -> BeltFitInfo {
     let mut ring = measure_fitted_belt_ring(belt, hs);
     let y_lo = ring.y_min - 0.015 * hs;
-    let y_hi = ring.y_max + 0.015 * hs;
+    let y_hi = ring.y_max + 0.025 * hs;
     let trunk_max_x = ring.inner_rx + 0.08 * hs;
+    let min_clear = BELT_INNER_MIN_SKIN_CLEARANCE_M * hs;
     let mut max_dx = 0.0f32;
     let mut max_dz = 0.0f32;
+    let mut max_ellip_scale = 1.0f32;
     for p in skin.as_chunks::<3>().0 {
         if p[1] >= y_lo && p[1] <= y_hi && (p[0] - ring.center_x).abs() <= trunk_max_x {
-            max_dx = max_dx.max((p[0] - ring.center_x).abs());
-            max_dz = max_dz.max((p[2] - ring.center_z).abs());
+            let dx = (p[0] - ring.center_x).abs();
+            let dz = (p[2] - ring.center_z).abs();
+            max_dx = max_dx.max(dx);
+            max_dz = max_dz.max(dz);
+            let rx_avail = (ring.inner_rx - min_clear).max(0.02);
+            let rz_avail = (ring.inner_rz - min_clear).max(0.02);
+            let er = (dx / rx_avail).hypot(dz / rz_avail);
+            if er > max_ellip_scale {
+                max_ellip_scale = er;
+            }
         }
     }
-    let min_clear = BELT_INNER_MIN_SKIN_CLEARANCE_M * hs;
     let req_rx = max_dx + min_clear;
     let req_rz = max_dz + min_clear;
     let sx = if req_rx > ring.inner_rx && ring.inner_rx > 1e-4 {
-        req_rx / ring.inner_rx
+        (req_rx / ring.inner_rx).max(max_ellip_scale)
     } else {
-        1.0
+        max_ellip_scale
     };
     let sz = if req_rz > ring.inner_rz && ring.inner_rz > 1e-4 {
-        req_rz / ring.inner_rz
+        (req_rz / ring.inner_rz).max(max_ellip_scale)
     } else {
-        1.0
+        max_ellip_scale
     };
     if sx > 1.001 || sz > 1.001 {
         let cx = ring.center_x;

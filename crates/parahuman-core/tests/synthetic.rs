@@ -506,9 +506,11 @@ fn belt_fitting_measures_actual_waist_band() {
                 joint_rest: &rest,
                 height: 1.68,
                 landmarks: None,
+                hair_color_hex: None,
                 beard_color_hex: None,
                 build_expressions: false,
                 waist_surface: None,
+                waist_center_y: None,
             },
             std::slice::from_ref(&piece),
             &[0],
@@ -964,9 +966,11 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
             joint_rest: &assembled.skinning.joint_rest_positions,
             height,
             landmarks: Some(&assembled.landmarks),
+            hair_color_hex: None,
             beard_color_hex: None,
             build_expressions: false,
             waist_surface: None,
+            waist_center_y: None,
         },
         &[belt_piece],
         &[0],
@@ -1154,6 +1158,9 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
             garment: "cuirass".to_owned(),
             slot: "armor".to_owned(),
             variant: "default".to_owned(),
+            sleeve: String::new(),
+            hem: String::new(),
+            uv_layout: "v1".to_owned(),
             skin_clearance: true,
             solidified: true,
             soft_capable: false,
@@ -1168,6 +1175,9 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
             garment: "cloak".to_owned(),
             slot: "cloak".to_owned(),
             variant: "long".to_owned(),
+            sleeve: String::new(),
+            hem: String::new(),
+            uv_layout: "v1".to_owned(),
             skin_clearance: false,
             solidified: false,
             soft_capable: true,
@@ -1633,9 +1643,11 @@ fn skull_measured_hair_stays_seated_across_small_and_large_heads() {
             joint_rest: &joint_rest,
             height: 1.68,
             landmarks: None,
+            hair_color_hex: None,
             beard_color_hex: None,
             build_expressions: false,
             waist_surface: None,
+            waist_center_y: None,
         };
         let sk = measure_skull_bounds(&body, joint_rest[1], 1.0);
         let worn = fit_wardrobe(&body, std::slice::from_ref(&hair_piece), &[0]);
@@ -1679,9 +1691,11 @@ fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
         joint_rest: &joint_rest,
         height: 1.68,
         landmarks: None,
+        hair_color_hex: None,
         beard_color_hex: None,
         build_expressions: false,
         waist_surface: None,
+        waist_center_y: None,
     };
 
     // Hair spanning ear/neck (-0.5) up to crown (+0.5)
@@ -1806,9 +1820,11 @@ fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
         joint_rest: &assembled.skinning.joint_rest_positions,
         height,
         landmarks: Some(&assembled.landmarks),
+        hair_color_hex: None,
         beard_color_hex: None,
         build_expressions: false,
         waist_surface: None,
+        waist_center_y: None,
     };
 
     let mat = PieceMaterial {
@@ -1948,6 +1964,9 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
         garment: garment.to_owned(),
         slot: slot.to_owned(),
         variant: variant.to_owned(),
+        sleeve: String::new(),
+        hem: String::new(),
+        uv_layout: "v1".to_owned(),
         skin_clearance: false,
         solidified: false,
         soft_capable: false,
@@ -1979,6 +1998,10 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
             file: "coat/frock.png".to_owned(),
             pixelated: false,
             tags: vec![],
+            shell: None,
+            sleeve: None,
+            uv_layout: None,
+            uv_bounds: None,
         }],
     };
 
@@ -2066,4 +2089,353 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
         &[],
     );
     assert!(fitted.rigid.iter().any(|g| g.id == "cloak:coat"));
+}
+
+#[test]
+fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack};
+    use parahuman_core::catalogs::{GarmentTextureEntry, GarmentUvBounds, GarmentsIndex};
+    use parahuman_core::garments::fit_garments;
+    use parahuman_core::wardrobe::{
+        fit_wardrobe, BodyRest, PieceMaterial, BELT_TARGET_HALF_H_FRAC,
+    };
+    use parahuman_core::WardrobeFitSpec;
+    use std::collections::BTreeMap;
+
+    let bundle = load();
+    let assembled = bundle
+        .assemble(&CharacterRecipe::default(), AssembleOptions::default())
+        .unwrap();
+    let height = assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1];
+
+    let make_lod = |y_offset: f32, v_max: f32| GarmentLodMesh {
+        verts: 3,
+        triangles: 1,
+        outer_verts: 3,
+        uv: vec![0.1, 0.015, 0.4, 0.015, 0.25, v_max],
+        tri: vec![0, 1, 2],
+        src_v: vec![0; 12],
+        src_w: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        offset: vec![
+            0.0,
+            y_offset,
+            0.1,
+            0.1,
+            y_offset,
+            0.1,
+            0.0,
+            y_offset + 0.2,
+            0.1,
+        ],
+        joints: vec![0; 12],
+        weights: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        flags: vec![0; 3],
+        pin_weights: None,
+        pin_joints: None,
+    };
+    let make_tpl = |id: &str,
+                    garment: &str,
+                    slot: &str,
+                    variant: &str,
+                    sleeve: &str,
+                    hem: &str,
+                    y: f32,
+                    v_max: f32| {
+        GarmentTemplate {
+            id: id.to_owned(),
+            garment: garment.to_owned(),
+            slot: slot.to_owned(),
+            variant: variant.to_owned(),
+            sleeve: sleeve.to_owned(),
+            hem: hem.to_owned(),
+            uv_layout: "v1".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: make_lod(y, v_max),
+            medium: make_lod(y, v_max),
+        }
+    };
+
+    let mut map = BTreeMap::new();
+    for tpl in [
+        make_tpl(
+            "skirt", "skirt", "bottom", "default", "", "default", 0.55, 0.44,
+        ),
+        make_tpl(
+            "skirt:long",
+            "skirt",
+            "bottom",
+            "long",
+            "",
+            "long",
+            0.15,
+            0.49,
+        ),
+        make_tpl(
+            "tunic", "tunic", "top", "crew", "short", "default", 0.70, 0.56,
+        ),
+        make_tpl(
+            "tunic:long",
+            "tunic",
+            "top",
+            "crew",
+            "long",
+            "default",
+            0.70,
+            0.38,
+        ),
+        make_tpl(
+            "robe:mandarin",
+            "robe",
+            "top",
+            "mandarin",
+            "short",
+            "default",
+            0.20,
+            0.64,
+        ),
+        make_tpl(
+            "robe:mandarin:long",
+            "robe",
+            "top",
+            "mandarin",
+            "long",
+            "calf",
+            0.35,
+            0.46,
+        ),
+        make_tpl("cuirass", "cuirass", "armor", "plate", "", "", 1.00, 1.00),
+        make_tpl("greaves", "greaves", "armor", "plate", "", "", 0.20, 1.00),
+    ] {
+        map.insert(tpl.id.clone(), tpl);
+    }
+    let pack = GarmentsPack {
+        bind_k: 4,
+        garments: map,
+    };
+    let catalog = GarmentsIndex {
+        schema: "parahuman-garments-index/1".to_owned(),
+        textures: vec![
+            GarmentTextureEntry {
+                id: "ochre-skirt".to_owned(),
+                garment: "skirt".to_owned(),
+                slot: "bottom".to_owned(),
+                label: None,
+                file: "skirt/ochre.png".to_owned(),
+                pixelated: true,
+                tags: vec![],
+                shell: None,
+                sleeve: None,
+                uv_layout: None,
+                uv_bounds: None,
+            },
+            GarmentTextureEntry {
+                id: "wizard-robe".to_owned(),
+                garment: "robe".to_owned(),
+                slot: "top".to_owned(),
+                label: None,
+                file: "robe/wizard.png".to_owned(),
+                pixelated: true,
+                tags: vec!["mandarin".to_owned()],
+                shell: Some("robe:mandarin:long".to_owned()),
+                sleeve: Some("long".to_owned()),
+                uv_layout: Some("v1".to_owned()),
+                uv_bounds: Some(GarmentUvBounds {
+                    v_min: 0.015,
+                    v_max: 0.36,
+                }),
+            },
+            GarmentTextureEntry {
+                id: "steel-cuirass".to_owned(),
+                garment: "cuirass".to_owned(),
+                slot: "armor".to_owned(),
+                label: None,
+                file: "cuirass/steel.png".to_owned(),
+                pixelated: true,
+                tags: vec![],
+                shell: None,
+                sleeve: None,
+                uv_layout: None,
+                uv_bounds: None,
+            },
+        ],
+    };
+
+    // 1. Den #11614: outfit.bottom="long-skirt" and skirt + hemLength>=0.14 resolve skirt:long
+    //    while keeping garment="skirt" texture lookups working.
+    let mut long_skirt_rec = CharacterRecipe::default();
+    long_skirt_rec
+        .params
+        .insert("outfit.bottom".to_owned(), "long-skirt".into());
+    long_skirt_rec
+        .garment_textures
+        .insert("bottom".to_owned(), "ochre-skirt".to_owned());
+    let fitted = fit_garments(
+        &pack,
+        &catalog,
+        &bundle.mesh,
+        &assembled.body.positions,
+        &assembled.skinning,
+        &long_skirt_rec,
+        Lod::Medium,
+        &[],
+    );
+    let sk = fitted.rigid.iter().find(|g| g.slot == "bottom").unwrap();
+    assert_eq!(sk.id, "skirt:long");
+    assert_eq!(sk.texture_id.as_deref(), Some("ochre-skirt"));
+
+    let mut hem_skirt_rec = CharacterRecipe::default();
+    hem_skirt_rec
+        .params
+        .insert("outfit.bottom".to_owned(), "skirt".into());
+    hem_skirt_rec
+        .params
+        .insert("outfit.hemLength".to_owned(), 0.20.into());
+    let fitted_hem = fit_garments(
+        &pack,
+        &catalog,
+        &bundle.mesh,
+        &assembled.body.positions,
+        &assembled.skinning,
+        &hem_skirt_rec,
+        Lod::Medium,
+        &[],
+    );
+    assert_eq!(
+        fitted_hem
+            .rigid
+            .iter()
+            .find(|g| g.slot == "bottom")
+            .unwrap()
+            .id,
+        "skirt:long"
+    );
+
+    // 2. Phase 1: long-sleeve robe + uvBounds V-remap + plate greaves alongside cuirass.
+    let mut wiz_rec = CharacterRecipe::default();
+    wiz_rec
+        .params
+        .insert("outfit.top".to_owned(), "robe".into());
+    wiz_rec
+        .params
+        .insert("outfit.neckline".to_owned(), "mandarin".into());
+    wiz_rec
+        .params
+        .insert("outfit.sleeveLength".to_owned(), 1.32.into());
+    wiz_rec
+        .params
+        .insert("outfit.hemLength".to_owned(), (-0.21).into());
+    wiz_rec
+        .params
+        .insert("outfit.armor".to_owned(), "plate".into());
+    wiz_rec
+        .garment_textures
+        .insert("top".to_owned(), "wizard-robe".to_owned());
+    wiz_rec
+        .garment_textures
+        .insert("armor".to_owned(), "steel-cuirass".to_owned());
+    let fitted_wiz = fit_garments(
+        &pack,
+        &catalog,
+        &bundle.mesh,
+        &assembled.body.positions,
+        &assembled.skinning,
+        &wiz_rec,
+        Lod::Medium,
+        &[],
+    );
+    let robe = fitted_wiz.rigid.iter().find(|g| g.slot == "top").unwrap();
+    assert_eq!(robe.id, "robe:mandarin:long");
+    let v_max = robe
+        .uvs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|uv| uv[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (v_max - 0.36).abs() < 1e-4,
+        "expected v1 uvBounds remap to v_max=0.36, got {v_max}"
+    );
+    let cuirass = fitted_wiz
+        .rigid
+        .iter()
+        .find(|g| g.garment == "cuirass")
+        .unwrap();
+    assert_eq!(cuirass.texture_id.as_deref(), Some("steel-cuirass"));
+    let greaves = fitted_wiz
+        .rigid
+        .iter()
+        .find(|g| g.garment == "greaves")
+        .expect("outfit.armor=plate must emit greaves alongside cuirass");
+    assert_eq!(
+        greaves.texture_id.as_deref(),
+        Some("steel-cuirass"),
+        "greaves should share the armor material texture when no separate greaves texture is set"
+    );
+
+    // 3. Den #11614: fit.tintable on hair slot receives style.hairColor.
+    let mat = PieceMaterial {
+        base_color: [1.0; 4],
+        metallic: 0.0,
+        roughness: 0.8,
+        double_sided: false,
+        texture: None,
+    };
+    let tintable_hair = WardrobePiece {
+        slot: "hair".to_owned(),
+        id: "bob-tintable".to_owned(),
+        fit: WardrobeFitSpec {
+            tintable: true,
+            ..Default::default()
+        },
+        mirror: false,
+        attach: None,
+        positions: vec![[-0.1, -0.1, -0.1], [0.1, -0.1, -0.1], [0.0, 0.1, 0.1]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat.clone(),
+    };
+    let belt_piece = WardrobePiece {
+        slot: "belt".to_owned(),
+        id: "leather".to_owned(),
+        fit: WardrobeFitSpec {
+            scale_mult: Some([1.0, 1.0, 1.0]),
+            ..Default::default()
+        },
+        mirror: false,
+        attach: None,
+        positions: vec![[-0.5, -0.1, -0.5], [0.5, -0.1, -0.5], [0.0, 0.1, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat,
+    };
+    let waist_y = 1.06;
+    let body = BodyRest {
+        skin: &assembled.body.positions,
+        joint_ids: &assembled.skinning.joint_ids,
+        joint_rest: &assembled.skinning.joint_rest_positions,
+        height,
+        landmarks: Some(&assembled.landmarks),
+        hair_color_hex: Some("#8a502b"),
+        beard_color_hex: None,
+        build_expressions: false,
+        waist_surface: None,
+        waist_center_y: Some(waist_y),
+    };
+    let worn = fit_wardrobe(&body, &[tintable_hair, belt_piece], &[0, 1]);
+    assert_eq!(worn.parts[0].tint_srgb, Some([0x8a, 0x50, 0x2b]));
+    let belt = worn.belt_fit.expect("belt produces BeltFitInfo");
+    let belt_mid_y = 0.5 * (belt.y_min + belt.y_max);
+    let belt_h = belt.y_max - belt.y_min;
+    assert!(
+        (belt_mid_y - waist_y).abs() < 0.005,
+        "belt must center at natural waist_center_y ({waist_y}), got {belt_mid_y:.4}"
+    );
+    let expected_h = 2.0 * BELT_TARGET_HALF_H_FRAC * height;
+    assert!(
+        (belt_h - expected_h).abs() < 0.005,
+        "belt height ({belt_h:.4}) must match Studio slender span ({expected_h:.4})"
+    );
 }

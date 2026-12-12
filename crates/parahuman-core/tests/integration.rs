@@ -194,7 +194,11 @@ fn bundle_end_to_end_when_present() {
         .assemble(&hero, AssembleOptions::default())
         .expect("assemble hero with armor + cloak rigid");
     assert!(hero_rigid.garments.rigid.iter().any(|g| g.id == "cuirass"));
-    assert!(hero_rigid.garments.rigid.iter().any(|g| g.id == "cloak"));
+    assert!(hero_rigid
+        .garments
+        .rigid
+        .iter()
+        .any(|g| g.garment == "cloak"));
     assert!(hero_rigid.garments.soft.is_empty());
     assert!(!hero_rigid.garments.waist_surface.is_empty());
 
@@ -202,9 +206,13 @@ fn bundle_end_to_end_when_present() {
     let hero_soft = bundle
         .assemble(&hero, AssembleOptions::default())
         .expect("assemble hero with soft cloak");
-    assert!(!hero_soft.garments.rigid.iter().any(|g| g.id == "cloak"));
+    assert!(!hero_soft
+        .garments
+        .rigid
+        .iter()
+        .any(|g| g.garment == "cloak"));
     assert_eq!(hero_soft.garments.soft.len(), 1);
-    assert_eq!(hero_soft.garments.soft[0].id, "cloak");
+    assert_eq!(hero_soft.garments.soft[0].garment, "cloak");
     assert!(!hero_soft.garments.soft[0].attachments.is_empty());
 
     // Low LOD crowd assembly
@@ -332,5 +340,95 @@ fn bundle_end_to_end_when_present() {
             assert!(cloak_g.positions.iter().all(|v| v.is_finite()));
             assert!(!top_g.indices.is_empty() && !cloak_g.indices.is_empty());
         }
+    }
+
+    // Den #11614: ankle-length `skirt:long` resolves lower than knee-length `skirt`,
+    // and `fit.tintable` hairpieces receive `style.hairColor`.
+    if gpack.garments.contains_key("skirt:long") {
+        let mut short_r = CharacterRecipe::default();
+        short_r
+            .params
+            .insert("outfit.bottom".to_owned(), "skirt".into());
+        let short_built = bundle
+            .assemble(
+                &short_r,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                },
+            )
+            .expect("assemble knee-length skirt");
+        let short_min_y = short_built
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.id == "skirt")
+            .expect("skirt shell")
+            .positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+
+        let mut long_r = CharacterRecipe::default();
+        long_r
+            .params
+            .insert("outfit.bottom".to_owned(), "long-skirt".into());
+        let long_built = bundle
+            .assemble(
+                &long_r,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                },
+            )
+            .expect("assemble ankle-length skirt");
+        let long_min_y = long_built
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.id == "skirt:long")
+            .expect("skirt:long shell")
+            .positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            long_min_y < short_min_y - 0.15 && long_min_y < 0.30,
+            "expected skirt:long hem ({long_min_y:.3}) near ankle and well below skirt ({short_min_y:.3})"
+        );
+    }
+
+    if let Some(tint_hair) = bundle
+        .wardrobe_pieces
+        .iter()
+        .find(|p| p.slot == "hair" && p.fit.tintable)
+    {
+        let mut hr = CharacterRecipe::default();
+        hr.params
+            .insert("style.hairColor".to_owned(), "#7c3b20".into());
+        hr.wardrobe.insert("hair".to_owned(), tint_hair.id.clone());
+        let built = bundle
+            .assemble(
+                &hr,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                },
+            )
+            .expect("assemble tintable hair");
+        let part = built
+            .wardrobe
+            .parts
+            .iter()
+            .find(|p| bundle.wardrobe_pieces[p.piece].slot == "hair")
+            .expect("fitted hair part");
+        assert_eq!(part.tint_srgb, Some([0x7c, 0x3b, 0x20]));
     }
 }

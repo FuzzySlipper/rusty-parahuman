@@ -31,8 +31,8 @@ pub use aspack::GarmentsPack;
 pub use bone_map::{BoneMap, JointRegions, QuantizedSkinning};
 pub use bundle::{AssembleOptions, AssembledCharacter, BundleManifest, ParahumanBundle};
 pub use catalogs::{
-    default_slot_attach_preset, FacesIndex, GarmentsIndex, HairPolicy, WardrobeAttachSpec,
-    WardrobeFitSpec, WardrobeIndex,
+    default_slot_attach_preset, FacesIndex, GarmentUvBounds, GarmentsIndex, HairPolicy,
+    WardrobeAttachSpec, WardrobeFitSpec, WardrobeIndex,
 };
 pub use error::{Error, Result};
 pub use expressions::{

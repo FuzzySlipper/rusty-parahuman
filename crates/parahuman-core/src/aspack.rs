@@ -421,6 +421,12 @@ pub struct GarmentTemplate {
     pub garment: String,
     pub slot: String,
     pub variant: String,
+    /// Optional sleeve-length bucket (`"sleeveless"`, `"short"`, `"long"`, or empty).
+    pub sleeve: String,
+    /// Optional hem-length bucket (`"default"`, `"calf"`, `"long"`, or empty).
+    pub hem: String,
+    /// UV atlas layout version (`"v1"` or `"v2"`).
+    pub uv_layout: String,
     pub skin_clearance: bool,
     pub solidified: bool,
     pub soft_capable: bool,
@@ -449,6 +455,12 @@ struct GarmentTemplateMeta {
     garment: String,
     slot: String,
     variant: String,
+    #[serde(default)]
+    sleeve: String,
+    #[serde(default)]
+    hem: String,
+    #[serde(rename = "uvLayout", default = "default_uv_layout_meta")]
+    uv_layout: String,
     #[serde(rename = "skinClearance", default = "default_true_meta")]
     skin_clearance: bool,
     #[serde(default)]
@@ -460,6 +472,10 @@ struct GarmentTemplateMeta {
 
 fn default_true_meta() -> bool {
     true
+}
+
+fn default_uv_layout_meta() -> String {
+    "v1".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -507,6 +523,9 @@ impl GarmentsPack {
                     garment: gm.garment,
                     slot: gm.slot,
                     variant: gm.variant,
+                    sleeve: gm.sleeve,
+                    hem: gm.hem,
+                    uv_layout: gm.uv_layout,
                     skin_clearance: gm.skin_clearance,
                     solidified: gm.solidified,
                     soft_capable: gm.soft_capable,
@@ -524,13 +543,93 @@ impl GarmentsPack {
     /// Resolve a garment template by `(garment, variant)` (trying `"{garment}:{variant}"`
     /// first, then `garment`).
     pub fn resolve(&self, garment: &str, variant: &str) -> Option<&GarmentTemplate> {
-        if !variant.is_empty() && variant != "crew" && variant != "default" && variant != "long" {
+        if !variant.is_empty() && variant != "crew" && variant != "default" {
             let keyed = format!("{garment}:{variant}");
             if let Some(t) = self.garments.get(&keyed) {
                 return Some(t);
             }
         }
         self.garments.get(garment)
+    }
+
+    /// Resolve a garment template using optional explicit `shell_hint`, `variant`
+    /// (neckline/bottom/cloak variant), `sleeve` bucket (`"long"`, `"short"`,
+    /// `"sleeveless"`), and `hem` bucket (`"calf"`, `"long"`).
+    ///
+    /// Falls back gracefully to shorter/default canonical shells when an older
+    /// `packs/garments.aspack` does not contain the specialized variant.
+    pub fn resolve_with_options(
+        &self,
+        shell_hint: Option<&str>,
+        garment: &str,
+        variant: &str,
+        sleeve: Option<&str>,
+        hem: Option<&str>,
+    ) -> Option<&GarmentTemplate> {
+        if let Some(id) = shell_hint.filter(|s| !s.is_empty()) {
+            if let Some(t) = self.garments.get(id) {
+                return Some(t);
+            }
+        }
+
+        let is_default_variant = variant.is_empty() || variant == "crew" || variant == "default";
+
+        // 1. Metadata match when sleeve/hem buckets are explicitly requested.
+        if let Some(slv) = sleeve.filter(|s| !s.is_empty()) {
+            if let Some(h) = hem.filter(|s| !s.is_empty()) {
+                if let Some(t) = self.garments.values().find(|t| {
+                    t.garment == garment
+                        && t.sleeve == slv
+                        && t.hem == h
+                        && (t.variant == variant || (is_default_variant && t.variant == "crew"))
+                }) {
+                    return Some(t);
+                }
+            }
+            if let Some(t) = self.garments.values().find(|t| {
+                t.garment == garment
+                    && t.sleeve == slv
+                    && (t.variant == variant || (is_default_variant && t.variant == "crew"))
+            }) {
+                return Some(t);
+            }
+            // Key-convention fallback (`"{garment}:{variant}:{sleeve}"` or `"{garment}:{sleeve}"`).
+            if !is_default_variant {
+                let keyed = format!("{garment}:{variant}:{slv}");
+                if let Some(t) = self.garments.get(&keyed) {
+                    return Some(t);
+                }
+            }
+            let keyed = format!("{garment}:{slv}");
+            if let Some(t) = self.garments.get(&keyed) {
+                return Some(t);
+            }
+            // Metadata match for default neckline with the requested sleeve length
+            // before dropping back to a short-sleeved shell.
+            if let Some(t) = self.garments.values().find(|t| {
+                t.garment == garment
+                    && t.sleeve == slv
+                    && (t.variant == "crew" || t.variant == "default")
+            }) {
+                return Some(t);
+            }
+        }
+
+        if let Some(h) = hem.filter(|s| !s.is_empty()) {
+            if let Some(t) = self.garments.values().find(|t| {
+                t.garment == garment
+                    && t.hem == h
+                    && (t.variant == variant || (is_default_variant && t.variant == "crew"))
+            }) {
+                return Some(t);
+            }
+            let keyed = format!("{garment}:{h}");
+            if let Some(t) = self.garments.get(&keyed) {
+                return Some(t);
+            }
+        }
+
+        self.resolve(garment, variant)
     }
 }
 
