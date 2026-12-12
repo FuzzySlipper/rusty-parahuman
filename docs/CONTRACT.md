@@ -10,7 +10,7 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 - `ParahumanBundle::extend_with_overlay(|rel_path| -> Option<impl AsRef<[u8]>>)` merges a `parahuman-overlay/1` product overlay pack (supplying whichever of `wardrobe/`, `garments/`, `faces/` the product ships, without requiring `bone-map.json` or base `.aspack` packs) into an already-loaded bundle; later overlays win on matching `(slot, id)` and invalidate cached face layer decodes when a face PNG is overridden.
 - Feature `fs` (enabled by default): adds `ParahumanBundle::open_dir`, `ParahumanBundle::extend_from_dir`, `ParahumanBundle::open_with_overlays`, and `from_file` convenience wrappers.
 - Feature `verify`: adds `ParahumanBundle::verify_checksums` (`sha2`) for CLI/authoring verification (never used at runtime on trusted content).
-- Feature `synthetic`: exposes `parahuman_core::synthetic` — an in-memory 22-joint stick-figure bundle for unit/integration tests without committing binary character data.
+- Feature `synthetic`: exposes `parahuman_core::synthetic` — an in-memory 22-joint stick-figure bundle (`bundle_files`) and a `parahuman-overlay/1` pack for it (`overlay_files`) for unit/integration tests without committing binary character data.
 
 ## Required Bundle Files
 

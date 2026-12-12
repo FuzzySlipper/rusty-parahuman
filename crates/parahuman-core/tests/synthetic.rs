@@ -2788,3 +2788,100 @@ fn amiga_pixel_iris_quantization_sclera_and_waist_skin_clearance() {
         garments.rigid[0].positions[0]
     );
 }
+
+#[test]
+fn the_synthetic_overlay_tucks_hair_under_a_hat_tints_it_and_picks_each_texture_s_uv_set() {
+    use parahuman_core::catalogs::HairPolicy;
+    use parahuman_core::synthetic::{overlay_files, SKIRT_UV_V1, SKIRT_UV_V2};
+
+    let mut bundle = load();
+    let base_pieces = bundle.wardrobe_pieces.len();
+    let base_warnings = bundle.warnings.len();
+    let overlay = overlay_files();
+    bundle
+        .extend_with_overlay(|path| overlay.get(path).cloned())
+        .unwrap();
+    assert_eq!(
+        bundle.warnings.len(),
+        base_warnings,
+        "{:?}",
+        bundle.warnings
+    );
+    // The hat is added; the hair replaces the base piece in place.
+    assert_eq!(bundle.wardrobe_pieces.len(), base_pieces + 1);
+    let hat = bundle
+        .wardrobe
+        .pieces
+        .iter()
+        .position(|piece| piece.slot == "hat" && piece.id == "synth-hat")
+        .expect("the overlay's hat");
+    assert_eq!(
+        bundle.wardrobe_pieces[hat]
+            .attach
+            .as_ref()
+            .and_then(|attach| attach.hair_policy),
+        Some(HairPolicy::TuckCrown)
+    );
+    assert_eq!(
+        bundle.faces.find("irises", "synth-iris").unwrap().file,
+        "irises/overlay-iris.png"
+    );
+
+    let mut recipe = CharacterRecipe {
+        wardrobe: [("hat", "synth-hat"), ("hair", "box")]
+            .into_iter()
+            .map(|(slot, id)| (slot.to_owned(), id.to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    recipe
+        .garment_textures
+        .insert("top".to_owned(), "synth-tunic".to_owned());
+    recipe
+        .garment_textures
+        .insert("bottom".to_owned(), "synth-skirt".to_owned());
+    for (key, value) in [
+        ("style.hairColor", "#a03020"),
+        ("outfit.bottom", "long-skirt"),
+    ] {
+        recipe
+            .params
+            .insert(key.to_owned(), serde_json::json!(value));
+    }
+    let character = bundle.assemble(&recipe, options()).unwrap();
+
+    // `tuck-crown` keeps the hair under the hat, tinted the recipe's colour.
+    let worn = |slot: &str| {
+        character
+            .wardrobe
+            .parts
+            .iter()
+            .find(|part| bundle.wardrobe.pieces[part.piece].slot == slot)
+    };
+    assert!(worn("hat").is_some());
+    let hair = worn("hair").expect("tuck-crown keeps the hair");
+    assert_eq!(hair.tint_srgb, Some([0xa0, 0x30, 0x20]));
+
+    // The v1 skirt texture reads the shell's `uv_v1`; the v2 tunic texture
+    // replaces the base one, smooth, on the tunic's own `uv`.
+    let garment = |slot: &str| {
+        character
+            .garments
+            .rigid
+            .iter()
+            .find(|garment| garment.slot == slot)
+            .unwrap_or_else(|| panic!("a {slot} garment"))
+    };
+    let skirt = garment("bottom");
+    assert_eq!(skirt.id, "skirt:long");
+    assert_eq!(skirt.texture_file.as_deref(), Some("skirt/synth-skirt.png"));
+    assert!(skirt.nearest);
+    assert_eq!(skirt.uvs, SKIRT_UV_V1);
+    assert_ne!(skirt.uvs, SKIRT_UV_V2);
+    let tunic = garment("top");
+    assert_eq!(
+        tunic.texture_file.as_deref(),
+        Some("tunic/overlay-tunic.png")
+    );
+    assert!(!tunic.nearest);
+}

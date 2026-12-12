@@ -84,8 +84,11 @@ for all Engine and product runtime content applies here.
   bytes go into this repository or into rusty-engine.
 - Tests that must run everywhere use the `synthetic` feature's in-memory
   bundle. Tests against `data/` skip when it is absent.
-- The synthetic figure has eye joints and soft-capable tunic and cloak
-  shells, but no face or real wardrobe. A change to
+- The synthetic figure has eye joints, soft-capable tunic and cloak shells
+  and a `skirt:long` shell with both UV sets, but no face or real wardrobe.
+  `synthetic::overlay_files()` is a `parahuman-overlay/1` pack for it: a
+  `tuck-crown` hat, tintable hair, a v2 tunic texture, a v1 skirt texture
+  and an iris override. A change to
   fitting, faces, morphs, garments or wardrobe is checked visually on a real
   export before it is called done using the `parahuman-visual-verify` skill
   (`.agents/skills/parahuman-visual-verify/SKILL.md`), which exports the curated

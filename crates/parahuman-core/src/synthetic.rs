@@ -2,6 +2,7 @@
 //! and in the crates that admit its bodies: a 22-joint stick figure in an
 //! A-pose with one skin vertex per joint, and a wardrobe of boxes (boots, a
 //! helmet and hair) with a 2x2 texture. No character data is committed.
+//! [`overlay_files`] is a `parahuman-overlay/1` pack to layer on it.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -395,8 +396,15 @@ fn solid_png_2x2(rgb: [u8; 3]) -> Vec<u8> {
     png
 }
 
+/// The `skirt:long` shell's primary `uv` (the v2 atlas), per vertex.
+pub const SKIRT_UV_V2: [f32; 8] = [0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 0.5];
+/// The `skirt:long` shell's `uv_v1` (the v1 atlas), per vertex.
+pub const SKIRT_UV_V1: [f32; 8] = [0.5, 0.5, 1.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+
 /// Minimal synthetic `packs/garments.aspack` carrying `tunic` and `cloak`
-/// (both `softCapable: true`) at `low` and `medium` LODs.
+/// (both `softCapable: true`) and an ankle-length `skirt:long` with both UV
+/// sets, at `low` and `medium` LODs. No garments-index texture names the
+/// skirt, so generated recipes never wear it; [`overlay_files`] adds one.
 fn synthetic_garments_pack() -> Vec<u8> {
     let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
     let mut garments_meta = serde_json::Map::new();
@@ -472,6 +480,61 @@ fn synthetic_garments_pack() -> Vec<u8> {
         );
     }
 
+    // The skirt hangs from the hips; a texture's `uvLayout` picks its v2
+    // `uv` or its `uv_v1`.
+    let id = "skirt:long";
+    let mut lods = serde_json::Map::new();
+    for lod in ["low", "medium"] {
+        let p = format!("{id}.{lod}");
+        chunks.push((format!("{p}.uv"), f32s(SKIRT_UV_V2)));
+        chunks.push((format!("{p}.uv_v1"), f32s(SKIRT_UV_V1)));
+        chunks.push((format!("{p}.tri"), u16s([0, 2, 1, 1, 2, 3])));
+        chunks.push((format!("{p}.srcV"), u16s([0, 0, 0, 0])));
+        chunks.push((format!("{p}.srcW"), f32s([1.0, 1.0, 1.0, 1.0])));
+        chunks.push((
+            format!("{p}.offset"),
+            f32s([
+                -0.16, 0.0, 0.04, 0.16, 0.0, 0.04, -0.2, -0.8, 0.04, 0.2, -0.8, 0.04,
+            ]),
+        ));
+        chunks.push((format!("{p}.joints"), vec![0; 16]));
+        chunks.push((
+            format!("{p}.weights"),
+            f32s([
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+            ]),
+        ));
+        chunks.push((
+            format!("{p}.flags"),
+            vec![
+                crate::garments::FLAG_WAIST_BAND | crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_WAIST_BAND | crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_OUTER_SHELL,
+                crate::garments::FLAG_OUTER_SHELL,
+            ],
+        ));
+        lods.insert(
+            lod.to_owned(),
+            json!({ "verts": 4, "triangles": 2, "outerVerts": 4 }),
+        );
+    }
+    garments_meta.insert(
+        id.to_owned(),
+        json!({
+            "id": id,
+            "garment": "skirt",
+            "slot": "bottom",
+            "variant": "long",
+            "hem": "long",
+            "uvLayout": "v2",
+            "hasUvV1": true,
+            "skinClearance": false,
+            "solidified": false,
+            "softCapable": false,
+            "lods": lods,
+        }),
+    );
+
     let chunk_refs: Vec<(&str, Vec<u8>)> = chunks
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
@@ -484,6 +547,127 @@ fn synthetic_garments_pack() -> Vec<u8> {
         }),
         &chunk_refs,
     )
+}
+
+/// A `parahuman-overlay/1` pack for [`bundle_files`], by overlay-relative
+/// path. Layered on with `ParahumanBundle::extend_with_overlay`, it:
+/// - adds a `hat` (`synth-hat`, an open slot) that tucks the hair's crown
+///   (`hairPolicy: "tuck-crown"`);
+/// - replaces the `hair` piece with a tintable one (`style.hairColor`);
+/// - replaces `synth-tunic`'s texture with `tunic/overlay-tunic.png`, a
+///   smooth (not pixelated) `uvLayout: "v2"` texture;
+/// - adds `synth-skirt`, a pixelated `uvLayout: "v1"` texture for the
+///   base pack's `skirt:long` (`outfit.bottom = "long-skirt"`);
+/// - replaces the `synth-iris` face layer with `irises/overlay-iris.png`.
+pub fn overlay_files() -> BTreeMap<String, Vec<u8>> {
+    let manifest = json!({
+        "schema": "parahuman-overlay/1",
+        "wardrobeIndex": "wardrobe/index.json",
+        "garmentsIndex": "garments/index.json",
+        "facesIndex": "faces/index.json",
+    });
+    let wardrobe = json!({
+        "schema": "parahuman-wardrobe-index/1",
+        "pieces": [
+            {
+                "id": "synth-hat",
+                "slot": "hat",
+                "label": "Synthetic Hat",
+                "file": "hat/synth-hat.glb",
+                "meta": "hat/synth-hat.json",
+                "mirror": false,
+            },
+            {
+                "id": "box",
+                "slot": "hair",
+                "label": "Tintable Hair",
+                "file": "hair/box.glb",
+                "meta": null,
+                "mirror": false,
+                "fit": { "tintable": true },
+            },
+        ],
+    });
+    let hat = json!({
+        "attach": {
+            "mode": "bone-box",
+            "bone": "head",
+            "boxMinM": [-0.11, 0.06, -0.11],
+            "boxMaxM": [0.11, 0.16, 0.11],
+            "hairPolicy": "tuck-crown",
+        }
+    });
+    let garments = json!({
+        "schema": "parahuman-garments-index/1",
+        "textures": [
+            {
+                "id": "synth-tunic",
+                "garment": "tunic",
+                "slot": "top",
+                "label": "Overlay Tunic",
+                "file": "tunic/overlay-tunic.png",
+                "pixelated": false,
+                "uvLayout": "v2",
+                "tags": ["tunic"],
+            },
+            {
+                "id": "synth-skirt",
+                "garment": "skirt",
+                "slot": "bottom",
+                "label": "Synthetic Long Skirt",
+                "file": "skirt/synth-skirt.png",
+                "pixelated": true,
+                "uvLayout": "v1",
+                "tags": ["skirt"],
+            },
+        ],
+    });
+    let faces = json!({
+        "schema": "parahuman-faces-index/1",
+        "layers": [
+            {
+                "id": "synth-iris",
+                "slot": "irises",
+                "label": "Overlay Iris",
+                "file": "irises/overlay-iris.png",
+                "blendMode": "iris-tint",
+                "defaultTint": "#3f8f4a",
+            }
+        ],
+    });
+    [
+        ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+        (
+            "wardrobe/index.json",
+            serde_json::to_vec(&wardrobe).unwrap(),
+        ),
+        (
+            "wardrobe/hat/synth-hat.json",
+            serde_json::to_vec(&hat).unwrap(),
+        ),
+        ("wardrobe/hat/synth-hat.glb", box_glb()),
+        ("wardrobe/hair/box.glb", box_glb()),
+        (
+            "garments/index.json",
+            serde_json::to_vec(&garments).unwrap(),
+        ),
+        (
+            "garments/tunic/overlay-tunic.png",
+            solid_png_2x2([200, 80, 60]),
+        ),
+        (
+            "garments/skirt/synth-skirt.png",
+            solid_png_2x2([60, 90, 140]),
+        ),
+        ("faces/index.json", serde_json::to_vec(&faces).unwrap()),
+        (
+            "faces/irises/overlay-iris.png",
+            solid_png_2x2([90, 160, 90]),
+        ),
+    ]
+    .into_iter()
+    .map(|(path, bytes)| (path.to_owned(), bytes))
+    .collect()
 }
 
 /// A rig resting in a T-pose: the arms straight out along ±X, every joint
