@@ -28,9 +28,14 @@ from pathlib import Path
 repo_root = Path(WORKSPACES[0]) if WORKSPACES else Path("/home/agent/dev/rusty-parahuman")
 bundle_dir = Path(args.get("bundle_dir", str(repo_root / "data")))
 baselines_root = Path(args.get("baselines_dir", "/home/agent/dev/parahuman-baselines"))
+mode = (args.get("mode") or "baseline").strip().lower()
 baselines_sheets_dir = (
     baselines_root / "sheets" if (baselines_root / "sheets").is_dir() else baselines_root
 )
+studio_ref_dir = baselines_root / "studio_ref"
+default_clip = baselines_root / "clips/mixamo_walking.glb"
+clip_pack = Path(args.get("clip_pack", str(default_clip))) if default_clip.exists() or args.get("clip_pack") else None
+walk_time = float(args.get("walk_time", 0.42))
 default_cast = (
     baselines_root / "visual_cast.json"
     if (baselines_root / "visual_cast.json").exists()
@@ -86,6 +91,8 @@ cli_cmd = [
     "--cast",
     str(cast_path),
 ]
+if clip_pack and clip_pack.exists():
+    cli_cmd.extend(["--clip-pack", str(clip_pack)])
 if only:
     cli_cmd.extend(["--only", only])
 run_checked(cli_cmd, cwd=repo_root)
@@ -101,6 +108,34 @@ if not proof_bin.exists() or (
         cwd=engine_dir,
     )
 
+# Resolve reference directory per mode:
+# - "parity": compare against Asset Studio ground-truth renders (`studio_ref/`)
+# - "baseline": compare against blessed Engine golden baselines (`sheets/`),
+#   falling back to `studio_ref/` for any character without a blessed baseline.
+ref_staging_dir = out_dir / "refs"
+ref_staging_dir.mkdir(parents=True, exist_ok=True)
+ref_kind_by_id = {}
+for entry in cast_entries:
+    cid = entry["id"]
+    dst = ref_staging_dir / f"{cid}.png"
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    chosen = None
+    if mode == "parity":
+        cand = studio_ref_dir / f"{cid}.png"
+        if cand.exists():
+            chosen = ("studio_ref", cand)
+    else:
+        cand_base = baselines_sheets_dir / f"{cid}.png"
+        cand_studio = studio_ref_dir / f"{cid}.png"
+        if cand_base.exists():
+            chosen = ("baseline", cand_base)
+        elif cand_studio.exists():
+            chosen = ("studio_ref", cand_studio)
+    if chosen is not None:
+        ref_kind_by_id[cid] = chosen[0]
+        dst.symlink_to(chosen[1])
+
 render_cmd = [
     str(proof_bin),
     "--in",
@@ -109,9 +144,13 @@ render_cmd = [
     str(sheets_dir),
     "--tile",
     str(tile),
+    "--walk-time",
+    str(walk_time),
 ]
-if baselines_sheets_dir.exists():
-    render_cmd.extend(["--baselines", str(baselines_sheets_dir)])
+if clip_pack and clip_pack.exists():
+    render_cmd.extend(["--clip-pack", str(clip_pack)])
+if ref_kind_by_id:
+    render_cmd.extend(["--baselines", str(ref_staging_dir)])
 if only:
     render_cmd.extend(["--only", only])
 run_checked(render_cmd, cwd=engine_dir)
@@ -179,11 +218,17 @@ def build_critic_prompt(batch):
             f"  - Candidate contact sheet: `{sheet}`",
         ]
         if has_cmp:
+            ref_kind = ref_kind_by_id.get(cid, "baseline")
+            ref_label = (
+                "Asset Studio Three.js ground-truth reference"
+                if ref_kind == "studio_ref"
+                else "blessed Engine golden baseline"
+            )
             block.append(
-                f"  - Side-by-side baseline comparison (`LEFT = blessed golden baseline`, `RIGHT = candidate`): `{cmp_img}`"
+                f"  - Side-by-side comparison (`LEFT = {ref_label}`, `RIGHT = rusty-parahuman + rusty-engine candidate`): `{cmp_img}`"
             )
         else:
-            block.append("  - Baseline: NONE (standalone defect inspection only)")
+            block.append("  - Reference: NONE (standalone defect inspection only)")
         items_desc.append("\n".join(block))
 
     intent_block = (
@@ -201,7 +246,9 @@ Each candidate contact sheet is a 2x2 grid:
 - Bottom-left (`walk_front`): Mid-stride walk 3/4 front
 - Bottom-right (`walk_back`): Mid-stride walk 3/4 back
 
-When a `__compare.png` image is listed, also read it (`LEFT = blessed golden baseline`, `RIGHT = candidate`).
+When a `__compare.png` image is listed, also read it (`LEFT = reference`, `RIGHT = rusty-parahuman + rusty-engine candidate`).
+- If `LEFT` is an **Asset Studio ground-truth reference**, focus your comparison on **Studio-vs-Engine parity gaps** (e.g. shifted/broken garment UVs or textures, mismatched sleeve/hem length, missing accessories, worse belt/wardrobe/cloak fit, or broken skinning in Engine compared to Studio) while ignoring expected renderer lighting/tone-mapping/shader differences between Three.js and wgpu.
+- If `LEFT` is a **blessed Engine golden baseline**, focus on **regressions** compared to that Engine baseline.
 {intent_block}
 ### Inspection Rubric (semantic vibe check — NOT pixel diffing)
 IGNORE harmless differences:

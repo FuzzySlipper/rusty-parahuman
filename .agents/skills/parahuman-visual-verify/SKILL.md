@@ -22,10 +22,14 @@ brittle pixel-diff checks.
 - Sibling `rusty-engine` checkout at `/home/agent/dev/rusty-engine` containing
   `examples/parahuman_proof.rs`.
 - Out-of-repo baselines repo at `/home/agent/dev/parahuman-baselines/`
-  (holds the textured demo characters in `characters/`, the default textured
-  cast `visual_cast.json`, and blessed golden 2×2 sheets in `sheets/`). When
-  `parahuman-baselines/visual_cast.json` is absent, falls back to
-  `tests/visual_cast.json`.
+  (`FuzzySlipper/parahuman-baselines`, private):
+  - `characters/` — 25 authored textured Amiga demo characters
+  - `visual_cast.json` — curated 10-character textured canary cast
+  - `clips/mixamo_walking.glb` — verified Mixamo Walking animation clip
+  - `studio_ref/` — ground-truth Asset Studio Three.js reference sheets
+    (regenerated via `python3 /home/agent/dev/asset-studio/scripts/render_studio_refs.py`)
+  - `sheets/` — blessed golden `rusty-engine` sheets (promoted via `bless_baselines.py`)
+  Falls back to `tests/visual_cast.json` when `parahuman-baselines` is absent.
 
 ## Procedure
 
@@ -38,18 +42,21 @@ brittle pixel-diff checks.
        Args={
            "model": "flash",       # fast vision critic (Hydrogen/Medium tier)
            "batch_size": 2,        # 2 cast members per parallel critic
+           "mode": "baseline",     # "baseline" (Engine goldens, fallback studio_ref) or "parity" (always vs studio_ref)
            # Optional:
-           # "only": "01_coat_folded_small_head,02_waistcoat_folded_large_head",
+           # "only": "02_amiga_mercenary,06_amiga_wizard_robe",
            # "context": "Short note describing intentional visual changes",
        },
    )
    ```
 
    This automatically:
-   - Exports the canary cast GLBs via `parahuman visual-cast ./data target/visual-verify/glbs`.
+   - Exports the canary cast GLBs fitted to `mixamo_walking.glb` via
+     `parahuman visual-cast ./data target/visual-verify/glbs --clip-pack ...`.
    - Renders 2×2 contact sheets (`T-pose front`, `head/shoulders close-up`,
-     `walk 3/4 front`, `walk 3/4 back`) plus side-by-side `*__compare.png`
-     sheets whenever a blessed baseline exists in `/home/agent/dev/parahuman-baselines/`.
+     `Mixamo walk 3/4 front`, `Mixamo walk 3/4 back`) plus side-by-side
+     `*__compare.png` sheets (`LEFT = blessed baseline or Studio reference`,
+     `RIGHT = Engine candidate`).
    - Fans out parallel vision-critic subagents to return structured
      `PASS` / `WARN` / `FAIL` verdicts and writes `target/visual-verify/report.{md,json}`.
 

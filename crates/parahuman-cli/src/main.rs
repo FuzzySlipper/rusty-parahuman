@@ -279,6 +279,7 @@ fn main() {
             }));
             let mut cast_path = PathBuf::from("tests/visual_cast.json");
             let mut only: Option<BTreeSet<String>> = None;
+            let mut clip_pack: Option<PathBuf> = None;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -288,6 +289,13 @@ fn main() {
                             eprintln!("--cast takes a path");
                             std::process::exit(2);
                         }));
+                    }
+                    "--clip-pack" => {
+                        i += 1;
+                        clip_pack = Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                            eprintln!("--clip-pack takes a path");
+                            std::process::exit(2);
+                        })));
                     }
                     "--only" => {
                         i += 1;
@@ -310,7 +318,13 @@ fn main() {
                 }
                 i += 1;
             }
-            visual_cast::run(&bundle_dir, &out_dir, &cast_path, only.as_ref());
+            visual_cast::run(
+                &bundle_dir,
+                &out_dir,
+                &cast_path,
+                only.as_ref(),
+                clip_pack.as_deref(),
+            );
         }
         _ => {
             usage();

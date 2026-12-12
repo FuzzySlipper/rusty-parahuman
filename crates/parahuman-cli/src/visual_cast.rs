@@ -6,7 +6,7 @@ use parahuman_core::face_compose::encode_png_rgba;
 use parahuman_core::synthetic::t_pose;
 use parahuman_core::{
     build_character_glb, fit_rest, AssembleOptions, BodySurface, CharacterGlbOptions,
-    CharacterRecipe, Lod, ParahumanBundle,
+    CharacterRecipe, Lod, ParahumanBundle, TargetJoint,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -361,7 +361,248 @@ fn attach_canary_overlay(bundle: &mut ParahumanBundle) {
         });
 }
 
-pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BTreeSet<String>>) {
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_trs(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> [f32; 16] {
+    let [x, y, z, w] = q;
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    [
+        (1.0 - (yy + zz)) * s[0],
+        (xy + wz) * s[0],
+        (xz - wy) * s[0],
+        0.0,
+        (xy - wz) * s[1],
+        (1.0 - (xx + zz)) * s[1],
+        (yz + wx) * s[1],
+        0.0,
+        (xz + wy) * s[2],
+        (yz - wx) * s[2],
+        (1.0 - (xx + yy)) * s[2],
+        0.0,
+        t[0],
+        t[1],
+        t[2],
+        1.0,
+    ]
+}
+
+fn mat3_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
+    // Columns m[col][row] -> m_rc = m[c][r]
+    let m00 = m[0][0];
+    let m11 = m[1][1];
+    let m22 = m[2][2];
+    let trace = m00 + m11 + m22;
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (
+            (m[1][2] - m[2][1]) / s,
+            (m[2][0] - m[0][2]) / s,
+            (m[0][1] - m[1][0]) / s,
+            0.25 * s,
+        )
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (
+            0.25 * s,
+            (m[1][0] + m[0][1]) / s,
+            (m[2][0] + m[0][2]) / s,
+            (m[1][2] - m[2][1]) / s,
+        )
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        (
+            (m[1][0] + m[0][1]) / s,
+            0.25 * s,
+            (m[2][1] + m[1][2]) / s,
+            (m[2][0] - m[0][2]) / s,
+        )
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        (
+            (m[2][0] + m[0][2]) / s,
+            (m[2][1] + m[1][2]) / s,
+            0.25 * s,
+            (m[0][1] - m[1][0]) / s,
+        )
+    };
+    let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-8);
+    [x / len, y / len, z / len, w / len]
+}
+
+/// Decodes model-space [`TargetJoint`] rest transforms from an animated clip
+/// pack GLB (matching `rusty-engine`'s `animation_pose::Rig::rest_joints`,
+/// absorbing any root Armature wrapper scale/rotation such as Mixamo's cm/Z-up).
+fn target_joints_from_clip_glb(path: &Path) -> Vec<TargetJoint> {
+    let raw = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("read clip pack {}: {e}", path.display());
+        std::process::exit(1);
+    });
+    if raw.len() < 20 || &raw[0..4] != b"glTF" {
+        eprintln!("clip pack {} is not a GLB", path.display());
+        std::process::exit(1);
+    }
+    let jlen = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+    let doc: Value = serde_json::from_slice(&raw[20..20 + jlen]).unwrap_or_else(|e| {
+        eprintln!("parse clip pack JSON {}: {e}", path.display());
+        std::process::exit(1);
+    });
+    let nodes = doc["nodes"].as_array().expect("GLB nodes");
+    let n = nodes.len();
+    let mut local =
+        vec![[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(m) = node.get("matrix").and_then(|v| v.as_array()) {
+            if m.len() == 16 {
+                for (k, val) in m.iter().enumerate() {
+                    local[i][k] = val.as_f64().unwrap_or(0.0) as f32;
+                }
+            }
+        } else {
+            let t = node
+                .get("translation")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                        a[2].as_f64().unwrap_or(0.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let r = node
+                .get("rotation")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                        a[2].as_f64().unwrap_or(0.0) as f32,
+                        a[3].as_f64().unwrap_or(1.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let s = node
+                .get("scale")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(1.0) as f32,
+                        a[1].as_f64().unwrap_or(1.0) as f32,
+                        a[2].as_f64().unwrap_or(1.0) as f32,
+                    ]
+                })
+                .unwrap_or([1.0, 1.0, 1.0]);
+            local[i] = mat4_trs(t, r, s);
+        }
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for ch in children {
+                if let Some(ci) = ch.as_u64() {
+                    if (ci as usize) < n {
+                        parent[ci as usize] = Some(i);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut world: Vec<Option<[f32; 16]>> = vec![None; n];
+    fn compute_world(
+        i: usize,
+        parent: &[Option<usize>],
+        local: &[[f32; 16]],
+        world: &mut [Option<[f32; 16]>],
+    ) -> [f32; 16] {
+        if let Some(m) = world[i] {
+            return m;
+        }
+        let m = match parent[i] {
+            Some(p) => {
+                let pm = compute_world(p, parent, local, world);
+                mat4_mul(&pm, &local[i])
+            }
+            None => local[i],
+        };
+        world[i] = Some(m);
+        m
+    }
+    for i in 0..n {
+        compute_world(i, &parent, &local, &mut world);
+    }
+
+    let mut skin_joints: BTreeSet<usize> = BTreeSet::new();
+    if let Some(skins) = doc.get("skins").and_then(|v| v.as_array()) {
+        for skin in skins {
+            if let Some(js) = skin.get("joints").and_then(|v| v.as_array()) {
+                for j in js {
+                    if let Some(ji) = j.as_u64() {
+                        skin_joints.insert(ji as usize);
+                    }
+                }
+            }
+        }
+    }
+    if skin_joints.is_empty() {
+        for i in 0..n {
+            skin_joints.insert(i);
+        }
+    }
+
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for ji in skin_joints {
+        let Some(name) = nodes[ji].get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !seen_names.insert(name.to_owned()) {
+            continue;
+        }
+        let m = world[ji].unwrap();
+        let translation = [m[12], m[13], m[14]];
+        let col = |c: usize| -> [f32; 3] {
+            let v = [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-8);
+            [v[0] / len, v[1] / len, v[2] / len]
+        };
+        let mut rmat = [col(0), col(1), col(2)];
+        // Handle negative determinant (reflection) cleanly.
+        let det = rmat[0][0] * (rmat[1][1] * rmat[2][2] - rmat[1][2] * rmat[2][1])
+            - rmat[1][0] * (rmat[0][1] * rmat[2][2] - rmat[0][2] * rmat[2][1])
+            + rmat[2][0] * (rmat[0][1] * rmat[1][2] - rmat[0][2] * rmat[1][1]);
+        if det < 0.0 {
+            rmat[0] = [-rmat[0][0], -rmat[0][1], -rmat[0][2]];
+        }
+        let rotation = mat3_to_quat(rmat);
+        out.push(TargetJoint {
+            name: name.to_owned(),
+            translation,
+            rotation,
+        });
+    }
+    out
+}
+
+pub fn run(
+    bundle_dir: &Path,
+    out_dir: &Path,
+    cast_path: &Path,
+    only: Option<&BTreeSet<String>>,
+    clip_pack: Option<&Path>,
+) {
     let t0 = Instant::now();
     let cast_raw = std::fs::read_to_string(cast_path).unwrap_or_else(|e| {
         eprintln!("read cast {}: {e}", cast_path.display());
@@ -386,7 +627,18 @@ pub fn run(bundle_dir: &Path, out_dir: &Path, cast_path: &Path, only: Option<&BT
     });
 
     let cast_dir = cast_path.parent().unwrap_or_else(|| Path::new("."));
-    let target = t_pose();
+    let target = match clip_pack {
+        Some(cp) => {
+            let js = target_joints_from_clip_glb(cp);
+            println!(
+                "visual-cast: fitted target rig from {} ({} joints)",
+                cp.display(),
+                js.len()
+            );
+            js
+        }
+        None => t_pose(),
+    };
     let mut exported = 0usize;
     for entry in &cast.characters {
         if let Some(filter) = only {
