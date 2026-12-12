@@ -286,11 +286,14 @@ pub fn fit_garments(
                 .iter()
                 .map(|w| [w[0], w[1], w[2], w[3]])
                 .collect();
-            // Rigid cloaks must never skin to arm/shoulder/leg joints: lifting
-            // arms from A-pose to T-pose (or swinging them in walk clips)
-            // otherwise drags the cloak sides outward like wings. Keep only
-            // spine/torso joints (`Hips`, `Spine`, `Spine1`, `Spine2`, `Neck`).
-            if slot == "cloak" {
+            // Sleeveless rigid cloaks (`cloak`, `cloak:short`, `cloak:tabard`,
+            // `cloak:waistcoat`, `cloak:apron`) must never skin to arm/shoulder/leg
+            // joints: lifting arms from A-pose to T-pose (or swinging them in walk
+            // clips) otherwise drags the sides outward like wings. Sleeved coats
+            // (`cloak:coat`, `garment == "coat"`) keep their packed rolled-up arm
+            // and upper-leg weights so sleeves follow the arms and coat tails track
+            // the thighs.
+            if slot == "cloak" && template.garment != "coat" {
                 restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
             }
             out.rigid.push(FittedGarment {
@@ -481,11 +484,14 @@ fn resolve_slot_garment<'a>(
 
     let param_val = recipe.param_str(param_key, "none").trim();
     let mut garment_kind = if let Some(entry) = tex_entry {
-        entry.garment.as_str()
+        match (slot, entry.garment.as_str()) {
+            ("cloak", "coat" | "waistcoat" | "apron") => "cloak",
+            (_, g) => g,
+        }
     } else if !param_val.is_empty() && param_val != "none" {
         match (slot, param_val) {
             ("armor", "plate") => "cuirass",
-            ("cloak", "long" | "short" | "tabard") => "cloak",
+            ("cloak", "long" | "short" | "tabard" | "coat" | "waistcoat" | "apron") => "cloak",
             ("bottom", "jeans") => "trousers",
             _ => param_val,
         }
@@ -514,6 +520,8 @@ fn resolve_slot_garment<'a>(
                     "v-neck"
                 } else if entry.tags.iter().any(|t| t == "mandarin") {
                     "mandarin"
+                } else if entry.tags.iter().any(|t| t == "folded") {
+                    "folded"
                 } else {
                     "crew"
                 }
@@ -524,7 +532,15 @@ fn resolve_slot_garment<'a>(
         "cloak" => match param_val {
             "short" => "short",
             "tabard" => "tabard",
-            _ => "long",
+            "coat" => "coat",
+            "waistcoat" => "waistcoat",
+            "apron" => "apron",
+            _ => match tex_entry.map(|e| e.garment.as_str()) {
+                Some("coat") => "coat",
+                Some("waistcoat") => "waistcoat",
+                Some("apron") => "apron",
+                _ => "long",
+            },
         },
         _ => "default",
     };

@@ -10,7 +10,7 @@ use parahuman_core::synthetic::{bundle_files, t_pose};
 use parahuman_core::wardrobe::{fit_wardrobe, BodyRest};
 use parahuman_core::{
     fit_rest, skin_texture_key, write_body_glb, AssembleOptions, BodySurface, CharacterRecipe, Lod,
-    NpcArchetype, ParahumanBundle, Side, WardrobePiece, EXPRESSION_NAMES,
+    NpcArchetype, ParahumanBundle, Side, WardrobeFitSpec, WardrobePiece, EXPRESSION_NAMES,
 };
 
 fn load() -> ParahumanBundle {
@@ -435,6 +435,7 @@ fn wardrobe_glb_reader_applies_node_world_transforms_and_u8_indices() {
         mirror: false,
         tris: 1,
         fit: None,
+        attach: None,
     };
     let piece = WardrobePiece::read(&entry, &glb).unwrap();
     assert_eq!(piece.indices, vec![0, 1, 2]);
@@ -469,6 +470,8 @@ fn belt_fitting_measures_actual_waist_band() {
         slot: "belt".to_owned(),
         id: "simple".to_owned(),
         fit: Default::default(),
+        mirror: false,
+        attach: None,
         positions: vec![
             [-0.5, -0.1, -0.5],
             [0.5, -0.1, -0.5],
@@ -945,6 +948,8 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
             scale_mult: Some([1.04, 1.08, 1.06]),
             ..Default::default()
         },
+        mirror: false,
+        attach: None,
         positions: belt_pos,
         uvs: belt_uv,
         indices: vec![0, 1, 2],
@@ -1273,4 +1278,792 @@ fn cloak_clears_armor_envelope_and_restricts_rigid_weights_to_torso() {
         max_ratio < 1.55,
         "cloak clearance stretched an edge by {max_ratio:.3}x across the armor boundary"
     );
+}
+
+fn minimal_unit_box_glb(base_color: [f32; 4]) -> Vec<u8> {
+    let positions: [[f32; 3]; 8] = [
+        [-0.5, -0.5, -0.5],
+        [0.5, -0.5, -0.5],
+        [0.5, 0.5, -0.5],
+        [-0.5, 0.5, -0.5],
+        [-0.5, -0.5, 0.5],
+        [0.5, -0.5, 0.5],
+        [0.5, 0.5, 0.5],
+        [-0.5, 0.5, 0.5],
+    ];
+    let uvs: [[f32; 2]; 8] = [[0.0, 0.0]; 8];
+    let indices: [u16; 12] = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
+
+    let mut bin = Vec::new();
+    for p in &positions {
+        for c in p {
+            bin.extend(c.to_le_bytes());
+        }
+    }
+    let uv_off = bin.len();
+    for u in &uvs {
+        for c in u {
+            bin.extend(c.to_le_bytes());
+        }
+    }
+    let idx_off = bin.len();
+    for i in &indices {
+        bin.extend(i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let doc = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }],
+        "materials": [{
+            "name": "mat",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": base_color,
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.8
+            }
+        }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                "indices": 2,
+                "material": 0
+            }]
+        }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": uv_off },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": idx_off - uv_off },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": indices.len() * 2 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC2" },
+            { "bufferView": 2, "componentType": 5123, "count": 12, "type": "SCALAR" }
+        ],
+        "buffers": [{ "byteLength": bin.len() }]
+    });
+    let mut text = serde_json::to_vec(&doc).unwrap();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let total = 12 + 8 + text.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend(b"glTF");
+    glb.extend(2u32.to_le_bytes());
+    glb.extend((total as u32).to_le_bytes());
+    glb.extend((text.len() as u32).to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(text);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(bin);
+    glb
+}
+
+fn minimal_rgba_png(rgba: [u8; 4]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut enc = png::Encoder::new(&mut buf, 2, 2);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    let mut px = Vec::with_capacity(16);
+    for _ in 0..4 {
+        px.extend_from_slice(&rgba);
+    }
+    w.write_image_data(&px).unwrap();
+    drop(w);
+    buf
+}
+
+#[test]
+fn overlay_extends_and_overrides_wardrobe_garments_and_faces() {
+    use parahuman_core::HairPolicy;
+    use std::collections::BTreeMap;
+
+    let mut bundle = load();
+    let base_piece_count = bundle.wardrobe_pieces.len();
+    let base_helmet_id = bundle.wardrobe.by_slot("helmet")[0].id.clone();
+
+    let mut ov_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    ov_files.insert(
+        "manifest.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-overlay/1",
+            "wardrobeIndex": "wardrobe/index.json",
+            "garmentsIndex": "garments/index.json",
+            "facesIndex": "faces/index.json"
+        }))
+        .unwrap(),
+    );
+    ov_files.insert(
+        "wardrobe/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-wardrobe-index/1",
+            "pieces": [
+                {
+                    "id": base_helmet_id,
+                    "slot": "helmet",
+                    "label": "Overridden Circlet",
+                    "file": "helmet/circlet.glb",
+                    "meta": "helmet/circlet.json",
+                    "mirror": false,
+                    "tris": 4
+                },
+                {
+                    "id": "frontier-holster",
+                    "slot": "holster",
+                    "label": "Frontier Holster",
+                    "file": "holster/frontier-holster.glb",
+                    "meta": "holster/frontier-holster.json",
+                    "mirror": false,
+                    "tris": 4
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    ov_files.insert(
+        "wardrobe/helmet/circlet.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "attach": { "hairPolicy": "keep" }
+        }))
+        .unwrap(),
+    );
+    ov_files.insert(
+        "wardrobe/helmet/circlet.glb".to_owned(),
+        minimal_unit_box_glb([0.9, 0.7, 0.1, 1.0]),
+    );
+    ov_files.insert(
+        "wardrobe/holster/frontier-holster.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "attach": {
+                "mode": "bone-box",
+                "bone": "hips",
+                "boxMinM": [-0.24, -0.22, -0.08],
+                "boxMaxM": [-0.12, -0.02, 0.08]
+            }
+        }))
+        .unwrap(),
+    );
+    ov_files.insert(
+        "wardrobe/holster/frontier-holster.glb".to_owned(),
+        minimal_unit_box_glb([0.35, 0.2, 0.1, 1.0]),
+    );
+    ov_files.insert(
+        "garments/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-garments-index/1",
+            "textures": [
+                {
+                    "id": "1840s-frock-coat",
+                    "garment": "coat",
+                    "slot": "cloak",
+                    "label": "1840s Frock Coat",
+                    "file": "coat/1840s-frock-coat.png"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let coat_png = minimal_rgba_png([40, 50, 65, 255]);
+    ov_files.insert(
+        "garments/coat/1840s-frock-coat.png".to_owned(),
+        coat_png.clone(),
+    );
+    ov_files.insert(
+        "faces/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-faces-index/1",
+            "layers": [
+                {
+                    "id": "scar-frontier",
+                    "slot": "complexion",
+                    "label": "Frontier Complexion",
+                    "file": "complexion/scar-frontier.png",
+                    "blendMode": "normal"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    ov_files.insert(
+        "faces/complexion/scar-frontier.png".to_owned(),
+        minimal_rgba_png([200, 150, 120, 255]),
+    );
+
+    bundle
+        .extend_with_overlay(|rel| ov_files.get(rel).cloned())
+        .expect("merge first overlay");
+
+    // Existing helmet was replaced in-place; new custom holster was appended.
+    assert_eq!(bundle.wardrobe_pieces.len(), base_piece_count + 1);
+    assert_eq!(bundle.wardrobe.pieces.len(), bundle.wardrobe_pieces.len());
+    let helmet_idx = bundle
+        .wardrobe
+        .pieces
+        .iter()
+        .position(|p| p.slot == "helmet" && p.id == base_helmet_id)
+        .unwrap();
+    assert_eq!(
+        bundle.wardrobe_pieces[helmet_idx]
+            .attach
+            .as_ref()
+            .and_then(|a| a.hair_policy),
+        Some(HairPolicy::Keep)
+    );
+    assert!(
+        (bundle.wardrobe_pieces[helmet_idx].material.base_color[0] - 0.9).abs() < 1e-4,
+        "overlay should replace existing piece GLB"
+    );
+    assert!(bundle
+        .wardrobe
+        .find("holster", "frontier-holster")
+        .is_some());
+    assert_eq!(
+        bundle.garment_texture_bytes("coat/1840s-frock-coat.png"),
+        Some(coat_png.as_slice())
+    );
+    assert!(bundle.faces.find("complexion", "scar-frontier").is_some());
+
+    // Prime face layer cache, then apply a second overlay overriding the same face PNG.
+    let mut recipe = CharacterRecipe::default();
+    recipe.face_layers.complexion = "scar-frontier".to_owned();
+    let tex1 = bundle.compose_skin(&recipe, 16).unwrap();
+
+    let mut ov2: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // Minimal manifest omitting `facesIndex` must still fall back to `faces/index.json`.
+    ov2.insert(
+        "manifest.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-overlay/1"
+        }))
+        .unwrap(),
+    );
+    ov2.insert(
+        "faces/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-faces-index/1",
+            "layers": [
+                {
+                    "id": "scar-frontier",
+                    "slot": "complexion",
+                    "label": "Later Overlay Complexion",
+                    "file": "complexion/scar-frontier.png",
+                    "blendMode": "normal"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    ov2.insert(
+        "faces/complexion/scar-frontier.png".to_owned(),
+        minimal_rgba_png([50, 180, 90, 255]),
+    );
+    bundle
+        .extend_with_overlay(|rel| ov2.get(rel).cloned())
+        .expect("merge second overlay");
+    let tex2 = bundle.compose_skin(&recipe, 16).unwrap();
+    assert_ne!(
+        tex1.rgba, tex2.rgba,
+        "later overlay overriding face PNG must invalidate decoded cache"
+    );
+}
+
+#[test]
+fn skull_measured_hair_stays_seated_across_small_and_large_heads() {
+    use parahuman_core::wardrobe::{fit_wardrobe, measure_skull_bounds, BodyRest, PieceMaterial};
+
+    let build_skull_skin = |head_y: f32, r_x: f32, r_y: f32, r_z: f32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for lat in 0..=16 {
+            let phi = -std::f32::consts::FRAC_PI_2 + (lat as f32 / 16.0) * std::f32::consts::PI;
+            let (sp, cp) = phi.sin_cos();
+            for lon in 0..24 {
+                let theta = (lon as f32 / 24.0) * std::f32::consts::TAU;
+                let (st, ct) = theta.sin_cos();
+                pts.push(r_x * cp * ct);
+                pts.push(head_y + r_y * sp);
+                pts.push(r_z * cp * st);
+            }
+        }
+        pts
+    };
+
+    let hair_piece = WardrobePiece {
+        slot: "hair".to_owned(),
+        id: "wig".to_owned(),
+        fit: WardrobeFitSpec {
+            scale_mult: Some([1.0, 1.0, 1.0]),
+            ..Default::default()
+        },
+        mirror: false,
+        attach: None,
+        positions: vec![
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+        ],
+        uvs: vec![[0.0, 0.0]; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: PieceMaterial {
+            base_color: [0.3, 0.2, 0.1, 1.0],
+            metallic: 0.0,
+            roughness: 0.8,
+            double_sided: false,
+            texture: None,
+        },
+    };
+    let joint_ids = vec!["mixamorig:Hips".to_owned(), "mixamorig:Head".to_owned()];
+
+    // Small head (low proportions / 0.86x head) vs large head (1.14x head)
+    for (label, head_y, rx, ry, rz) in [
+        ("small", 1.50f32, 0.072f32, 0.095f32, 0.082f32),
+        ("large", 1.56f32, 0.098f32, 0.130f32, 0.112f32),
+    ] {
+        let skin = build_skull_skin(head_y, rx, ry, rz);
+        let joint_rest = vec![[0.0, 0.92, 0.0], [0.0, head_y - 0.05, 0.0]];
+        let body = BodyRest {
+            skin: &skin,
+            joint_ids: &joint_ids,
+            joint_rest: &joint_rest,
+            height: 1.68,
+            landmarks: None,
+            beard_color_hex: None,
+            build_expressions: false,
+            waist_surface: None,
+        };
+        let sk = measure_skull_bounds(&body, joint_rest[1], 1.0);
+        let worn = fit_wardrobe(&body, std::slice::from_ref(&hair_piece), &[0]);
+        assert_eq!(worn.parts.len(), 1);
+        let hair_max_y = worn.parts[0]
+            .positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let delta = hair_max_y - sk.crown_y;
+        assert!(
+            (-0.008..=0.014).contains(&delta),
+            "{label} head: hair top ({hair_max_y:.4}) drifted {delta:+.4} m from crown_y ({:.4})",
+            sk.crown_y
+        );
+    }
+}
+
+#[test]
+fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
+    use parahuman_core::catalogs::{HairPolicy, WardrobeAttachSpec};
+    use parahuman_core::wardrobe::{fit_wardrobe, measure_skull_bounds, BodyRest, PieceMaterial};
+
+    let mut skin = Vec::new();
+    for lat in 0..=16 {
+        let phi = -std::f32::consts::FRAC_PI_2 + (lat as f32 / 16.0) * std::f32::consts::PI;
+        let (sp, cp) = phi.sin_cos();
+        for lon in 0..24 {
+            let theta = (lon as f32 / 24.0) * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            skin.extend([0.085 * cp * ct, 1.56 + 0.113 * sp, 0.095 * cp * st]);
+        }
+    }
+    let joint_ids = vec!["mixamorig:Hips".to_owned(), "mixamorig:Head".to_owned()];
+    let joint_rest = vec![[0.0, 0.92, 0.0], [0.0, 1.48, 0.0]];
+    let body = BodyRest {
+        skin: &skin,
+        joint_ids: &joint_ids,
+        joint_rest: &joint_rest,
+        height: 1.68,
+        landmarks: None,
+        beard_color_hex: None,
+        build_expressions: false,
+        waist_surface: None,
+    };
+
+    // Hair spanning ear/neck (-0.5) up to crown (+0.5)
+    let mut hair_pos = Vec::new();
+    let mut hair_idx = Vec::new();
+    for row in 0..=8 {
+        let y = -0.5 + (row as f32 / 8.0);
+        for s in 0..8 {
+            let a = (s as f32 / 8.0) * std::f32::consts::TAU;
+            hair_pos.push([0.5 * a.cos(), y, 0.5 * a.sin()]);
+        }
+    }
+    for row in 0..8u32 {
+        for s in 0..8u32 {
+            let a = row * 8 + s;
+            let b = row * 8 + (s + 1) % 8;
+            let c = (row + 1) * 8 + s;
+            hair_idx.extend([a, b, c]);
+        }
+    }
+    let mat = PieceMaterial {
+        base_color: [0.4, 0.25, 0.15, 1.0],
+        metallic: 0.0,
+        roughness: 0.8,
+        double_sided: false,
+        texture: None,
+    };
+    let hair_piece = WardrobePiece {
+        slot: "hair".to_owned(),
+        id: "bob".to_owned(),
+        fit: WardrobeFitSpec {
+            scale_mult: Some([1.0, 1.0, 1.0]),
+            ..Default::default()
+        },
+        mirror: false,
+        attach: None,
+        positions: hair_pos.clone(),
+        uvs: vec![[0.0, 0.0]; hair_pos.len()],
+        indices: hair_idx.clone(),
+        material: mat.clone(),
+    };
+    let hat_piece = WardrobePiece {
+        slot: "hat".to_owned(),
+        id: "slouch-felt".to_owned(),
+        fit: Default::default(),
+        mirror: false,
+        attach: None, // Uses built-in `hat` preset (`hair_policy: TuckCrown`)
+        positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat.clone(),
+    };
+    let helmet_keep = WardrobePiece {
+        slot: "helmet".to_owned(),
+        id: "open-circlet".to_owned(),
+        fit: Default::default(),
+        mirror: false,
+        attach: Some(WardrobeAttachSpec {
+            hair_policy: Some(HairPolicy::Keep),
+            ..Default::default()
+        }),
+        positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat,
+    };
+
+    let pieces = [hair_piece, hat_piece, helmet_keep];
+    let bare = fit_wardrobe(&body, &pieces, &[0]);
+    let with_hat = fit_wardrobe(&body, &pieces, &[0, 1]);
+    assert_eq!(
+        with_hat.parts.len(),
+        2,
+        "hat with tuck-crown must keep hair"
+    );
+
+    let sk = measure_skull_bounds(&body, joint_rest[1], 1.0);
+    let y_start = sk.skull_origin[1] + 0.095 * sk.skull_scale;
+    let bare_pos = bare.parts[0].positions.as_chunks::<3>().0;
+    let tuck_pos = with_hat.parts[0].positions.as_chunks::<3>().0;
+    let mut checked_below = 0usize;
+    let mut checked_above = 0usize;
+    for (p0, p1) in bare_pos.iter().zip(tuck_pos.iter()) {
+        if p0[1] <= y_start {
+            assert_eq!(
+                p0, p1,
+                "ear/neck vertex below y_start must remain untouched"
+            );
+            checked_below += 1;
+        } else if p0[1] > y_start + 0.05 * sk.skull_scale {
+            let r0 = (p0[0] - sk.skull_origin[0]).hypot(p0[2] - sk.skull_origin[2]);
+            let r1 = (p1[0] - sk.skull_origin[0]).hypot(p1[2] - sk.skull_origin[2]);
+            assert!(
+                r1 < r0 * 0.85,
+                "crown vertex should tuck radially inward (r0={r0:.4}, r1={r1:.4})"
+            );
+            assert!(p1[1] < p0[1], "crown vertex should drop slightly in Y");
+            checked_above += 1;
+        }
+    }
+    assert!(checked_below > 0 && checked_above > 0);
+
+    // Helmet explicitly overriding hairPolicy="keep" leaves hair intact and unmodified.
+    let with_circlet = fit_wardrobe(&body, &pieces, &[0, 2]);
+    assert_eq!(with_circlet.parts.len(), 2);
+    assert_eq!(with_circlet.parts[0].positions, bare.parts[0].positions);
+}
+
+#[test]
+fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
+    use parahuman_core::catalogs::WardrobeAttachSpec;
+    use parahuman_core::wardrobe::{fit_wardrobe, BodyRest, PieceMaterial};
+
+    let bundle = load();
+    let assembled = bundle
+        .assemble(&CharacterRecipe::default(), AssembleOptions::default())
+        .unwrap();
+    let height = assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1];
+    let body = BodyRest {
+        skin: &assembled.body.positions,
+        joint_ids: &assembled.skinning.joint_ids,
+        joint_rest: &assembled.skinning.joint_rest_positions,
+        height,
+        landmarks: Some(&assembled.landmarks),
+        beard_color_hex: None,
+        build_expressions: false,
+        waist_surface: None,
+    };
+
+    let mat = PieceMaterial {
+        base_color: [0.35, 0.22, 0.12, 1.0],
+        metallic: 0.0,
+        roughness: 0.8,
+        double_sided: false,
+        texture: None,
+    };
+    let holster = WardrobePiece {
+        slot: "holster".to_owned(),
+        id: "frontier-holster".to_owned(),
+        fit: Default::default(),
+        mirror: false,
+        attach: Some(WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("hips".to_owned()),
+            box_min_m: Some([-0.24, -0.22, -0.08]),
+            box_max_m: Some([-0.12, -0.02, 0.08]),
+            hides_slots: vec!["satchel".to_owned()],
+            ..Default::default()
+        }),
+        positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat.clone(),
+    };
+    let satchel = WardrobePiece {
+        slot: "satchel".to_owned(),
+        id: "canvas-satchel".to_owned(),
+        fit: Default::default(),
+        mirror: false,
+        attach: None, // Uses built-in `satchel` preset
+        positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat.clone(),
+    };
+    let armbands = WardrobePiece {
+        slot: "armband".to_owned(),
+        id: "brass-band".to_owned(),
+        fit: Default::default(),
+        mirror: true,
+        attach: Some(WardrobeAttachSpec {
+            bone: Some("upperarm.L".to_owned()),
+            box_min_m: Some([-0.06, -0.05, -0.06]),
+            box_max_m: Some([0.06, 0.05, 0.06]),
+            ..Default::default()
+        }),
+        positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
+        uvs: vec![[0.0, 0.0]; 3],
+        indices: vec![0, 1, 2],
+        material: mat,
+    };
+
+    let pieces = [holster, satchel, armbands];
+    let worn = fit_wardrobe(&body, &pieces, &[0, 1, 2]);
+    // holster hides satchel, armbands mirrors into Left + Right -> 3 parts total.
+    assert_eq!(worn.parts.len(), 3);
+    assert!(worn.parts.iter().all(|p| pieces[p.piece].slot != "satchel"));
+
+    let hips_j = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:Hips")
+        .unwrap() as u16;
+    let larm_j = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:LeftArm")
+        .unwrap() as u16;
+    let rarm_j = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:RightArm")
+        .unwrap() as u16;
+
+    let holster_part = &worn.parts[0];
+    assert!(holster_part.positions.iter().all(|v| v.is_finite()));
+    assert!(holster_part.joints_4.iter().all(|j| j[0] == hips_j));
+    assert!(holster_part
+        .weights_4
+        .iter()
+        .all(|w| (w[0] - 1.0).abs() < 1e-5));
+
+    assert_eq!(worn.parts[1].side, Some(Side::Left));
+    assert!(worn.parts[1].joints_4.iter().all(|j| j[0] == larm_j));
+    assert_eq!(worn.parts[2].side, Some(Side::Right));
+    assert!(worn.parts[2].joints_4.iter().all(|j| j[0] == rarm_j));
+}
+
+#[test]
+fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack};
+    use parahuman_core::catalogs::{GarmentTextureEntry, GarmentsIndex};
+    use parahuman_core::garments::{fit_garments, tuck_garment_waist_under_belt};
+    use parahuman_core::wardrobe::BeltFitInfo;
+    use std::collections::BTreeMap;
+
+    let bundle = load();
+    let assembled = bundle
+        .assemble(&CharacterRecipe::default(), AssembleOptions::default())
+        .unwrap();
+    let larm_j = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:LeftArm")
+        .unwrap() as u8;
+    let spine2_j = assembled
+        .skinning
+        .joint_ids
+        .iter()
+        .position(|id| id == "mixamorig:Spine2")
+        .unwrap() as u8;
+
+    let make_lod = |joint: u8| GarmentLodMesh {
+        verts: 3,
+        triangles: 1,
+        outer_verts: 3,
+        tri: vec![0, 1, 2],
+        uv: vec![0.0, 0.0, 1.0, 0.0, 0.5, 1.0],
+        src_v: vec![0; 12],
+        src_w: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        offset: vec![0.0, 0.95, 0.14, 0.12, 0.95, 0.14, 0.06, 1.15, 0.14],
+        joints: vec![joint, 0, 0, 0, joint, 0, 0, 0, spine2_j, 0, 0, 0],
+        weights: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        flags: vec![0; 3],
+        pin_weights: None,
+        pin_joints: None,
+    };
+    let make_tpl = |id: &str, garment: &str, slot: &str, variant: &str, j: u8| GarmentTemplate {
+        id: id.to_owned(),
+        garment: garment.to_owned(),
+        slot: slot.to_owned(),
+        variant: variant.to_owned(),
+        skin_clearance: false,
+        solidified: false,
+        soft_capable: false,
+        low: make_lod(j),
+        medium: make_lod(j),
+    };
+
+    let mut map = BTreeMap::new();
+    for (id, g, s, v, j) in [
+        ("tunic:folded", "tunic", "top", "folded", spine2_j),
+        ("shirt:folded", "shirt", "top", "folded", spine2_j),
+        ("cloak:coat", "coat", "cloak", "coat", larm_j),
+        ("cloak:waistcoat", "waistcoat", "cloak", "waistcoat", larm_j),
+        ("cloak:apron", "apron", "cloak", "apron", larm_j),
+    ] {
+        map.insert(id.to_owned(), make_tpl(id, g, s, v, j));
+    }
+    let pack = GarmentsPack {
+        bind_k: 4,
+        garments: map,
+    };
+    let catalog = GarmentsIndex {
+        schema: "parahuman-garments-index/1".to_owned(),
+        textures: vec![GarmentTextureEntry {
+            id: "frock-coat-wool".to_owned(),
+            garment: "coat".to_owned(),
+            slot: "cloak".to_owned(),
+            label: None,
+            file: "coat/frock.png".to_owned(),
+            pixelated: false,
+            tags: vec![],
+        }],
+    };
+
+    for (top, cloak_style, expect_top_id, expect_cloak_id, keeps_arm) in [
+        ("shirt", "coat", "shirt:folded", "cloak:coat", true),
+        (
+            "tunic",
+            "waistcoat",
+            "tunic:folded",
+            "cloak:waistcoat",
+            false,
+        ),
+        ("shirt", "apron", "shirt:folded", "cloak:apron", false),
+    ] {
+        let mut r = CharacterRecipe::default();
+        r.params.insert("outfit.top".to_owned(), top.into());
+        r.params
+            .insert("outfit.neckline".to_owned(), "folded".into());
+        r.params
+            .insert("outfit.cloak".to_owned(), cloak_style.into());
+        let mut fitted = fit_garments(
+            &pack,
+            &catalog,
+            &bundle.mesh,
+            &assembled.body.positions,
+            &assembled.skinning,
+            &r,
+            Lod::Medium,
+            &[],
+        );
+        assert!(fitted.rigid.iter().any(|g| g.id == expect_top_id));
+        let cloak = fitted
+            .rigid
+            .iter()
+            .find(|g| g.id == expect_cloak_id)
+            .expect("cloak resolved");
+        let has_arm = cloak.joints_4.iter().any(|js| js[0] == u16::from(larm_j));
+        assert_eq!(
+            has_arm, keeps_arm,
+            "{expect_cloak_id} arm skinning mismatch"
+        );
+
+        // Belt waist cinch must leave cloak:coat untouched.
+        if cloak_style == "coat" {
+            let before = cloak.positions.clone();
+            tuck_garment_waist_under_belt(
+                &mut fitted,
+                &BeltFitInfo {
+                    center_x: 0.0,
+                    center_z: 0.0,
+                    y_min: 0.90,
+                    y_max: 1.00,
+                    inner_rx: 0.10,
+                    inner_rz: 0.08,
+                },
+                1.68,
+            );
+            let after = fitted
+                .rigid
+                .iter()
+                .find(|g| g.id == "cloak:coat")
+                .unwrap()
+                .positions
+                .clone();
+            assert_eq!(
+                before, after,
+                "tuck_garment_waist_under_belt must skip cloak:coat"
+            );
+        }
+    }
+
+    // Texture-only cloak recipe with garment="coat" also resolves cloak:coat.
+    let mut tex_only = CharacterRecipe::default();
+    tex_only
+        .garment_textures
+        .insert("cloak".to_owned(), "frock-coat-wool".to_owned());
+    let fitted = fit_garments(
+        &pack,
+        &catalog,
+        &bundle.mesh,
+        &assembled.body.positions,
+        &assembled.skinning,
+        &tex_only,
+        Lod::Medium,
+        &[],
+    );
+    assert!(fitted.rigid.iter().any(|g| g.id == "cloak:coat"));
 }

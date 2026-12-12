@@ -13,6 +13,7 @@ use crate::error::Result;
 pub struct FaceLayerEntry {
     pub id: String,
     pub slot: String,
+    #[serde(default)]
     pub label: String,
     pub file: String,
     #[serde(rename = "blendMode")]
@@ -95,6 +96,107 @@ impl GarmentsIndex {
     }
 }
 
+/// How headwear interacts with an equipped `hair` piece.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::HairPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HairPolicy {
+    Hide,
+    Keep,
+    TuckCrown,
+}
+
+/// Declarative bone-box attachment & cross-slot interaction metadata for open
+/// wardrobe slots (built-in frontier slots and product-defined custom slots).
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::WardrobeAttachSpec`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeAttachSpec {
+    /// Fitting mode (`"bone-box"` default for generic slots).
+    pub mode: Option<String>,
+    /// Logical bone (`"head"`, `"neck"`, `"spine"`, `"chest"`, `"hips"`,
+    /// `"shoulder.L"`, etc.) or exact Mixamo joint name.
+    pub bone: Option<String>,
+    /// Target box minimum in metres at 1.68 m height relative to the anchor joint
+    /// (or relative to `skull_origin` scaled by `skull_scale` when anchored to `head`).
+    pub box_min_m: Option<[f32; 3]>,
+    /// Target box maximum in metres at 1.68 m height relative to the anchor joint.
+    pub box_max_m: Option<[f32; 3]>,
+    /// Other wardrobe slots suppressed when this piece is equipped (e.g. `["hair"]`).
+    #[serde(default)]
+    pub hides_slots: Vec<String>,
+    /// Procedural mesh names suppressed in Asset Studio (preserved for metadata parity).
+    #[serde(default)]
+    pub hide_procedural: Vec<String>,
+    /// Headwear interaction with the `hair` slot (`"hide"`, `"keep"`, `"tuck-crown"`).
+    pub hair_policy: Option<HairPolicy>,
+    /// Height above `skull_origin.y` (metres at reference skull scale) where
+    /// `"tuck-crown"` compression begins (default `0.095`).
+    pub tuck_crown_y_m: Option<f32>,
+    /// Radial compression factor for `"tuck-crown"` (default `0.78`, clamped `0.55..=0.98`).
+    pub tuck_crown_scale: Option<f32>,
+}
+
+/// Built-in default attachment presets for standard open slots, matching
+/// Asset Studio `packages/editors/src/parahuman-wardrobe.ts::DEFAULT_SLOT_ATTACH_PRESETS`.
+pub fn default_slot_attach_preset(slot: &str) -> Option<WardrobeAttachSpec> {
+    let spec = match slot {
+        "hat" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("head".to_owned()),
+            box_min_m: Some([-0.145, 0.075, -0.155]),
+            box_max_m: Some([0.145, 0.245, 0.155]),
+            hair_policy: Some(HairPolicy::TuckCrown),
+            tuck_crown_y_m: Some(0.095),
+            tuck_crown_scale: Some(0.78),
+            ..Default::default()
+        },
+        "helmet" => WardrobeAttachSpec {
+            hair_policy: Some(HairPolicy::Hide),
+            ..Default::default()
+        },
+        "neck" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("neck".to_owned()),
+            box_min_m: Some([-0.110, -0.095, -0.095]),
+            box_max_m: Some([0.110, 0.045, 0.115]),
+            ..Default::default()
+        },
+        "pack" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("chest".to_owned()),
+            box_min_m: Some([-0.160, -0.220, -0.260]),
+            box_max_m: Some([0.160, 0.140, -0.070]),
+            ..Default::default()
+        },
+        "satchel" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("hips".to_owned()),
+            box_min_m: Some([0.110, -0.180, -0.110]),
+            box_max_m: Some([0.270, 0.040, 0.110]),
+            ..Default::default()
+        },
+        "bandolier" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("chest".to_owned()),
+            box_min_m: Some([-0.180, -0.220, -0.150]),
+            box_max_m: Some([0.180, 0.180, 0.160]),
+            ..Default::default()
+        },
+        "eyewear" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("head".to_owned()),
+            box_min_m: Some([-0.078, 0.018, 0.045]),
+            box_max_m: Some([0.078, 0.068, 0.125]),
+            ..Default::default()
+        },
+        _ => return None,
+    };
+    Some(spec)
+}
+
 /// How a wardrobe piece is fitted to a body: Asset Studio's piece `fit`.
 /// A value left out takes the fitter's default for the piece's slot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -119,12 +221,17 @@ pub struct WardrobeFitSpec {
     /// character's `facialHairColor` / `style.hairColor`.
     #[serde(default)]
     pub tintable: bool,
+    /// Optional shorthand headwear hair policy (used when `attach.hair_policy` is unset).
+    pub hair_policy: Option<HairPolicy>,
+    pub tuck_crown_y_m: Option<f32>,
+    pub tuck_crown_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WardrobeIndexEntry {
     pub id: String,
     pub slot: String,
+    #[serde(default)]
     pub label: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -136,6 +243,8 @@ pub struct WardrobeIndexEntry {
     pub tris: usize,
     #[serde(default)]
     pub fit: Option<WardrobeFitSpec>,
+    #[serde(default)]
+    pub attach: Option<WardrobeAttachSpec>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -157,22 +266,28 @@ impl WardrobeIndex {
         Self::from_bytes(&raw, |meta| std::fs::read(dir.join(meta)).ok())
     }
 
-    /// Reads the index and each piece's optional fit metadata, which `meta`
-    /// returns by its path relative to the index.
+    /// Reads the index and each piece's optional `fit` and `attach` metadata,
+    /// which `meta` returns by its path relative to the index.
     pub fn from_bytes<B: AsRef<[u8]>>(
         raw: &[u8],
         mut meta: impl FnMut(&str) -> Option<B>,
     ) -> Result<Self> {
         let mut idx: Self = serde_json::from_slice(raw)?;
         for p in &mut idx.pieces {
-            if p.fit.is_none() {
+            if p.fit.is_none() || p.attach.is_none() {
                 if let Some(meta_bytes) = p.meta.as_deref().and_then(&mut meta) {
                     #[derive(Deserialize)]
                     struct PieceMeta {
                         fit: Option<WardrobeFitSpec>,
+                        attach: Option<WardrobeAttachSpec>,
                     }
                     if let Ok(pm) = serde_json::from_slice::<PieceMeta>(meta_bytes.as_ref()) {
-                        p.fit = pm.fit;
+                        if p.fit.is_none() {
+                            p.fit = pm.fit;
+                        }
+                        if p.attach.is_none() {
+                            p.attach = pm.attach;
+                        }
                     }
                 }
             }

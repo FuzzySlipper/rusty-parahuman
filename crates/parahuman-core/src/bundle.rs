@@ -34,24 +34,25 @@ pub struct ManifestFileEntry {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BundleManifest {
     pub schema: String,
-    #[serde(rename = "exportedAt")]
+    #[serde(rename = "exportedAt", default)]
     pub exported_at: String,
-    #[serde(rename = "boneMap")]
+    #[serde(rename = "boneMap", default)]
     pub bone_map: String,
-    #[serde(rename = "packsDir")]
+    #[serde(rename = "packsDir", default)]
     pub packs_dir: String,
-    #[serde(rename = "garmentsPack")]
+    #[serde(rename = "garmentsPack", default)]
     pub garments_pack: Option<String>,
-    #[serde(rename = "facesIndex")]
+    #[serde(rename = "facesIndex", default)]
     pub faces_index: Option<String>,
-    #[serde(rename = "garmentsIndex")]
+    #[serde(rename = "garmentsIndex", default)]
     pub garments_index: Option<String>,
-    #[serde(rename = "wardrobeIndex")]
+    #[serde(rename = "wardrobeIndex", default)]
     pub wardrobe_index: Option<String>,
-    #[serde(rename = "totalBytes")]
+    #[serde(rename = "totalBytes", default)]
     pub total_bytes: u64,
-    #[serde(rename = "fileCount")]
+    #[serde(rename = "fileCount", default)]
     pub file_count: usize,
+    #[serde(default)]
     pub files: Vec<ManifestFileEntry>,
 }
 
@@ -131,6 +132,163 @@ impl ParahumanBundle {
     pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let root = dir.as_ref();
         Self::load(|rel| std::fs::read(root.join(rel)).ok())
+    }
+
+    /// Opens a base `parahuman-data/1` bundle on disk and merges zero or more
+    /// `parahuman-overlay/1` product overlay directories in order (later overlay
+    /// wins on matching `(slot, id)`).
+    #[cfg(feature = "fs")]
+    pub fn open_with_overlays(
+        base: impl AsRef<Path>,
+        overlays: &[impl AsRef<Path>],
+    ) -> Result<Self> {
+        let mut bundle = Self::open_dir(base)?;
+        for overlay in overlays {
+            bundle.extend_from_dir(overlay)?;
+        }
+        Ok(bundle)
+    }
+
+    /// Merges a `parahuman-overlay/1` product overlay directory on disk into
+    /// this bundle (`fs` feature). Later overlays win on matching `(slot, id)`.
+    #[cfg(feature = "fs")]
+    pub fn extend_from_dir(&mut self, dir: impl AsRef<Path>) -> Result<()> {
+        let root = dir.as_ref();
+        self.extend_with_overlay(|rel| std::fs::read(root.join(rel)).ok())
+    }
+
+    /// Merges a `parahuman-overlay/1` product overlay through `read` (pure-bytes,
+    /// no filesystem dependency). An overlay supplies only whichever of
+    /// `wardrobe/`, `garments/`, and `faces/` the product ships — no
+    /// `bone-map.json` or base `.aspack` packs are required. Later overlays win
+    /// on matching `(slot, id)`.
+    ///
+    /// Ported from Asset Studio `internal/parahumansync/parahumansync.go` and
+    /// `internal/wardrobe/wardrobe.go::LoadMergedIndex`.
+    pub fn extend_with_overlay<B: AsRef<[u8]>>(
+        &mut self,
+        mut read: impl FnMut(&str) -> Option<B>,
+    ) -> Result<()> {
+        let (wardrobe_index, garments_index, faces_index) = match read("manifest.json") {
+            Some(raw) => {
+                let manifest: BundleManifest = serde_json::from_slice(raw.as_ref())?;
+                if manifest.schema != "parahuman-overlay/1" && manifest.schema != "parahuman-data/1"
+                {
+                    self.warnings.push(format!(
+                        "overlay manifest.json: unexpected schema {:?} (expected \"parahuman-overlay/1\")",
+                        manifest.schema
+                    ));
+                }
+                (
+                    manifest
+                        .wardrobe_index
+                        .or_else(|| Some("wardrobe/index.json".to_owned())),
+                    manifest
+                        .garments_index
+                        .or_else(|| Some("garments/index.json".to_owned())),
+                    manifest
+                        .faces_index
+                        .or_else(|| Some("faces/index.json".to_owned())),
+                )
+            }
+            None => (
+                Some("wardrobe/index.json".to_owned()),
+                Some("garments/index.json".to_owned()),
+                Some("faces/index.json".to_owned()),
+            ),
+        };
+
+        if let Some(index) = wardrobe_index {
+            if let Some(raw) = read(&index) {
+                let raw_vec = raw.as_ref().to_vec();
+                let dir = parent(&index).to_owned();
+                let overlay = WardrobeIndex::from_bytes(&raw_vec, |meta| read(&join(&dir, meta)))?;
+                for entry in overlay.pieces {
+                    let rel = join(&dir, &entry.file);
+                    let glb = read(&rel).ok_or_else(|| Error::MissingFile(rel.clone()))?;
+                    let piece = WardrobePiece::read(&entry, glb.as_ref())?;
+                    if let Some(pos) = self
+                        .wardrobe
+                        .pieces
+                        .iter()
+                        .position(|p| p.slot == entry.slot && p.id == entry.id)
+                    {
+                        self.wardrobe.pieces[pos] = entry;
+                        self.wardrobe_pieces[pos] = piece;
+                    } else {
+                        self.wardrobe.pieces.push(entry);
+                        self.wardrobe_pieces.push(piece);
+                    }
+                }
+            }
+        }
+
+        if let Some(index) = garments_index {
+            if let Some(raw) = read(&index) {
+                let overlay = GarmentsIndex::from_bytes(raw.as_ref())?;
+                let dir = parent(&index);
+                for tex in overlay.textures {
+                    let rel = join(dir, &tex.file);
+                    match read(&rel) {
+                        Some(bytes) => {
+                            self.garment_textures
+                                .insert(tex.file.clone(), bytes.as_ref().to_vec());
+                        }
+                        None => {
+                            self.warnings.push(format!(
+                                "overlay garment texture {:?} ({}) listed in {index:?} is missing ({rel:?})",
+                                tex.id, tex.slot
+                            ));
+                        }
+                    }
+                    if let Some(pos) = self
+                        .garments
+                        .textures
+                        .iter()
+                        .position(|t| t.slot == tex.slot && t.id == tex.id)
+                    {
+                        self.garments.textures[pos] = tex;
+                    } else {
+                        self.garments.textures.push(tex);
+                    }
+                }
+            }
+        }
+
+        if let Some(index) = faces_index {
+            if let Some(raw) = read(&index) {
+                let overlay = FacesIndex::from_bytes(raw.as_ref())?;
+                let dir = parent(&index);
+                for layer in overlay.layers {
+                    let rel = join(dir, &layer.file);
+                    match read(&rel) {
+                        Some(bytes) => {
+                            self.face_layers
+                                .insert(layer.file.clone(), bytes.as_ref().to_vec());
+                            self.face_layer_cache.invalidate(&layer.file);
+                        }
+                        None => {
+                            self.warnings.push(format!(
+                                "overlay face layer {:?} ({}) listed in {index:?} is missing ({rel:?})",
+                                layer.id, layer.slot
+                            ));
+                        }
+                    }
+                    if let Some(pos) = self
+                        .faces
+                        .layers
+                        .iter()
+                        .position(|l| l.slot == layer.slot && l.id == layer.id)
+                    {
+                        self.faces.layers[pos] = layer;
+                    } else {
+                        self.faces.layers.push(layer);
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Reads a bundle through `read`, which returns a file's bytes by its

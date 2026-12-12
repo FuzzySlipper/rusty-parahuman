@@ -224,4 +224,113 @@ fn bundle_end_to_end_when_present() {
         "low LOD should be compact crowd polycount"
     );
     assert_eq!(low.skinning.joints_4.len(), low.body.positions.len() / 3);
+
+    // Skull-measured hair stays seated on crown_y across small and large heads.
+    if let Some(hair_entry) = bundle
+        .wardrobe
+        .find("hair", "swept-blond-hero-amiga")
+        .or_else(|| bundle.wardrobe.find("hair", "swept-blond-hero"))
+        .or_else(|| bundle.wardrobe.by_slot("hair").first().copied())
+    {
+        let mut head_heights = Vec::new();
+        for (label, head_size, proportions) in
+            [("small", 0.86f64, 0.15f64), ("large", 1.14f64, 0.50f64)]
+        {
+            let mut r = generate_npc(
+                7,
+                NpcArchetype::Adventurer,
+                Some(Gender::Female),
+                &bundle.faces,
+                &bundle.garments,
+                &bundle.wardrobe,
+            );
+            r.params
+                .insert("frame.headSize".to_owned(), head_size.into());
+            r.params
+                .insert("body.proportions".to_owned(), proportions.into());
+            r.wardrobe.remove("helmet");
+            r.wardrobe.remove("hat");
+            r.wardrobe.insert("hair".to_owned(), hair_entry.id.clone());
+            let built = bundle
+                .assemble(
+                    &r,
+                    AssembleOptions {
+                        lod: Lod::Medium,
+                        build_expressions: false,
+                        compose_skin_size: None,
+                    },
+                )
+                .expect("assemble head-size check");
+            let hair_part = built
+                .wardrobe
+                .parts
+                .iter()
+                .find(|p| bundle.wardrobe_pieces[p.piece].slot == "hair")
+                .expect("hair fitted");
+            let crown_y = built.landmarks.bounds_max[1];
+            head_heights.push(built.landmarks.head_size_m[1]);
+            let hair_max_y = hair_part
+                .positions
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let delta = hair_max_y - crown_y;
+            assert!(
+                (-0.008..=0.014).contains(&delta),
+                "{label} head (headSize={head_size}, proportions={proportions}, wig={}): hair max_y={hair_max_y:.4} vs crown_y={crown_y:.4} (delta={delta:+.4} m)",
+                hair_entry.id
+            );
+        }
+        assert!(
+            head_heights[1] > head_heights[0] + 0.02,
+            "expected large head ({:.4}) to be noticeably taller than small head ({:.4})",
+            head_heights[1],
+            head_heights[0]
+        );
+    }
+
+    // Exercise the 5 new garments.aspack templates (`tunic:folded`, `shirt:folded`,
+    // `cloak:coat`, `cloak:waistcoat`, `cloak:apron`) at Low and Medium LODs.
+    for &(top, cloak, expect_top, expect_cloak) in &[
+        ("shirt", "coat", "shirt:folded", "cloak:coat"),
+        ("tunic", "waistcoat", "tunic:folded", "cloak:waistcoat"),
+        ("shirt", "apron", "shirt:folded", "cloak:apron"),
+    ] {
+        for lod in [Lod::Medium, Lod::Low] {
+            let mut r = CharacterRecipe::default();
+            r.params.insert("outfit.top".to_owned(), top.into());
+            r.params
+                .insert("outfit.neckline".to_owned(), "folded".into());
+            r.params
+                .insert("outfit.bottom".to_owned(), "trousers".into());
+            r.params.insert("outfit.cloak".to_owned(), cloak.into());
+            let built = bundle
+                .assemble(
+                    &r,
+                    AssembleOptions {
+                        lod,
+                        build_expressions: false,
+                        compose_skin_size: None,
+                    },
+                )
+                .expect("assemble new garment templates");
+            let top_g = built
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.id == expect_top)
+                .unwrap_or_else(|| panic!("expected {expect_top} at {lod:?}"));
+            let cloak_g = built
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.id == expect_cloak)
+                .unwrap_or_else(|| panic!("expected {expect_cloak} at {lod:?}"));
+            assert!(top_g.positions.iter().all(|v| v.is_finite()));
+            assert!(cloak_g.positions.iter().all(|v| v.is_finite()));
+            assert!(!top_g.indices.is_empty() && !cloak_g.indices.is_empty());
+        }
+    }
 }

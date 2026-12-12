@@ -30,7 +30,10 @@ pub mod wardrobe;
 pub use aspack::GarmentsPack;
 pub use bone_map::{BoneMap, JointRegions, QuantizedSkinning};
 pub use bundle::{AssembleOptions, AssembledCharacter, BundleManifest, ParahumanBundle};
-pub use catalogs::{FacesIndex, GarmentsIndex, WardrobeFitSpec, WardrobeIndex};
+pub use catalogs::{
+    default_slot_attach_preset, FacesIndex, GarmentsIndex, HairPolicy, WardrobeAttachSpec,
+    WardrobeFitSpec, WardrobeIndex,
+};
 pub use error::{Error, Result};
 pub use expressions::{
     build_beard_morph_deltas, build_expression_rig, ExpressionRigData, EyeLookState,
@@ -53,4 +56,7 @@ pub use morph::{BodyMeshData, FaceLandmarks};
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, Face, FacePart, FittedRig, TargetJoint};
-pub use wardrobe::{BeltFitInfo, BracerFitInfo, Side, WardrobePiece, Worn, WornPart};
+pub use wardrobe::{
+    apply_hat_crown_tuck, measure_skull_bounds, BeltFitInfo, BracerFitInfo, Side, SkullBounds,
+    WardrobePiece, Worn, WornPart,
+};

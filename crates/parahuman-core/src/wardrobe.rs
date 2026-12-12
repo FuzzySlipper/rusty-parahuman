@@ -8,9 +8,13 @@
 //! rides its joint rigidly. Boots blend smoothly from the foot to the shin over
 //! the ankle so the toe follows the foot.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
-use crate::catalogs::{WardrobeFitSpec, WardrobeIndexEntry};
+use crate::catalogs::{
+    default_slot_attach_preset, HairPolicy, WardrobeAttachSpec, WardrobeFitSpec, WardrobeIndexEntry,
+};
 use crate::error::{Error, Result};
 use crate::expressions::{
     build_beard_morph_deltas_from_anchors, measure_face_anchors, FaceAnchors, MorphTargetDeltas,
@@ -53,6 +57,8 @@ pub struct WardrobePiece {
     pub slot: String,
     pub id: String,
     pub fit: WardrobeFitSpec,
+    pub mirror: bool,
+    pub attach: Option<WardrobeAttachSpec>,
     pub positions: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
@@ -135,6 +141,8 @@ impl WardrobePiece {
             slot: entry.slot.clone(),
             id: entry.id.clone(),
             fit: entry.fit.clone().unwrap_or_default(),
+            mirror: entry.mirror,
+            attach: entry.attach.clone(),
             positions,
             uvs,
             indices,
@@ -239,14 +247,296 @@ impl BodyRest<'_> {
     }
 }
 
-/// Fits `equipped` pieces (indices into `pieces`) to `body`. A helmet
-/// leaves hair off; a slot without the joints it rides is left off.
+/// Measured cranial bounds from `body.skin` so hair, helmets, hats, and
+/// eyewear stay seated on the scalp across any `body.proportions` or
+/// `frame.headSize`.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::measureSkullBounds`
+/// and `workers/py/wardrobe/fit_wardrobe.py::measure_skull_bounds`.
+#[derive(Debug, Clone, Copy)]
+pub struct SkullBounds {
+    pub crown_y: f32,
+    pub jaw_y: f32,
+    pub eye_y: f32,
+    pub head_h: f32,
+    pub skull_scale: f32,
+    pub skull_cx: f32,
+    pub skull_half_x: f32,
+    pub skull_back_z: f32,
+    pub skull_front_z: f32,
+    pub skull_half_z: f32,
+    pub skull_origin: [f32; 3],
+}
+
+/// Measures cranial bounds directly from `body.skin` around the head joint so
+/// headwear never floats or sinks when head size or body proportions vary.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::measureSkullBounds`.
+pub fn measure_skull_bounds(body: &BodyRest<'_>, head: [f32; 3], hs: f32) -> SkullBounds {
+    let anchors = body.landmarks.map(|lm| measure_face_anchors(body.skin, lm));
+    let fallback_head_h = 0.226 * hs;
+    let fallback_crown_y = head[1] + 0.185 * hs;
+
+    let y_lo = head[1] - 0.14 * hs;
+    let y_hi = head[1] + 0.30 * hs;
+    let x_lim = 0.18 * hs;
+
+    let mut crown_y = f32::NEG_INFINITY;
+    let mut head_pts: Vec<[f32; 3]> = Vec::new();
+    for p in body.skin_points() {
+        if p[1] < y_lo || p[1] > y_hi || (p[0] - head[0]).abs() > x_lim {
+            continue;
+        }
+        head_pts.push(p);
+        if p[1] > crown_y {
+            crown_y = p[1];
+        }
+    }
+    if !crown_y.is_finite() {
+        crown_y = fallback_crown_y;
+    }
+
+    let eye_y = anchors.map(|a| a.eye_y).unwrap_or(crown_y - 0.104 * hs);
+    let eye_z = anchors
+        .map(|a| a.mouth_z - 0.02)
+        .unwrap_or(head[2] + 0.085 * hs);
+    let jaw_y = anchors.map(|a| a.jaw_y).unwrap_or_else(|| {
+        let mut best = f32::INFINITY;
+        for &[px, py, pz] in &head_pts {
+            if (px - head[0]).abs() < 0.025 && py < eye_y - 0.055 && pz > eye_z - 0.035 && py < best
+            {
+                best = py;
+            }
+        }
+        if best.is_finite() {
+            best
+        } else {
+            eye_y - 0.115 * hs
+        }
+    });
+
+    let head_h = (crown_y - jaw_y).clamp(0.15, 0.30);
+    let skull_scale = if head_pts.is_empty() {
+        (fallback_head_h / 0.226).max(0.5)
+    } else {
+        head_h / 0.226
+    };
+
+    let mut cran_x = Vec::new();
+    let mut cran_z = Vec::new();
+    let mut brow_z = Vec::new();
+    for &[px, py, pz] in &head_pts {
+        if py >= eye_y - 0.015 * hs {
+            cran_x.push(px);
+            cran_z.push(pz);
+        }
+        if py >= eye_y + 0.015 * hs {
+            brow_z.push(pz);
+        }
+    }
+
+    let skull_cx = if cran_x.len() >= 12 {
+        let mut xs = cran_x.clone();
+        percentile(&mut xs, 0.5).unwrap_or(head[0])
+    } else {
+        head[0]
+    };
+    let skull_half_x = if cran_x.len() >= 12 {
+        let mut abs_x: Vec<f32> = cran_x.iter().map(|&px| (px - skull_cx).abs()).collect();
+        percentile(&mut abs_x, 0.98)
+            .unwrap_or(0.084 * skull_scale)
+            .clamp(0.055, 0.130)
+    } else {
+        0.084 * skull_scale
+    };
+    let skull_back_z = if cran_z.len() >= 12 {
+        percentile(&mut cran_z, 0.01).unwrap_or(head[2] - 0.091 * skull_scale)
+    } else {
+        head[2] - 0.091 * skull_scale
+    };
+    let skull_front_z = if brow_z.len() >= 8 {
+        percentile(&mut brow_z, 0.99).unwrap_or(head[2] + 0.102 * skull_scale)
+    } else {
+        head[2] + 0.102 * skull_scale
+    };
+    let skull_half_z = (0.5 * (skull_front_z - skull_back_z)).max(0.070);
+    let skull_cz = 0.5 * (skull_back_z + skull_front_z);
+    let skull_origin = [skull_cx, crown_y - 0.855 * head_h, skull_cz];
+
+    SkullBounds {
+        crown_y,
+        jaw_y,
+        eye_y,
+        head_h,
+        skull_scale,
+        skull_cx,
+        skull_half_x,
+        skull_back_z,
+        skull_front_z,
+        skull_half_z,
+        skull_origin,
+    }
+}
+
+/// Softly tucks hair vertices above `skull_origin.y + tuck_crown_y_m * skull_scale`
+/// radially inward and slightly downward so hair remains visible around the
+/// ears, cheeks, and nape underneath hats without poking through the crown.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::applyHatCrownTuck`.
+pub fn apply_hat_crown_tuck(
+    positions: &mut [f32],
+    skull_origin: [f32; 3],
+    skull_scale: f32,
+    tuck_crown_y_m: f32,
+    tuck_crown_scale: f32,
+) {
+    let y_start = skull_origin[1] + tuck_crown_y_m * skull_scale;
+    let band_h = 0.048 * skull_scale;
+    let clamp_scale = tuck_crown_scale.clamp(0.55, 0.98);
+    for p in positions.as_chunks_mut::<3>().0 {
+        let vy = p[1];
+        if vy <= y_start {
+            continue;
+        }
+        let w = smoothstep(y_start, y_start + band_h, vy);
+        let s = 1.0 - (1.0 - clamp_scale) * w;
+        let dy = (vy - y_start) * (1.0 - clamp_scale) * 0.45 * w;
+        p[0] = skull_origin[0] + (p[0] - skull_origin[0]) * s;
+        p[1] = vy - dy;
+        p[2] = skull_origin[2] + (p[2] - skull_origin[2]) * s;
+    }
+}
+
+fn resolve_hair_policy(piece: &WardrobePiece) -> HairPolicy {
+    piece
+        .attach
+        .as_ref()
+        .and_then(|a| a.hair_policy)
+        .or(piece.fit.hair_policy)
+        .or_else(|| default_slot_attach_preset(&piece.slot).and_then(|p| p.hair_policy))
+        .unwrap_or(HairPolicy::Keep)
+}
+
+fn resolve_attach_joint<'a>(
+    body: &'a BodyRest<'_>,
+    bone: &str,
+) -> Option<(u16, [f32; 3], &'a str)> {
+    if let Some((j, pos)) = body.joint(bone) {
+        return Some((j, pos, body.joint_ids[usize::from(j)].as_str()));
+    }
+    let mixamo = match bone {
+        "head" => "mixamorig:Head",
+        "neck" | "neck_01" => "mixamorig:Neck",
+        "chest" | "spine2" | "spine_03" | "spine_04" => "mixamorig:Spine2",
+        "spine1" | "spine_02" => "mixamorig:Spine1",
+        "spine" | "spine_01" => "mixamorig:Spine",
+        "hips" | "pelvis" => "mixamorig:Hips",
+        "shoulder.L" | "clavicle_l" => "mixamorig:LeftShoulder",
+        "shoulder.R" | "clavicle_r" => "mixamorig:RightShoulder",
+        "upperarm.L" | "upperarm_l" => "mixamorig:LeftArm",
+        "upperarm.R" | "upperarm_r" => "mixamorig:RightArm",
+        "forearm.L" | "lowerarm_l" => "mixamorig:LeftForeArm",
+        "forearm.R" | "lowerarm_r" => "mixamorig:RightForeArm",
+        "hand.L" | "hand_l" => "mixamorig:LeftHand",
+        "hand.R" | "hand_r" => "mixamorig:RightHand",
+        "thigh.L" | "thigh_l" => "mixamorig:LeftUpLeg",
+        "thigh.R" | "thigh_r" => "mixamorig:RightUpLeg",
+        "shin.L" | "calf_l" => "mixamorig:LeftLeg",
+        "shin.R" | "calf_r" => "mixamorig:RightLeg",
+        "foot.L" | "foot_l" => "mixamorig:LeftFoot",
+        "foot.R" | "foot_r" => "mixamorig:RightFoot",
+        _ => return None,
+    };
+    let (j, pos) = body.joint(mixamo)?;
+    Some((j, pos, body.joint_ids[usize::from(j)].as_str()))
+}
+
+fn mirror_mixamo_joint(joint_id: &str) -> Option<String> {
+    if let Some(rest) = joint_id.strip_prefix("mixamorig:Left") {
+        Some(format!("mixamorig:Right{rest}"))
+    } else {
+        joint_id
+            .strip_prefix("mixamorig:Right")
+            .map(|rest| format!("mixamorig:Left{rest}"))
+    }
+}
+
+/// Fits `equipped` pieces (indices into `pieces`) to `body`.
+///
+/// Supports specialized fitters for `boots`, `bracers`, `pauldrons`, `belt`,
+/// `helmet`, `hair`, and `beard`, plus a declarative `bone-box` fitter for open
+/// wardrobe slots (`hat`, `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, or
+/// any product-defined custom slot). Evaluates cross-slot `hides_slots` and
+/// headwear `hair_policy` (`hide` / `keep` / `tuck-crown`) before fitting.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`.
 pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[usize]) -> Worn {
     let hs = body.height / REFERENCE_HEIGHT_M;
-    let helmet = equipped.iter().any(|&p| pieces[p].slot == "helmet");
+
+    // Pre-pass: evaluate cross-slot suppression (`hides_slots`) and effective
+    // headwear `hair_policy` across all equipped pieces.
+    let mut suppressed_slots: BTreeSet<String> = BTreeSet::new();
+    let mut active_hair_policy = HairPolicy::Keep;
+    let mut active_tuck_y_m = 0.095f32;
+    let mut active_tuck_scale = 0.78f32;
+    for &idx in equipped {
+        let piece = &pieces[idx];
+        if let Some(attach) = &piece.attach {
+            for s in &attach.hides_slots {
+                if s != &piece.slot {
+                    suppressed_slots.insert(s.clone());
+                }
+            }
+        }
+        let has_hair_interaction = piece.slot == "helmet"
+            || piece.slot == "hat"
+            || piece
+                .attach
+                .as_ref()
+                .is_some_and(|a| a.hair_policy.is_some())
+            || piece.fit.hair_policy.is_some();
+        if has_hair_interaction {
+            let pol = resolve_hair_policy(piece);
+            match pol {
+                HairPolicy::Hide => active_hair_policy = HairPolicy::Hide,
+                HairPolicy::TuckCrown if active_hair_policy != HairPolicy::Hide => {
+                    active_hair_policy = HairPolicy::TuckCrown;
+                    let preset = default_slot_attach_preset(&piece.slot);
+                    active_tuck_y_m = piece
+                        .attach
+                        .as_ref()
+                        .and_then(|a| a.tuck_crown_y_m)
+                        .or(piece.fit.tuck_crown_y_m)
+                        .or_else(|| preset.as_ref().and_then(|p| p.tuck_crown_y_m))
+                        .unwrap_or(active_tuck_y_m);
+                    active_tuck_scale = piece
+                        .attach
+                        .as_ref()
+                        .and_then(|a| a.tuck_crown_scale)
+                        .or(piece.fit.tuck_crown_scale)
+                        .or_else(|| preset.as_ref().and_then(|p| p.tuck_crown_scale))
+                        .unwrap_or(active_tuck_scale);
+                }
+                _ => {}
+            }
+        }
+    }
+    if active_hair_policy == HairPolicy::Hide {
+        suppressed_slots.insert("hair".to_owned());
+    }
+
+    // Lazily measure cranial bounds once when any head-mounted slot is active.
+    let mut cached_skull: Option<SkullBounds> = None;
+    let mut skull_for = |head_pos: [f32; 3]| -> SkullBounds {
+        *cached_skull.get_or_insert_with(|| measure_skull_bounds(body, head_pos, hs))
+    };
+
     let mut worn = Worn::default();
     for &index in equipped {
         let piece = &pieces[index];
+        if suppressed_slots.contains(&piece.slot) {
+            continue;
+        }
         let make_part = |side, mut geometry: Geometry, joint: u16| {
             geometry.finish();
             let count = geometry.positions.len();
@@ -329,20 +619,57 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                 worn.belt_fit = Some(ring);
                 worn.parts.push(make_part(None, fitted, hips.0));
             }
-            "helmet" | "hair" => {
-                if piece.slot == "hair" && helmet {
-                    continue;
-                }
+            "helmet" => {
                 let Some(head) = body.joint("mixamorig:Head") else {
                     continue;
                 };
-                let target = if piece.slot == "helmet" {
-                    joint_box(head.1, [-0.105, -0.038, -0.115], [0.105, 0.188, 0.115], hs)
-                } else {
-                    joint_box(head.1, [-0.112, -0.065, -0.125], [0.112, 0.195, 0.110], hs)
+                let sk = skull_for(head.1);
+                let target = (
+                    [
+                        sk.skull_cx - sk.skull_half_x * 1.25,
+                        sk.jaw_y - 0.030 * sk.head_h,
+                        sk.skull_back_z - 0.26 * sk.skull_half_z,
+                    ],
+                    [
+                        sk.skull_cx + sk.skull_half_x * 1.25,
+                        sk.crown_y - 0.015 * sk.head_h,
+                        sk.skull_front_z + 0.14 * sk.skull_half_z,
+                    ],
+                );
+                worn.parts.push(make_part(
+                    None,
+                    fit_box(piece, target, sk.skull_scale),
+                    head.0,
+                ));
+            }
+            "hair" => {
+                let Some(head) = body.joint("mixamorig:Head") else {
+                    continue;
                 };
-                worn.parts
-                    .push(make_part(None, fit_box(piece, target, hs), head.0));
+                let sk = skull_for(head.1);
+                let target = (
+                    [
+                        sk.skull_cx - sk.skull_half_x * 1.33,
+                        sk.jaw_y - 0.145 * sk.head_h,
+                        sk.skull_back_z - 0.36 * sk.skull_half_z,
+                    ],
+                    [
+                        sk.skull_cx + sk.skull_half_x * 1.33,
+                        sk.crown_y + 0.012 * sk.head_h,
+                        sk.skull_front_z + 0.10 * sk.skull_half_z,
+                    ],
+                );
+                let mut fitted = fit_box(piece, target, sk.skull_scale);
+                if active_hair_policy == HairPolicy::TuckCrown {
+                    apply_hat_crown_tuck(
+                        fitted.positions.as_flattened_mut(),
+                        sk.skull_origin,
+                        sk.skull_scale,
+                        active_tuck_y_m,
+                        active_tuck_scale,
+                    );
+                }
+                worn.parts.push(make_part(None, fitted, head.0));
             }
             "beard" => {
                 let Some(head) = body.joint("mixamorig:Head") else {
@@ -361,7 +688,54 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                 }
                 worn.parts.push(part);
             }
-            _ => {}
+            _ => {
+                // Generic data-driven bone-box fitter for open slots (`hat`,
+                // `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, or any
+                // product-defined custom slot).
+                let preset = default_slot_attach_preset(&piece.slot);
+                let bone_name = piece
+                    .attach
+                    .as_ref()
+                    .and_then(|a| a.bone.as_deref())
+                    .or_else(|| preset.as_ref().and_then(|p| p.bone.as_deref()))
+                    .unwrap_or("chest");
+                let Some((joint_idx, anchor_pos, joint_id)) = resolve_attach_joint(body, bone_name)
+                else {
+                    continue;
+                };
+                let box_min = piece
+                    .attach
+                    .as_ref()
+                    .and_then(|a| a.box_min_m)
+                    .or_else(|| preset.as_ref().and_then(|p| p.box_min_m))
+                    .unwrap_or([-0.14, -0.14, -0.14]);
+                let box_max = piece
+                    .attach
+                    .as_ref()
+                    .and_then(|a| a.box_max_m)
+                    .or_else(|| preset.as_ref().and_then(|p| p.box_max_m))
+                    .unwrap_or([0.14, 0.14, 0.14]);
+                let (box_origin, box_scale) = if joint_id == "mixamorig:Head" {
+                    let sk = skull_for(anchor_pos);
+                    (sk.skull_origin, sk.skull_scale)
+                } else {
+                    (anchor_pos, hs)
+                };
+                let target = joint_box(box_origin, box_min, box_max, box_scale);
+                let left = fit_box(piece, target, box_scale);
+                if piece.mirror {
+                    let right = left.mirrored();
+                    let right_joint = mirror_mixamo_joint(joint_id)
+                        .and_then(|m| body.joint(&m).map(|(j, _)| j))
+                        .unwrap_or(joint_idx);
+                    worn.parts
+                        .push(make_part(Some(Side::Left), left, joint_idx));
+                    worn.parts
+                        .push(make_part(Some(Side::Right), right, right_joint));
+                } else {
+                    worn.parts.push(make_part(None, left, joint_idx));
+                }
+            }
         }
     }
     worn

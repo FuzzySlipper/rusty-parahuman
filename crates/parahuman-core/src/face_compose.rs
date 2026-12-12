@@ -36,6 +36,14 @@ impl FaceLayerCache {
         }
         Ok(decoded)
     }
+
+    /// Drops any cached decoded entries for `file` (called when an overlay
+    /// overrides a face layer PNG at the same path).
+    pub fn invalidate(&self, file: &str) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|k, _| k.0 != file);
+        }
+    }
 }
 
 /// Ready-to-upload RGBA8 texture buffer (`width * height * 4` bytes).

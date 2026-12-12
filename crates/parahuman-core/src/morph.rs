@@ -53,6 +53,146 @@ fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
+/// Share of crown-to-collar height the head-size blend spans along the neck
+/// (Asset Studio `packages/parahuman/src/kernel/sculpt.ts::HEAD_BLEND_SPAN`).
+const HEAD_BLEND_SPAN: f64 = 0.22;
+
+/// Smoothly scales skull and face vertices (`regions` 1 and 2) around the
+/// top-of-neck pivot ring so `frame.headSize` changes head size without
+/// stretching the neck or shifting the collar ring.
+///
+/// Ported from Asset Studio `packages/parahuman/src/kernel/morph.ts` +
+/// `sculpt.ts::headScaleRig`.
+fn apply_head_size_scale(pos: &mut [f64], mesh: &MeshPack, head_scale: f64) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = mesh.skin_verts;
+    if mesh.regions.len() < n || mesh.base.len() < n * 3 || pos.len() < n * 3 {
+        return;
+    }
+    let in_head = |i: usize| -> bool { matches!(mesh.regions[i], 1 | 2) };
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for tri in mesh.skin_tri.as_chunks::<3>().0 {
+        let (a, b, c) = (
+            usize::from(tri[0]),
+            usize::from(tri[1]),
+            usize::from(tri[2]),
+        );
+        if a < n && b < n && c < n {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if !adj[u].contains(&v) {
+                    adj[u].push(v);
+                }
+                if !adj[v].contains(&u) {
+                    adj[v].push(u);
+                }
+            }
+        }
+    }
+
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    let mut crown_y = f64::NEG_INFINITY;
+    let mut join_y = f64::INFINITY;
+    for i in 0..n {
+        if !in_head(i) {
+            continue;
+        }
+        let y = f64::from(mesh.base[i * 3 + 1]);
+        crown_y = crown_y.max(y);
+        if adj[i].iter().any(|&j| !in_head(j)) {
+            dist[i] = 0.0;
+            join_y = join_y.min(y);
+            heap.push(Reverse((0.0f64.to_bits(), i)));
+        }
+    }
+    if !crown_y.is_finite() {
+        return;
+    }
+
+    while let Some(Reverse((d_bits, u))) = heap.pop() {
+        let d_u = f64::from_bits(d_bits);
+        if d_u > dist[u] + 1e-12 {
+            continue;
+        }
+        let pu = [
+            f64::from(mesh.base[u * 3]),
+            f64::from(mesh.base[u * 3 + 1]),
+            f64::from(mesh.base[u * 3 + 2]),
+        ];
+        for &v in &adj[u] {
+            if !in_head(v) {
+                continue;
+            }
+            let dx = f64::from(mesh.base[v * 3]) - pu[0];
+            let dy = f64::from(mesh.base[v * 3 + 1]) - pu[1];
+            let dz = f64::from(mesh.base[v * 3 + 2]) - pu[2];
+            let nd = d_u + (dx * dx + dy * dy + dz * dz).sqrt();
+            if nd + 1e-9 < dist[v] {
+                dist[v] = nd;
+                heap.push(Reverse((nd.to_bits(), v)));
+            }
+        }
+    }
+
+    let band = HEAD_BLEND_SPAN * (crown_y - join_y);
+    let banded = band.is_finite() && band > 0.0;
+    let mut weight = vec![0.0f64; n];
+    let mut pivot = Vec::new();
+    for i in 0..n {
+        if !in_head(i) {
+            continue;
+        }
+        weight[i] = if banded {
+            let t = (dist[i] / band).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        if banded && dist[i] >= band && dist[i] < band * 1.25 {
+            pivot.push(i);
+        }
+    }
+
+    let pivot_ids: &[usize] = if !pivot.is_empty() {
+        &pivot
+    } else if let Some(neck) = mesh.landmarks.get("neck") {
+        neck.as_slice()
+    } else {
+        return;
+    };
+    if pivot_ids.is_empty() {
+        return;
+    }
+    let (mut nx, mut ny, mut nz) = (0.0, 0.0, 0.0);
+    let mut count = 0.0;
+    for &i in pivot_ids {
+        if i < n {
+            nx += pos[i * 3];
+            ny += pos[i * 3 + 1];
+            nz += pos[i * 3 + 2];
+            count += 1.0;
+        }
+    }
+    if count <= 0.0 {
+        return;
+    }
+    nx /= count;
+    ny /= count;
+    nz /= count;
+
+    for (i, &w) in weight.iter().enumerate() {
+        if w > 0.0 {
+            let s = 1.0 + (head_scale - 1.0) * w;
+            pos[i * 3] = nx + (pos[i * 3] - nx) * s;
+            pos[i * 3 + 1] = ny + (pos[i * 3 + 1] - ny) * s;
+            pos[i * 3 + 2] = nz + (pos[i * 3 + 2] - nz) * s;
+        }
+    }
+}
+
 fn apply_target(pos: &mut [f64], bank: &TargetBank, id: &str, weight: f32) {
     if weight.abs() < 1e-6 {
         return;
@@ -334,6 +474,13 @@ pub fn evaluate_morph(
     );
     for (id, w) in detail {
         apply_target(&mut pos, detail_bank, &id, w);
+    }
+
+    // Smooth head-size scaling around the top-of-neck pivot ring (ported from
+    // Asset Studio `packages/parahuman/src/kernel/morph.ts` + `sculpt.ts::headScaleRig`).
+    let head_scale = f64::from(recipe.param_f32("frame.headSize", 1.0).clamp(0.84, 1.18));
+    if (head_scale - 1.0).abs() > 1e-4 {
+        apply_head_size_scale(&mut pos, mesh, head_scale);
     }
 
     // Measure bounds and ground soles cleanly at Y = 0, scaling height to target_height_m
