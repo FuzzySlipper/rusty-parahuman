@@ -85,8 +85,13 @@ for all Engine and product runtime content applies here.
 - Tests that must run everywhere use the `synthetic` feature's in-memory
   bundle. Tests against `data/` skip when it is absent.
 - The synthetic figure has no face, eye joints or real wardrobe. A change to
-  fitting, faces or wardrobe is checked by eye on a real export before it is
-  called done: build a few seeded characters and render them.
+  fitting, faces, morphs, garments or wardrobe is checked visually on a real
+  export before it is called done using the `parahuman-visual-verify` skill
+  (`.agents/skills/parahuman-visual-verify/SKILL.md`), which exports the curated
+  canary cast (`tests/visual_cast.json` via `parahuman visual-cast`), renders
+  2×2 proof sheets with `rusty-engine`'s `parahuman_proof` renderer, and runs
+  parallel vision-critic subagents against blessed golden baselines in
+  `/home/agent/dev/parahuman-baselines/`.
 
 ## Before review
 

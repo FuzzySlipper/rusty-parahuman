@@ -1989,7 +1989,7 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
             "waistcoat",
             "tunic:folded",
             "cloak:waistcoat",
-            false,
+            true,
         ),
         ("shirt", "apron", "shirt:folded", "cloak:apron", false),
     ] {

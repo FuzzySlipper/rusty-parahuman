@@ -1,0 +1,245 @@
+{
+  "schema": "parahuman-visual-cast/1",
+  "description": "Curated canary cast for rusty-parahuman semantic visual verification (recipes only; no exported bytes).",
+  "characters": [
+    {
+      "id": "01_coat_folded_small_head",
+      "lod": "medium",
+      "focus": "Small skull-measured hair (headSize=0.86, proportions=0.15), shirt:folded collar, sleeved cloak:coat over belted shirt/trousers.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "frame.headSize": 0.86,
+          "body.proportions": 0.15,
+          "outfit.top": "shirt",
+          "outfit.neckline": "folded",
+          "outfit.topColor": "#d8d3c8",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2e343c",
+          "outfit.cloak": "coat",
+          "outfit.cloakColor": "#4c3224"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "02_waistcoat_folded_large_head",
+      "lod": "medium",
+      "focus": "Large skull-measured hair (headSize=1.14), tunic:folded collar, cloak:waistcoat shoulder straps and open front over belt.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "frame.headSize": 1.14,
+          "outfit.top": "tunic",
+          "outfit.neckline": "folded",
+          "outfit.topColor": "#e0dcd2",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2c3038",
+          "outfit.cloak": "waistcoat",
+          "outfit.cloakColor": "#5a272a"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "03_apron_female_folded",
+      "lod": "medium",
+      "focus": "Female proportions, shirt:folded collar, cloak:apron bib/halter/back tie/skirt clearing belt and trousers.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "body.gender": -0.7,
+          "outfit.top": "shirt",
+          "outfit.neckline": "folded",
+          "outfit.topColor": "#dcd6c8",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#303842",
+          "outfit.cloak": "apron",
+          "outfit.cloakColor": "#7b6248"
+        },
+        "wardrobe": {
+          "hair": "braid-crown-auburn-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "04_overlay_hat_tuck_crown",
+      "lod": "medium",
+      "focus": "parahuman-overlay/1 wide-brimmed hat (hairPolicy=tuck-crown keeping ear/nape hair visible with zero crown poke-through) + custom declarative hip holster slot.",
+      "overlay": true,
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "frame.headSize": 0.92,
+          "outfit.top": "shirt",
+          "outfit.neckline": "folded",
+          "outfit.topColor": "#ded9ce",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2c323a",
+          "outfit.cloak": "waistcoat",
+          "outfit.cloakColor": "#3d4d5c"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "hat": "canary-brim-hat",
+          "holster": "canary-holster",
+          "belt": "leather-simple-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "05_guard_armor_cloak_long_med",
+      "lod": "medium",
+      "focus": "Medium-LOD plate cuirass + cloak:long clearance, helmet hiding hair, pauldrons, bracers tucking sleeves, belt cinching tunic.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "outfit.top": "tunic",
+          "outfit.topColor": "#46566a",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2e3540",
+          "outfit.armor": "plate",
+          "outfit.armorColor": "#9aa3af",
+          "outfit.cloak": "long",
+          "outfit.cloakColor": "#632929"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "helmet": "scout-sallet-amiga",
+          "belt": "leather-simple-amiga",
+          "pauldrons": "mercenary-iron-amiga",
+          "bracers": "alchemist-leather-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "06_guard_armor_cloak_long_low",
+      "lod": "low",
+      "focus": "Low-LOD proxy body + plate cuirass + cloak:long clearance and belt cinch without poke-through.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "outfit.top": "tunic",
+          "outfit.topColor": "#46566a",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2e3540",
+          "outfit.armor": "plate",
+          "outfit.armorColor": "#9aa3af",
+          "outfit.cloak": "long",
+          "outfit.cloakColor": "#632929"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "helmet": "scout-sallet-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "07_tabard_belt_beard_male",
+      "lod": "medium",
+      "focus": "Muscular male morph, beard alignment on jaw, mandarin collar tunic, cloak:tabard over belted waist, bracers.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "body.gender": 0.8,
+          "body.muscular": 0.7,
+          "outfit.top": "tunic",
+          "outfit.neckline": "mandarin",
+          "outfit.topColor": "#536270",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#2d3238",
+          "outfit.cloak": "tabard",
+          "outfit.cloakColor": "#2e4d3b"
+        },
+        "wardrobe": {
+          "hair": "bob-wavy-espresso-amiga",
+          "beard": "trimmed-full-amiga",
+          "belt": "merchant-black-gold-amiga",
+          "bracers": "alchemist-leather-amiga",
+          "boots": "corsair-cuffed-amiga"
+        }
+      }
+    },
+    {
+      "id": "08_robe_female_vneck",
+      "lod": "medium",
+      "focus": "Shorter female morph (1.60m), robe:v-neck lower skirt in walk pose, cloak:short shoulder drape, belt.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "body.gender": -0.8,
+          "body.height": 1.60,
+          "outfit.top": "robe",
+          "outfit.neckline": "v-neck",
+          "outfit.topColor": "#3e4e68",
+          "outfit.bottom": "trousers",
+          "outfit.bottomColor": "#252930",
+          "outfit.cloak": "short",
+          "outfit.cloakColor": "#6e3b3b"
+        },
+        "wardrobe": {
+          "hair": "braid-crown-auburn-amiga",
+          "belt": "merchant-black-gold-amiga",
+          "boots": "alchemist-oxford-amiga"
+        }
+      }
+    },
+    {
+      "id": "09_skirt_heavy_body",
+      "lod": "medium",
+      "focus": "Heavy female body morph (weight=0.75), tunic:folded tucked smoothly over skirt under belt without thigh/waist poke-through.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "body.gender": -0.6,
+          "body.weight": 0.75,
+          "outfit.top": "tunic",
+          "outfit.neckline": "folded",
+          "outfit.topColor": "#cfd6d2",
+          "outfit.bottom": "skirt",
+          "outfit.bottomColor": "#4a3a4c"
+        },
+        "wardrobe": {
+          "hair": "bob-wavy-espresso-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "alchemist-oxford-amiga"
+        }
+      }
+    },
+    {
+      "id": "10_tunic_breeches_tall_lean",
+      "lod": "medium",
+      "focus": "Tall lean morph (1.88m, weight=-0.3), bare tunic + breeches belt cinch, low oxford shoes.",
+      "recipe": {
+        "schema": "parahuman/1",
+        "params": {
+          "body.height": 1.88,
+          "body.weight": -0.3,
+          "outfit.top": "tunic",
+          "outfit.topColor": "#7c6c56",
+          "outfit.bottom": "breeches",
+          "outfit.bottomColor": "#3a3834"
+        },
+        "wardrobe": {
+          "hair": "swept-blond-hero-amiga",
+          "belt": "leather-simple-amiga",
+          "boots": "alchemist-oxford-amiga"
+        }
+      }
+    }
+  ]
+}

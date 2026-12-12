@@ -11,5 +11,6 @@ name = "parahuman"
 path = "src/main.rs"
 
 [dependencies]
-parahuman-core = { path = "../parahuman-core", features = ["fs", "verify"] }
+parahuman-core = { path = "../parahuman-core", features = ["fs", "verify", "synthetic"] }
+serde.workspace = true
 serde_json.workspace = true

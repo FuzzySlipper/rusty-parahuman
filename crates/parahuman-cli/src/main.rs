@@ -1,3 +1,6 @@
+mod visual_cast;
+
+use std::collections::BTreeSet;
 use std::env;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,7 +17,8 @@ fn usage() {
            parahuman verify <bundle-dir>                 Verify manifest SHA-256s and load all packs\n  \
            parahuman inspect <bundle-dir> [recipe.json]  Assemble a character and print mesh/skinning stats\n  \
            parahuman gen-npc <bundle-dir> <seed> [role]  Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
-           parahuman bench <bundle-dir> [count]          Benchmark Low & Medium runtime character assembly"
+           parahuman bench <bundle-dir> [count]          Benchmark Low & Medium runtime character assembly\n  \
+           parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2]  Export canary GLBs for visual verification"
     );
 }
 
@@ -266,6 +270,47 @@ fn main() {
                  Medium-LOD mesh+Mixamo22+8 blendshapes:    {med_ms:.2} ms / NPC\n  \
                  Medium-LOD + 512x512 face/skin composite:  {full_ms:.2} ms / NPC"
             );
+        }
+        "visual-cast" => {
+            let bundle_dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
+            let out_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or_else(|| {
+                eprintln!("visual-cast requires <bundle-dir> <out-dir>");
+                std::process::exit(2);
+            }));
+            let mut cast_path = PathBuf::from("tests/visual_cast.json");
+            let mut only: Option<BTreeSet<String>> = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cast" => {
+                        i += 1;
+                        cast_path = PathBuf::from(args.get(i).unwrap_or_else(|| {
+                            eprintln!("--cast takes a path");
+                            std::process::exit(2);
+                        }));
+                    }
+                    "--only" => {
+                        i += 1;
+                        let raw = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--only takes comma-separated character ids");
+                            std::process::exit(2);
+                        });
+                        only = Some(
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect(),
+                        );
+                    }
+                    other => {
+                        eprintln!("unknown visual-cast flag: {other}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            visual_cast::run(&bundle_dir, &out_dir, &cast_path, only.as_ref());
         }
         _ => {
             usage();

@@ -286,14 +286,14 @@ pub fn fit_garments(
                 .iter()
                 .map(|w| [w[0], w[1], w[2], w[3]])
                 .collect();
-            // Sleeveless rigid cloaks (`cloak`, `cloak:short`, `cloak:tabard`,
-            // `cloak:waistcoat`, `cloak:apron`) must never skin to arm/shoulder/leg
+            // Flowing cape/tabard/apron cloaks (`cloak`, `cloak:short`,
+            // `cloak:tabard`, `cloak:apron`) must never skin to arm/shoulder/leg
             // joints: lifting arms from A-pose to T-pose (or swinging them in walk
-            // clips) otherwise drags the sides outward like wings. Sleeved coats
-            // (`cloak:coat`, `garment == "coat"`) keep their packed rolled-up arm
-            // and upper-leg weights so sleeves follow the arms and coat tails track
-            // the thighs.
-            if slot == "cloak" && template.garment != "coat" {
+            // clips) otherwise drags the sides outward like wings. Fitted coats
+            // (`cloak:coat`) and waistcoats (`cloak:waistcoat`) keep their packed
+            // rolled-up shoulder/arm/upper-leg weights so coat sleeves follow the
+            // arms and waistcoat shoulder straps lift with inner shirts in T-pose.
+            if slot == "cloak" && template.garment != "coat" && template.garment != "waistcoat" {
                 restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
             }
             out.rigid.push(FittedGarment {
