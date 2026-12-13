@@ -748,60 +748,118 @@ fn bundle_end_to_end_when_present() {
                 let l1 = (u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]).sqrt();
                 let u2 = [hand[0] - fore[0], hand[1] - fore[1], hand[2] - fore[2]];
                 let l2 = (u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2]).sqrt();
+                let ax = [u1[0] / l1, u1[1] / l1, u1[2] / l1];
+                let e1_raw = [ax[1], -ax[0], 0.0];
+                let e1_len = (e1_raw[0] * e1_raw[0] + e1_raw[1] * e1_raw[1]).sqrt();
+                let e1 = [e1_raw[0] / e1_len, e1_raw[1] / e1_len, 0.0];
+                let e2 = [
+                    ax[1] * e1[2] - ax[2] * e1[1],
+                    ax[2] * e1[0] - ax[0] * e1[2],
+                    ax[0] * e1[1] - ax[1] * e1[0],
+                ];
                 let side_sign = arm[0].signum();
-                let max_r = |pts: &[f32], s_lo: f32, s_hi: f32| -> f32 {
-                    let mut mr = 0.0f32;
-                    for p in pts.as_chunks::<3>().0 {
-                        if p[0] * side_sign < 0.05 {
-                            continue;
-                        }
-                        let d1 = ((p[0] - arm[0]) * u1[0]
-                            + (p[1] - arm[1]) * u1[1]
-                            + (p[2] - arm[2]) * u1[2])
-                            / l1;
-                        if d1 < 0.0 {
-                            continue;
-                        }
-                        let t1 = (d1 / l1).clamp(0.0, 1.0);
-                        let c1 = [
-                            arm[0] + t1 * u1[0],
-                            arm[1] + t1 * u1[1],
-                            arm[2] + t1 * u1[2],
-                        ];
-                        let r1 = ((p[0] - c1[0]).powi(2)
-                            + (p[1] - c1[1]).powi(2)
-                            + (p[2] - c1[2]).powi(2))
-                        .sqrt();
-                        let d2 = ((p[0] - fore[0]) * u2[0]
-                            + (p[1] - fore[1]) * u2[1]
-                            + (p[2] - fore[2]) * u2[2])
-                            / l2;
-                        let t2 = (d2 / l2).clamp(0.0, 1.0);
-                        let c2 = [
-                            fore[0] + t2 * u2[0],
-                            fore[1] + t2 * u2[1],
-                            fore[2] + t2 * u2[2],
-                        ];
-                        let r2 = ((p[0] - c2[0]).powi(2)
-                            + (p[1] - c2[1]).powi(2)
-                            + (p[2] - c2[2]).powi(2))
-                        .sqrt();
-                        let (s, r) = if r1 <= r2 {
-                            (t1 * l1, r1)
-                        } else {
-                            (l1 + t2 * l2, r2)
-                        };
-                        if s >= s_lo && s <= s_hi {
-                            mr = mr.max(r);
+                const NB: usize = 6;
+                const NS: usize = 8;
+                let s_lo = 0.08f32;
+                let s_hi = l1;
+                let project_upper = |p: [f32; 3]| -> Option<(usize, usize, f32)> {
+                    if p[0] * side_sign < 0.05 {
+                        return None;
+                    }
+                    let v = [p[0] - arm[0], p[1] - arm[1], p[2] - arm[2]];
+                    let s = v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2];
+                    if s < s_lo || s > s_hi {
+                        return None;
+                    }
+                    let rv = [v[0] - s * ax[0], v[1] - s * ax[1], v[2] - s * ax[2]];
+                    let r1_sq = rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2];
+                    // Exclude forearm vertices that are closer to `fore -> hand`.
+                    let d2 = ((p[0] - fore[0]) * u2[0]
+                        + (p[1] - fore[1]) * u2[1]
+                        + (p[2] - fore[2]) * u2[2])
+                        / l2;
+                    let t2 = (d2 / l2).clamp(0.0, 1.0);
+                    let c2 = [
+                        fore[0] + t2 * u2[0],
+                        fore[1] + t2 * u2[1],
+                        fore[2] + t2 * u2[2],
+                    ];
+                    let r2_sq =
+                        (p[0] - c2[0]).powi(2) + (p[1] - c2[1]).powi(2) + (p[2] - c2[2]).powi(2);
+                    if r2_sq < r1_sq {
+                        return None;
+                    }
+                    let r = r1_sq.sqrt();
+                    if !(0.01..=0.16).contains(&r) {
+                        return None;
+                    }
+                    let px = rv[0] * e1[0] + rv[1] * e1[1] + rv[2] * e1[2];
+                    let py = rv[0] * e2[0] + rv[1] * e2[1] + rv[2] * e2[2];
+                    let b = (((s - s_lo) / (s_hi - s_lo) * NB as f32).floor() as usize).min(NB - 1);
+                    let frac = (py.atan2(px) + std::f32::consts::PI) / std::f32::consts::TAU;
+                    let sec = ((frac * NS as f32).floor() as usize) % NS;
+                    Some((b, sec, r))
+                };
+                let arm_j = assembled
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .position(|id| id == arm_n)
+                    .unwrap() as u16;
+                let fore_j = assembled
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .position(|id| id == fore_n)
+                    .unwrap() as u16;
+                let hand_j = assembled
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .position(|id| id == hand_n)
+                    .unwrap() as u16;
+                let is_side_sleeve = |js: [u16; 4], ws: [f32; 4]| -> bool {
+                    let aw: f32 = (0..4)
+                        .filter(|&k| js[k] == arm_j || js[k] == fore_j || js[k] == hand_j)
+                        .map(|k| ws[k])
+                        .sum();
+                    aw >= 0.30
+                };
+                let mut sh_max = [[0.0f32; NS]; NB];
+                let mut ct_min = [[f32::INFINITY; NS]; NB];
+                for (v, &p) in shirt.positions.as_chunks::<3>().0.iter().enumerate() {
+                    if !is_side_sleeve(shirt.joints_4[v], shirt.weights_4[v]) {
+                        continue;
+                    }
+                    if let Some((b, sec, r)) = project_upper(p) {
+                        sh_max[b][sec] = sh_max[b][sec].max(r);
+                    }
+                }
+                for (v, &p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
+                    if !is_side_sleeve(coat.joints_4[v], coat.weights_4[v]) {
+                        continue;
+                    }
+                    if let Some((b, sec, r)) = project_upper(p) {
+                        ct_min[b][sec] = ct_min[b][sec].min(r);
+                    }
+                }
+                let mut checked = 0usize;
+                for b in 0..NB {
+                    for sec in 0..NS {
+                        if sh_max[b][sec] > 0.0 && ct_min[b][sec].is_finite() {
+                            checked += 1;
+                            assert!(
+                                ct_min[b][sec] > sh_max[b][sec] + 0.002,
+                                "{lod:?} {arm_n} upper-arm local sector (bin={b}, sec={sec}): coat min ({:.4}) must clear shirt max ({:.4}) by >2mm",
+                                ct_min[b][sec],
+                                sh_max[b][sec]
+                            );
                         }
                     }
-                    mr
-                };
-                let sh_upper = max_r(&shirt.positions, 0.08, l1);
-                let ct_upper = max_r(&coat.positions, 0.08, l1);
+                }
                 assert!(
-                    ct_upper > sh_upper + 0.015,
-                    "{lod:?} {arm_n} upper-arm coat ({ct_upper:.4}) must clear shirt ({sh_upper:.4}) by >15mm"
+                    checked >= 20,
+                    "{lod:?} {arm_n}: expected >=20 overlapping upper-arm sectors, checked {checked}"
                 );
             }
 

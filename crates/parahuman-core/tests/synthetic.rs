@@ -3938,10 +3938,37 @@ fn frame_height_body_fat_aliases_and_coat_sleeve_collar_fixes() {
         },
     );
 
-    // Coat sleeve (radius 0.092 m — tighter than shirt's 0.105 m before fix!)
-    // plus 2 high inner-collar vertices carrying Head=0.35 + LeftShoulder=0.50.
-    let mut coat_pts = make_ring(upper_c, 0.092);
-    coat_pts.extend(make_ring(fore_c, 0.092));
+    // Asymmetric coat sleeve: 3 sectors wide at 0.130 m (+e1, +e2, -e2) and 1
+    // locally tight sector at 0.085 m (-e1) against the 0.105 m shirt (so a
+    // naive global max(coat) > max(shirt) check would falsely pass despite 20 mm
+    // local poke-through on -e1), plus 2 high inner-collar vertices carrying
+    // Head=0.35 + LeftShoulder=0.50.
+    let make_asym_ring = |center: [f32; 3], radii: [f32; 4]| -> Vec<[f32; 3]> {
+        vec![
+            [
+                center[0] + radii[0] * e1[0],
+                center[1] + radii[0] * e1[1],
+                center[2] + radii[0] * e1[2],
+            ],
+            [
+                center[0] + radii[1] * e2[0],
+                center[1] + radii[1] * e2[1],
+                center[2] + radii[1] * e2[2],
+            ],
+            [
+                center[0] - radii[2] * e1[0],
+                center[1] - radii[2] * e1[1],
+                center[2] - radii[2] * e1[2],
+            ],
+            [
+                center[0] - radii[3] * e2[0],
+                center[1] - radii[3] * e2[1],
+                center[2] - radii[3] * e2[2],
+            ],
+        ]
+    };
+    let mut coat_pts = make_asym_ring(upper_c, [0.130, 0.130, 0.085, 0.130]);
+    coat_pts.extend(make_asym_ring(fore_c, [0.130, 0.130, 0.085, 0.130]));
     coat_pts.push([0.05, neck_p[1] + 0.055, neck_p[2] - 0.04]); // collar back-left
     coat_pts.push([0.09, neck_p[1] + 0.050, neck_p[2] - 0.01]); // collar side-left
     let mut coat_j = vec![[j_larm, 0, 0, 0]; 8];
@@ -3976,30 +4003,7 @@ fn frame_height_body_fat_aliases_and_coat_sleeve_collar_fixes() {
     r_coat
         .params
         .insert("outfit.cloak".to_owned(), serde_json::json!("coat"));
-    let ch_coat = bundle
-        .assemble(
-            &r_coat,
-            AssembleOptions {
-                lod: Lod::Low,
-                ..options()
-            },
-        )
-        .unwrap();
 
-    let shirt_g = ch_coat
-        .garments
-        .rigid
-        .iter()
-        .find(|g| g.slot == "top")
-        .expect("fitted shirt");
-    let coat_g = ch_coat
-        .garments
-        .rigid
-        .iter()
-        .find(|g| g.garment == "coat")
-        .expect("fitted coat");
-
-    // Upper-arm ring vertices (0..4): coat must clear tucked shirt sleeve strictly.
     let radial = |p: [f32; 3]| {
         let v = [p[0] - upper_c[0], p[1] - upper_c[1], p[2] - upper_c[2]];
         let along = v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2];
@@ -4008,51 +4012,86 @@ fn frame_height_body_fat_aliases_and_coat_sleeve_collar_fixes() {
         let rz = v[2] - along * ax[2];
         (rx * rx + ry * ry + rz * rz).sqrt()
     };
-    let shirt_max_r = shirt_g.positions.as_chunks::<3>().0[..4]
-        .iter()
-        .map(|&p| radial(p))
-        .fold(0.0f32, f32::max);
-    let coat_min_r = coat_g.positions.as_chunks::<3>().0[..4]
-        .iter()
-        .map(|&p| radial(p))
-        .fold(f32::INFINITY, f32::min);
-    assert!(
-        coat_min_r > shirt_max_r + 0.008,
-        "Low-LOD coat sleeve ({coat_min_r:.4}) must clear tucked shirt sleeve ({shirt_max_r:.4}) by >8mm"
-    );
 
-    // Collar vertices (8..10): zero Head weight, Neck <= 0.15, Shoulder <= 0.25.
-    for v in 8..10 {
-        let mut head_w = 0.0f32;
-        let mut neck_w = 0.0f32;
-        let mut sh_w = 0.0f32;
-        let mut total_w = 0.0f32;
-        for k in 0..4 {
-            let j = coat_g.joints_4[v][k];
-            let w = coat_g.weights_4[v][k];
-            total_w += w;
-            if j == u16::from(j_head) {
-                head_w += w;
-            }
-            if j == u16::from(j_neck) {
-                neck_w += w;
-            }
-            if j == u16::from(j_lsh) {
-                sh_w += w;
-            }
+    // Exercise local per-sector containment and collar weight stabilization on
+    // BOTH Lod::Low and Lod::Medium.
+    for (lod, min_clearance) in [(Lod::Low, 0.008f32), (Lod::Medium, 0.006f32)] {
+        let ch_coat = bundle
+            .assemble(&r_coat, AssembleOptions { lod, ..options() })
+            .unwrap();
+
+        let shirt_g = ch_coat
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.slot == "top")
+            .expect("fitted shirt");
+        let coat_g = ch_coat
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "coat")
+            .expect("fitted coat");
+
+        // Every angular sector on the upper-arm ring (including sector 2, which
+        // started 20 mm inside the shirt while sectors 0,1,3 were 25 mm outside!)
+        // must locally clear the corresponding shirt sector.
+        let shirt_ring = &shirt_g.positions.as_chunks::<3>().0[..4];
+        let coat_ring = &coat_g.positions.as_chunks::<3>().0[..4];
+        for sec in 0..4 {
+            let sr = radial(shirt_ring[sec]);
+            let cr = radial(coat_ring[sec]);
+            assert!(
+                cr > sr + min_clearance,
+                "{lod:?} sector {sec}: coat ({cr:.4}) must locally clear shirt ({sr:.4}) by >{min_clearance:.3}m"
+            );
         }
-        assert!((total_w - 1.0).abs() < 1e-4, "weights must stay normalized");
+        let shirt_max_r = shirt_ring.iter().map(|&p| radial(p)).fold(0.0f32, f32::max);
+        let coat_min_r = coat_ring
+            .iter()
+            .map(|&p| radial(p))
+            .fold(f32::INFINITY, f32::min);
         assert!(
-            head_w < 1e-5,
-            "coat collar must carry zero Head weight, got {head_w}"
+            coat_min_r > shirt_max_r + min_clearance,
+            "{lod:?} coat min ({coat_min_r:.4}) must clear shirt max ({shirt_max_r:.4}) by >{min_clearance:.3}m"
         );
-        assert!(
-            neck_w <= 0.151,
-            "coat collar Neck weight must be <= 0.15, got {neck_w}"
-        );
-        assert!(
-            sh_w <= 0.25,
-            "high inner-collar Shoulder weight must be damped <= 0.25, got {sh_w}"
-        );
+
+        // Collar vertices (8..10): zero Head weight, Neck <= 0.15, Shoulder <= 0.25.
+        for v in 8..10 {
+            let mut head_w = 0.0f32;
+            let mut neck_w = 0.0f32;
+            let mut sh_w = 0.0f32;
+            let mut total_w = 0.0f32;
+            for k in 0..4 {
+                let j = coat_g.joints_4[v][k];
+                let w = coat_g.weights_4[v][k];
+                total_w += w;
+                if j == u16::from(j_head) {
+                    head_w += w;
+                }
+                if j == u16::from(j_neck) {
+                    neck_w += w;
+                }
+                if j == u16::from(j_lsh) {
+                    sh_w += w;
+                }
+            }
+            assert!(
+                (total_w - 1.0).abs() < 1e-4,
+                "{lod:?} weights must stay normalized"
+            );
+            assert!(
+                head_w < 1e-5,
+                "{lod:?} coat collar must carry zero Head weight, got {head_w}"
+            );
+            assert!(
+                neck_w <= 0.151,
+                "{lod:?} coat collar Neck weight must be <= 0.15, got {neck_w}"
+            );
+            assert!(
+                sh_w <= 0.25,
+                "{lod:?} high inner-collar Shoulder weight must be damped <= 0.25, got {sh_w}"
+            );
+        }
     }
 }

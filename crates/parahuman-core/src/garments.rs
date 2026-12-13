@@ -1512,10 +1512,10 @@ fn clear_coat_sleeves_over_tops(
                     p[2] = closest[2] + (p[2] - closest[2]) * scale;
                     changed = true;
                 }
-                if s >= 0.06 * hs
+                if s >= 0.05 * hs
                     && s <= coat_max_s
                     && new_r <= 0.105 * hs
-                    && (aw >= 0.35 || flagged)
+                    && (aw >= 0.25 || flagged)
                 {
                     let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
                         .min(N_BINS - 1);
@@ -1528,7 +1528,7 @@ fn clear_coat_sleeves_over_tops(
         }
 
         // 4. Only expand tight coat sleeve vertices along the cylindrical arm
-        //    tube (`s >= 0.07 * hs`, never the deltoid cap!) where a tucked inner
+        //    tube (`s >= 0.055 * hs`, never the deltoid cap!) where a tucked inner
         //    shirt vertex in the same axial bin & angular neighborhood is closer
         //    than `push_margin`.
         let coat = &mut rigid[coat_idx];
@@ -1536,38 +1536,35 @@ fn clear_coat_sleeves_over_tops(
         for (v, p) in coat.positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let aw = side_arm_weight(coat.joints_4[v], coat.weights_4[v]);
             let flagged = (coat.flags.get(v).copied().unwrap_or(0) & sleeve_flag) != 0;
-            if aw < 0.40 && !flagged {
+            if aw < 0.30 && !flagged {
                 continue;
             }
             let Some((s, total, closest, r, sec)) = project_arm(*p, arm_p, fore_p, hand_p) else {
                 continue;
             };
-            if r < 1e-4 || s < 0.07 * hs || s > coat_max_s {
+            if r < 1e-4 || s < 0.055 * hs || s > coat_max_s {
                 continue;
             }
             let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
                 .min(N_BINS - 1);
             let s_prev = (sec + N_SECTORS - 1) % N_SECTORS;
             let s_next = (sec + 1) % N_SECTORS;
-            let mut inner_r = top_sector_r[b][sec]
-                .max(top_sector_r[b][s_prev] * 0.97)
-                .max(top_sector_r[b][s_next] * 0.97);
-            if b > 0 {
-                inner_r = inner_r.max(top_sector_r[b - 1][sec] * 0.95);
-            }
-            if b + 1 < N_BINS {
-                inner_r = inner_r.max(top_sector_r[b + 1][sec] * 0.95);
+            let b_lo = b.saturating_sub(1);
+            let b_hi = (b + 1).min(N_BINS - 1);
+            let mut inner_r = 0.0f32;
+            for row in &top_sector_r[b_lo..=b_hi] {
+                inner_r = inner_r.max(row[s_prev]).max(row[sec]).max(row[s_next]);
             }
             if inner_r <= 1e-4 {
                 continue;
             }
             let target_r = inner_r + push_margin;
             if r < target_r {
-                let w_s = smoothstep(0.07 * hs, 0.12 * hs, s);
+                let w_s = smoothstep(0.055 * hs, 0.080 * hs, s);
                 let w_a = if flagged {
                     1.0
                 } else {
-                    smoothstep(0.40, 0.65, aw)
+                    smoothstep(0.30, 0.50, aw)
                 };
                 let new_r = r + (target_r - r) * (w_s * w_a);
                 let scale = new_r / r;
