@@ -210,8 +210,8 @@ pub fn default_slot_attach_preset(slot: &str) -> Option<WardrobeAttachSpec> {
         "eyewear" => WardrobeAttachSpec {
             mode: Some("bone-box".to_owned()),
             bone: Some("head".to_owned()),
-            box_min_m: Some([-0.078, 0.018, 0.045]),
-            box_max_m: Some([0.078, 0.068, 0.125]),
+            box_min_m: Some([-0.078, 0.068, -0.022]),
+            box_max_m: Some([0.078, 0.114, 0.110]),
             ..Default::default()
         },
         _ => return None,

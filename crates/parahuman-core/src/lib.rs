@@ -61,6 +61,6 @@ pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
 pub use wardrobe::{
-    apply_hat_crown_tuck, is_head_mounted_piece, measure_skull_bounds, BeltFitInfo, BracerFitInfo,
-    Side, SkullBounds, WardrobePiece, Worn, WornPart,
+    apply_hat_crown_tuck, is_head_mounted_piece, measure_eyewear_landmarks, measure_skull_bounds,
+    BeltFitInfo, BracerFitInfo, EyewearLandmarks, Side, SkullBounds, WardrobePiece, Worn, WornPart,
 };

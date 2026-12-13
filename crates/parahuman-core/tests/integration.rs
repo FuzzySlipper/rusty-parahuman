@@ -494,4 +494,126 @@ fn bundle_end_to_end_when_present() {
             anchor[1]
         );
     }
+
+    // Den #11653: verify face-landmark eyewear fitter on real MPFB2 female & male heads.
+    {
+        use parahuman_core::wardrobe::{fit_wardrobe, BodyRest, PieceMaterial, WardrobePiece};
+        use parahuman_core::{CharacterRecipe, WardrobeFitSpec};
+
+        let raw_positions = vec![
+            [-0.5, -0.185, 0.454],
+            [0.5, -0.185, 0.454],
+            [0.5, 0.185, 0.454],
+            [-0.5, 0.185, 0.454],
+            [-0.5, -0.285, -0.454],
+            [0.5, -0.285, -0.454],
+            [0.5, 0.050, -0.454],
+            [-0.5, 0.050, -0.454],
+        ];
+        let raw_aspect = (0.185 - (-0.285)) / (0.5 - (-0.5));
+        let specs = [WardrobePiece {
+            slot: "eyewear".to_owned(),
+            id: "round-spectacles".to_owned(),
+            fit: WardrobeFitSpec::default(),
+            mirror: false,
+            attach: None,
+            positions: raw_positions,
+            uvs: vec![[0.0, 0.0]; 8],
+            indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            material: PieceMaterial {
+                base_color: [0.8, 0.65, 0.3, 1.0],
+                metallic: 0.7,
+                roughness: 0.3,
+                double_sided: false,
+                texture: None,
+            },
+        }];
+
+        for (label, gender, age, head_size) in
+            [("female", 0.0, 0.32, 1.06), ("male", 1.0, 0.58, 0.94)]
+        {
+            let mut r = CharacterRecipe::default();
+            r.params
+                .insert("body.gender".to_owned(), serde_json::json!(gender));
+            r.params
+                .insert("body.age".to_owned(), serde_json::json!(age));
+            r.params
+                .insert("frame.headSize".to_owned(), serde_json::json!(head_size));
+            let morph = parahuman_core::morph::evaluate_morph(
+                &bundle.mesh,
+                &bundle.targets_macro,
+                &bundle.targets_detail,
+                &r,
+            );
+            let assembled = bundle
+                .assemble(
+                    &r,
+                    AssembleOptions {
+                        lod: Lod::Medium,
+                        build_expressions: false,
+                        compose_skin_size: None,
+                        headless: false,
+                    },
+                )
+                .expect("assemble for eyewear test");
+            let height = assembled.landmarks.bounds_max[1] - assembled.landmarks.bounds_min[1];
+            let worn = fit_wardrobe(
+                &BodyRest {
+                    skin: &morph.skin_positions,
+                    joint_ids: &assembled.skinning.joint_ids,
+                    joint_rest: &assembled.skinning.joint_rest_positions,
+                    height,
+                    landmarks: Some(&assembled.landmarks),
+                    hair_color_hex: None,
+                    beard_color_hex: None,
+                    build_expressions: false,
+                    waist_surface: None,
+                    waist_center_y: None,
+                },
+                &specs,
+                &[0],
+            );
+            let part = &worn.parts[0];
+            let pts = part.positions.as_chunks::<3>().0;
+            let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for p in pts {
+                for a in 0..3 {
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
+                }
+            }
+            let z_front_cut = max[2] - (max[2] - min[2]) * 0.25;
+            let mut fy_min = f32::INFINITY;
+            let mut fy_max = f32::NEG_INFINITY;
+            for p in pts {
+                if p[2] >= z_front_cut {
+                    fy_min = fy_min.min(p[1]);
+                    fy_max = fy_max.max(p[1]);
+                }
+            }
+            let eye_mid = assembled.eye_anchor_rest();
+            let front_rim_mid_y = 0.5 * (fy_min + fy_max);
+            let depth = max[2] - min[2];
+            let fitted_aspect = (max[1] - min[1]) / (max[0] - min[0]);
+            assert!(
+                (front_rim_mid_y - eye_mid[1]).abs() <= 0.002,
+                "real {label}: front_rim_mid_y ({front_rim_mid_y:.4}) vs eye_mid.y ({:.4})",
+                eye_mid[1]
+            );
+            assert!(
+                max[2] > eye_mid[2] + 0.015,
+                "real {label}: bridge max_z ({:.4}) vs eye_mid.z ({:.4})",
+                max[2],
+                eye_mid[2]
+            );
+            assert!(
+                (0.11..=0.17).contains(&depth),
+                "real {label}: depth ({depth:.4} m) outside 0.11..0.17 m"
+            );
+            assert!(
+                (fitted_aspect - raw_aspect).abs() < 1e-4,
+                "real {label}: aspect ratio drift ({fitted_aspect:.4} vs {raw_aspect:.4})"
+            );
+        }
+    }
 }

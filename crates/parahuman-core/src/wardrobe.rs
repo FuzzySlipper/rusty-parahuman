@@ -383,6 +383,141 @@ pub fn measure_skull_bounds(body: &BodyRest<'_>, head: [f32; 3], hs: f32) -> Sku
     }
 }
 
+/// Measured face landmarks for fitting spectacles, goggles, and monocles across
+/// varying `body.gender`, `body.age`, `frame.headSize`, and stature.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::measureEyewearLandmarks`
+/// and `workers/py/wardrobe/fit_wardrobe.py`.
+#[derive(Debug, Clone, Copy)]
+pub struct EyewearLandmarks {
+    pub eye_mid: [f32; 3],
+    pub nose_bridge_z: f32,
+    pub temple_half_x: f32,
+    pub ear_back_z: f32,
+    pub skull_scale: f32,
+}
+
+/// Measures eye midpoint, upper nose-bridge Z (nasion strictly at eye level),
+/// bony temple half-width, and ear-back Z directly from `body.skin` and
+/// `body.landmarks`.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::measureEyewearLandmarks`.
+pub fn measure_eyewear_landmarks(
+    body: &BodyRest<'_>,
+    head: [f32; 3],
+    sk: &SkullBounds,
+) -> EyewearLandmarks {
+    let eye_mid = body.landmarks.map_or(
+        [sk.skull_cx, sk.eye_y, head[2] + 0.078 * sk.skull_scale],
+        FaceLandmarks::eye_anchor_rest,
+    );
+    let mut nose_bridge_z = eye_mid[2] + 0.018 * sk.skull_scale;
+    let mut temple_half_x = (sk.skull_half_x * 0.90).clamp(0.062, 0.092);
+    let ear_back_z = sk.skull_origin[2] - 0.038 * sk.skull_scale;
+
+    let band_y = 0.018 * sk.skull_scale;
+    let bridge_band_y = 0.006 * sk.skull_scale;
+    let z_min_temple = head[2] + 0.015 * sk.skull_scale;
+    let z_max_temple = eye_mid[2] - 0.010 * sk.skull_scale;
+
+    let mut max_bridge_z = f32::NEG_INFINITY;
+    let mut temple_xs: Vec<f32> = Vec::new();
+    for p in body.skin_points() {
+        let dy = (p[1] - eye_mid[1]).abs();
+        if dy > band_y {
+            continue;
+        }
+        let ax = (p[0] - eye_mid[0]).abs();
+        // Strictly measure the upper nose bridge (nasion) right at eye level,
+        // NOT the lower nose tip!
+        if ax < 0.011 * sk.skull_scale && dy <= bridge_band_y && p[2] > head[2] {
+            max_bridge_z = max_bridge_z.max(p[2]);
+        }
+        if p[2] >= z_min_temple && p[2] <= z_max_temple && ax < 0.14 * sk.skull_scale {
+            temple_xs.push(ax);
+        }
+    }
+    if max_bridge_z.is_finite() && max_bridge_z > eye_mid[2] + 0.002 * sk.skull_scale {
+        nose_bridge_z = max_bridge_z;
+    }
+    if temple_xs.len() >= 16 {
+        if let Some(p98) = percentile(&mut temple_xs, 0.98) {
+            temple_half_x = p98.clamp(0.060, 0.098);
+        }
+    }
+
+    EyewearLandmarks {
+        eye_mid,
+        nose_bridge_z,
+        temple_half_x,
+        ear_back_z,
+        skull_scale: sk.skull_scale,
+    }
+}
+
+/// Fits an eyewear piece (spectacles, goggles, monocles) to measured face
+/// landmarks with isotropic lens X:Y scaling, centering the front rim on
+/// `eye_mid.y`, seating the bridge flush in front of the nasion, and spanning
+/// the temple arms cleanly back over the ears.
+///
+/// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::buildFittedEyewearGeoms`.
+fn fit_eyewear(piece: &WardrobePiece, lm: &EyewearLandmarks) -> Geometry {
+    let mut geom = Geometry {
+        positions: piece.positions.clone(),
+        uvs: piece.uvs.clone(),
+        indices: piece.indices.clone(),
+        normals: Vec::new(),
+    };
+    // Apply rotDeg first, then sourceSide == "R" X-mirror (matching Asset Studio).
+    geom.rotate(piece.fit.rot_deg);
+    if piece.fit.source_side.as_deref() == Some("R") {
+        geom = geom.mirrored();
+    }
+
+    let (pmin, pmax) = geom.bounds();
+    let pext = sub(pmax, pmin);
+    let pctr = scale3(add(pmin, pmax), 0.5);
+
+    // Measure the front-rim (lens) vertical midpoint (front 25% of Z vertices)
+    // so lenses center dead-on the pupils even when rear ear hooks drop lower.
+    let z_front_cut = pmax[2] - (pext[2] * 0.25).max(1e-4);
+    let mut front_y_min = f32::INFINITY;
+    let mut front_y_max = f32::NEG_INFINITY;
+    for p in &geom.positions {
+        if p[2] >= z_front_cut {
+            front_y_min = front_y_min.min(p[1]);
+            front_y_max = front_y_max.max(p[1]);
+        }
+    }
+    let front_rim_mid_y = if front_y_min.is_finite() {
+        0.5 * (front_y_min + front_y_max)
+    } else {
+        pctr[1]
+    };
+
+    let sm = piece.fit.scale_mult.unwrap_or([1.0, 1.0, 1.0]);
+    let target_w = 2.0 * lm.temple_half_x * 1.04;
+    let front_bridge_z = lm.nose_bridge_z + 0.005 * lm.skull_scale;
+    let target_d = (0.085 * lm.skull_scale).max(front_bridge_z - lm.ear_back_z);
+
+    // Preserve natural X:Y lens aspect ratio by scaling Y isotropically with X.
+    let sx = (target_w * sm[0]) / pext[0].max(1e-4);
+    let sy = sx * (sm[1] / sm[0].max(1e-4));
+    let sz = (target_d * sm[2]) / pext[2].max(1e-4);
+
+    let off = piece.fit.offset_m.unwrap_or([0.0, 0.0, 0.0]);
+    let ox = off[0] * lm.skull_scale;
+    let oy = off[1] * lm.skull_scale;
+    let oz = off[2] * lm.skull_scale;
+
+    for p in &mut geom.positions {
+        p[0] = lm.eye_mid[0] + (p[0] - pctr[0]) * sx + ox;
+        p[1] = lm.eye_mid[1] + (p[1] - front_rim_mid_y) * sy + oy;
+        p[2] = front_bridge_z + (p[2] - pmax[2]) * sz + oz;
+    }
+    geom
+}
+
 /// Softly tucks hair vertices above `skull_origin.y + tuck_crown_y_m * skull_scale`
 /// radially inward and slightly downward so hair remains visible around the
 /// ears, cheeks, and nape underneath hats without poking through the crown.
@@ -474,7 +609,7 @@ fn mirror_mixamo_joint(joint_id: &str) -> Option<String> {
 /// and `packages/editors/src/parahuman-wardrobe.ts`.
 pub fn is_head_mounted_piece(piece: &WardrobePiece) -> bool {
     match piece.slot.as_str() {
-        "hair" | "beard" | "helmet" | "hat" => true,
+        "hair" | "beard" | "helmet" | "hat" | "eyewear" => true,
         "boots" | "bracers" | "pauldrons" | "belt" => false,
         _ => {
             let preset = default_slot_attach_preset(&piece.slot);
@@ -492,9 +627,9 @@ pub fn is_head_mounted_piece(piece: &WardrobePiece) -> bool {
 /// Fits `equipped` pieces (indices into `pieces`) to `body`.
 ///
 /// Supports specialized fitters for `boots`, `bracers`, `pauldrons`, `belt`,
-/// `helmet`, `hair`, and `beard`, plus a declarative `bone-box` fitter for open
-/// wardrobe slots (`hat`, `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, or
-/// any product-defined custom slot). Evaluates cross-slot `hides_slots` and
+/// `helmet`, `hair`, `beard`, and `eyewear`, plus a declarative `bone-box`
+/// fitter for open wardrobe slots (`hat`, `neck`, `pack`, `satchel`,
+/// `bandolier`, or any product-defined custom slot). Evaluates cross-slot `hides_slots` and
 /// headwear `hair_policy` (`hide` / `keep` / `tuck-crown`) before fitting.
 ///
 /// Ported from Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`.
@@ -719,6 +854,15 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                     }
                 }
                 worn.parts.push(part);
+            }
+            "eyewear" => {
+                let Some(head) = body.joint("mixamorig:Head") else {
+                    continue;
+                };
+                let sk = skull_for(head.1);
+                let lm = measure_eyewear_landmarks(body, head.1, &sk);
+                worn.parts
+                    .push(make_part(None, fit_eyewear(piece, &lm), head.0));
             }
             _ => {
                 // Generic data-driven bone-box fitter for open slots (`hat`,

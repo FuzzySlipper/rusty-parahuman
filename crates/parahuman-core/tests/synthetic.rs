@@ -3140,3 +3140,158 @@ fn headless_fps_mode_culls_head_and_neck_hides_head_slots_and_exports_valid_glb(
         }
     }
 }
+
+#[test]
+fn face_landmark_eyewear_fitter_centers_lenses_on_eyes_and_preserves_aspect_ratio() {
+    use parahuman_core::catalogs::default_slot_attach_preset;
+    use parahuman_core::wardrobe::PieceMaterial;
+
+    // Verify updated fallback preset bounds match Asset Studio.
+    let preset = default_slot_attach_preset("eyewear").expect("eyewear preset");
+    assert_eq!(preset.box_min_m, Some([-0.078, 0.068, -0.022]));
+    assert_eq!(preset.box_max_m, Some([0.078, 0.114, 0.110]));
+
+    let mut bundle = load();
+    // Build a realistic spectacles geometry (`[-0.5..0.5, -0.185..0.185, -0.454..0.454]`)
+    // where the front lens rims are symmetric around y = 0 (`[-0.185..0.185]`)
+    // while rear ear hooks drop lower (`y = -0.285`), verifying front-rim Y
+    // centering and isotropic X:Y scaling.
+    let raw_positions = vec![
+        // Front lens rims (front 25% of Z: z = +0.454)
+        [-0.5, -0.185, 0.454],
+        [0.5, -0.185, 0.454],
+        [0.5, 0.185, 0.454],
+        [-0.5, 0.185, 0.454],
+        // Rear temple ear hooks dropping below lens center (z = -0.454)
+        [-0.5, -0.285, -0.454],
+        [0.5, -0.285, -0.454],
+        [0.5, 0.050, -0.454],
+        [-0.5, 0.050, -0.454],
+    ];
+    let raw_aspect = (0.185 - (-0.285)) / (0.5 - (-0.5));
+    let spectacles = WardrobePiece {
+        slot: "eyewear".to_owned(),
+        id: "round-spectacles".to_owned(),
+        fit: WardrobeFitSpec::default(),
+        mirror: false,
+        attach: None,
+        positions: raw_positions,
+        uvs: vec![[0.0, 0.0]; 8],
+        indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+        material: PieceMaterial {
+            base_color: [0.8, 0.65, 0.3, 1.0],
+            metallic: 0.7,
+            roughness: 0.3,
+            double_sided: false,
+            texture: None,
+        },
+    };
+    bundle.wardrobe.pieces.push(WardrobeIndexEntry {
+        id: "round-spectacles".to_owned(),
+        slot: "eyewear".to_owned(),
+        label: "Round Spectacles".to_owned(),
+        file: "eyewear/round-spectacles.glb".to_owned(),
+        meta: None,
+        mirror: false,
+        tags: Vec::new(),
+        tris: 4,
+        fit: None,
+        attach: None,
+    });
+    bundle.wardrobe_pieces.push(spectacles);
+
+    for (label, gender, age, head_size) in [("female", 0.0, 0.32, 1.06), ("male", 1.0, 0.58, 0.94)]
+    {
+        let mut recipe = CharacterRecipe::default();
+        recipe
+            .params
+            .insert("body.gender".to_owned(), serde_json::json!(gender));
+        recipe
+            .params
+            .insert("body.age".to_owned(), serde_json::json!(age));
+        recipe
+            .params
+            .insert("frame.headSize".to_owned(), serde_json::json!(head_size));
+        recipe
+            .wardrobe
+            .insert("eyewear".to_owned(), "round-spectacles".to_owned());
+
+        let assembled = bundle.assemble(&recipe, options()).unwrap();
+        let eye_mid = assembled.eye_anchor_rest();
+        let head_joint = assembled
+            .skinning
+            .joint_ids
+            .iter()
+            .position(|id| id == "mixamorig:Head")
+            .unwrap() as u16;
+        let part = assembled
+            .wardrobe
+            .parts
+            .iter()
+            .find(|p| bundle.wardrobe_pieces[p.piece].slot == "eyewear")
+            .expect("fitted eyewear part");
+        assert!(
+            part.joints_4.iter().all(|j| j[0] == head_joint),
+            "{label}: eyewear must skin 100% to mixamorig:Head"
+        );
+
+        let pts = part.positions.as_chunks::<3>().0;
+        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in pts {
+            for a in 0..3 {
+                min[a] = min[a].min(p[a]);
+                max[a] = max[a].max(p[a]);
+            }
+        }
+        let z_front_cut = max[2] - (max[2] - min[2]) * 0.25;
+        let mut fy_min = f32::INFINITY;
+        let mut fy_max = f32::NEG_INFINITY;
+        for p in pts {
+            if p[2] >= z_front_cut {
+                fy_min = fy_min.min(p[1]);
+                fy_max = fy_max.max(p[1]);
+            }
+        }
+        let front_rim_mid_y = 0.5 * (fy_min + fy_max);
+        assert!(
+            (front_rim_mid_y - eye_mid[1]).abs() <= 0.002,
+            "{label}: front_rim_mid_y ({front_rim_mid_y:.4}) must sit within ±2mm of eye_mid.y ({:.4})",
+            eye_mid[1]
+        );
+        assert!(
+            max[2] > eye_mid[2] + 0.015,
+            "{label}: bridge max_z ({:.4}) must sit > eye_mid.z + 15mm ({:.4})",
+            max[2],
+            eye_mid[2] + 0.015
+        );
+        let depth = max[2] - min[2];
+        assert!(
+            (0.11..=0.17).contains(&depth),
+            "{label}: eyewear depth ({depth:.4} m) must span 0.11..0.17 m back behind ears"
+        );
+        let fitted_aspect = (max[1] - min[1]) / (max[0] - min[0]);
+        assert!(
+            (fitted_aspect - raw_aspect).abs() < 1e-4,
+            "{label}: isotropic X:Y aspect ratio must be preserved ({fitted_aspect:.4} vs {raw_aspect:.4})"
+        );
+
+        // Also verify headless mode omits eyewear automatically.
+        let headless = bundle
+            .assemble(
+                &recipe,
+                AssembleOptions {
+                    headless: true,
+                    ..options()
+                },
+            )
+            .unwrap();
+        assert!(
+            !headless
+                .wardrobe
+                .parts
+                .iter()
+                .any(|p| bundle.wardrobe_pieces[p.piece].slot == "eyewear"),
+            "{label}: headless mode must omit eyewear"
+        );
+    }
+}
