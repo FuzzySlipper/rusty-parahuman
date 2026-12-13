@@ -923,5 +923,153 @@ fn bundle_end_to_end_when_present() {
                 "{lod:?} coat high inner-collar Shoulder weight must be <= 0.25, got {max_collar_sh}"
             );
         }
+
+        // Den #11659: real-bundle regression for welded coat armhole seams,
+        // shirt tucked inside skirt:long, and skirt:long A-line hem flare.
+        let mut r_pelisse = r_short_heavy.clone();
+        r_pelisse
+            .params
+            .insert("outfit.bottom".to_owned(), serde_json::json!("long-skirt"));
+        for lod in [Lod::Low, Lod::Medium] {
+            let assembled = bundle
+                .assemble(
+                    &r_pelisse,
+                    AssembleOptions {
+                        lod,
+                        build_expressions: false,
+                        compose_skin_size: None,
+                        headless: false,
+                    },
+                )
+                .expect("assemble shirt + skirt:long + coat");
+            let skirt = assembled
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.garment == "skirt")
+                .expect("skirt:long");
+            let shirt = assembled
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.garment == "shirt")
+                .expect("shirt");
+            let coat = assembled
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.garment == "coat")
+                .expect("coat");
+
+            // 1. Skirt:long hem flares strictly wider than knee band.
+            let sk_pts = skirt.positions.as_chunks::<3>().0;
+            let mut y_min = f32::INFINITY;
+            let mut y_max = f32::NEG_INFINITY;
+            let mut cx = 0.0f32;
+            for p in sk_pts {
+                y_min = y_min.min(p[1]);
+                y_max = y_max.max(p[1]);
+                cx += p[0];
+            }
+            cx /= sk_pts.len() as f32;
+            let span = y_max - y_min;
+            let knee_rx = sk_pts
+                .iter()
+                .filter(|p| p[1] >= y_min + 0.35 * span && p[1] <= y_min + 0.55 * span)
+                .map(|p| (p[0] - cx).abs())
+                .fold(0.0f32, f32::max);
+            let hem_rx = sk_pts
+                .iter()
+                .filter(|p| p[1] <= y_min + 0.15 * span)
+                .map(|p| (p[0] - cx).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                hem_rx > knee_rx + 0.005,
+                "{lod:?} skirt:long hem ({hem_rx:.4}) must flare wider than knee ({knee_rx:.4})"
+            );
+
+            // 2. Shirt torso is tucked cleanly inside skirt:long waistband.
+            let sh_pts = shirt.positions.as_chunks::<3>().0;
+            let mut sh_torso_min_y = f32::INFINITY;
+            for &idx in &shirt.indices {
+                let v = idx as usize;
+                let flagged_sleeve = (shirt.flags[v]
+                    & (parahuman_core::garments::FLAG_SLEEVE_L
+                        | parahuman_core::garments::FLAG_SLEEVE_R))
+                    != 0;
+                if !flagged_sleeve && (sh_pts[v][0] - cx).abs() < 0.20 {
+                    sh_torso_min_y = sh_torso_min_y.min(sh_pts[v][1]);
+                }
+            }
+            assert!(
+                sh_torso_min_y >= y_max - 0.08,
+                "{lod:?} shirt torso ({sh_torso_min_y:.4}) must tuck inside skirt:long waistband (top={y_max:.4})"
+            );
+
+            // 3. Coat cross-component armhole seam vertices remain welded (<2mm).
+            let c_pts = coat.positions.as_chunks::<3>().0;
+            let nv = c_pts.len();
+            let mut parent: Vec<usize> = (0..nv).collect();
+            let find = |parent: &mut [usize], mut x: usize| -> usize {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            };
+            let mut edge_cnt: std::collections::HashMap<(usize, usize), usize> =
+                std::collections::HashMap::new();
+            for tri in coat.indices.as_chunks::<3>().0 {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let e = if u < v { (u, v) } else { (v, u) };
+                    *edge_cnt.entry(e).or_default() += 1;
+                    let ru = find(&mut parent, u);
+                    let rv = find(&mut parent, v);
+                    if ru != rv {
+                        parent[ru] = rv;
+                    }
+                }
+            }
+            let mut bverts = std::collections::BTreeSet::new();
+            for ((u, v), cnt) in edge_cnt {
+                if cnt == 1 {
+                    bverts.insert(u);
+                    bverts.insert(v);
+                }
+            }
+            let arm_bv: Vec<usize> = bverts
+                .into_iter()
+                .filter(|&v| {
+                    let p = c_pts[v];
+                    (0.14..=0.28).contains(&p[0].abs()) && (1.15..=1.45).contains(&p[1])
+                })
+                .collect();
+            let mut tight = 0usize;
+            let mut torn = 0usize;
+            for &v in &arm_bv {
+                let rv = find(&mut parent, v);
+                let mut best = f32::INFINITY;
+                for &u in &arm_bv {
+                    if find(&mut parent, u) == rv {
+                        continue;
+                    }
+                    let d = ((c_pts[v][0] - c_pts[u][0]).powi(2)
+                        + (c_pts[v][1] - c_pts[u][1]).powi(2)
+                        + (c_pts[v][2] - c_pts[u][2]).powi(2))
+                    .sqrt();
+                    best = best.min(d);
+                }
+                if best < 0.002 {
+                    tight += 1;
+                } else if (0.005..0.06).contains(&best) {
+                    torn += 1;
+                }
+            }
+            assert!(
+                tight >= 80 && torn <= 6,
+                "{lod:?} coat armhole seams must stay welded: tight(<2mm)={tight}, torn(>=5mm)={torn}"
+            );
+        }
     }
 }

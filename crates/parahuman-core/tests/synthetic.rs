@@ -4095,3 +4095,335 @@ fn frame_height_body_fat_aliases_and_coat_sleeve_collar_fixes() {
         }
     }
 }
+
+#[test]
+fn coat_seam_welding_shirt_in_skirt_tuck_and_long_skirt_flare() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate};
+    use parahuman_core::garments::FLAG_OUTER_SHELL;
+
+    let mut bundle = load();
+    let base = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    let s0 = [
+        base.body.positions[0],
+        base.body.positions[1],
+        base.body.positions[2],
+    ];
+    let j_idx = |name: &str| -> u8 {
+        base.skinning
+            .joint_ids
+            .iter()
+            .position(|id| id == name)
+            .unwrap() as u8
+    };
+    let j_spine2 = j_idx("mixamorig:Spine2");
+    let j_lsh = j_idx("mixamorig:LeftShoulder");
+    let j_larm = j_idx("mixamorig:LeftArm");
+    let j_hips = j_idx("mixamorig:Hips");
+
+    let make_lod = |pts: &[[f32; 3]],
+                    tri: Vec<u16>,
+                    joints: Vec<[u8; 4]>,
+                    weights: Vec<[f32; 4]>|
+     -> GarmentLodMesh {
+        let nv = pts.len();
+        let mut offset = Vec::with_capacity(nv * 3);
+        for p in pts {
+            offset.extend_from_slice(&[p[0] - s0[0], p[1] - s0[1], p[2] - s0[2]]);
+        }
+        GarmentLodMesh {
+            verts: nv,
+            triangles: tri.len() / 3,
+            outer_verts: nv,
+            uv: vec![0.5; nv * 2],
+            uv_v1: None,
+            tri,
+            src_v: vec![0u16; nv],
+            src_w: vec![1.0f32; nv],
+            offset,
+            joints: joints.into_iter().flatten().collect(),
+            weights: weights.into_iter().flatten().collect(),
+            flags: vec![FLAG_OUTER_SHELL; nv],
+            pin_weights: None,
+            pin_joints: None,
+        }
+    };
+
+    // 1. Long skirt with an inward-tapered barrel hem (`r=0.16` waist, `r=0.22`
+    //    knee, `r=0.19` ankle): `flare_long_skirt_hem` must flare the ankle
+    //    strictly wider than the knee.
+    let mut skirt_pts = Vec::new();
+    let rings = [(1.05f32, 0.16f32), (0.55f32, 0.22f32), (0.12f32, 0.19f32)];
+    for (y, r) in rings {
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            skirt_pts.push([r * ang.cos(), y, r * ang.sin()]);
+        }
+    }
+    let mut skirt_tri = Vec::new();
+    for band in 0..2u16 {
+        let b0 = band * 8;
+        let b1 = (band + 1) * 8;
+        for k in 0..8u16 {
+            let kn = (k + 1) % 8;
+            skirt_tri.extend_from_slice(&[b0 + k, b0 + kn, b1 + k, b0 + kn, b1 + kn, b1 + k]);
+        }
+    }
+    let skirt_lod = make_lod(
+        &skirt_pts,
+        skirt_tri,
+        vec![[j_hips, 0, 0, 0]; skirt_pts.len()],
+        vec![[1.0, 0.0, 0.0, 0.0]; skirt_pts.len()],
+    );
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "skirt:long".to_owned(),
+        GarmentTemplate {
+            id: "skirt:long".to_owned(),
+            garment: "skirt".to_owned(),
+            slot: "bottom".to_owned(),
+            variant: "long".to_owned(),
+            sleeve: String::new(),
+            hem: "long".to_owned(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: skirt_lod.clone(),
+            medium: skirt_lod,
+        },
+    );
+
+    // 2. Shirt extending below skirt waistband (y=1.35 -> 1.04 -> 0.90 -> 0.72):
+    //    when paired with `skirt:long`, lower shirt-tail triangles below
+    //    `tuck_y` must be culled and surviving torso vertices tucked inside.
+    let mut shirt_pts = Vec::new();
+    for (y, r) in [
+        (1.35f32, 0.16f32),
+        (1.04f32, 0.17f32),
+        (0.90f32, 0.18f32),
+        (0.72f32, 0.18f32),
+    ] {
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            shirt_pts.push([r * ang.cos(), y, r * ang.sin()]);
+        }
+    }
+    let mut shirt_tri = Vec::new();
+    for band in 0..3u16 {
+        let b0 = band * 8;
+        let b1 = (band + 1) * 8;
+        for k in 0..8u16 {
+            let kn = (k + 1) % 8;
+            shirt_tri.extend_from_slice(&[b0 + k, b0 + kn, b1 + k, b0 + kn, b1 + kn, b1 + k]);
+        }
+    }
+    let shirt_lod = make_lod(
+        &shirt_pts,
+        shirt_tri.clone(),
+        vec![[j_spine2, 0, 0, 0]; shirt_pts.len()],
+        vec![[1.0, 0.0, 0.0, 0.0]; shirt_pts.len()],
+    );
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "shirt".to_owned(),
+        GarmentTemplate {
+            id: "shirt".to_owned(),
+            garment: "shirt".to_owned(),
+            slot: "top".to_owned(),
+            variant: "default".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: shirt_lod.clone(),
+            medium: shirt_lod.clone(),
+        },
+    );
+    // Identical geometry registered as `tunic` to confirm `tunic` stays untucked!
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "tunic".to_owned(),
+        GarmentTemplate {
+            id: "tunic".to_owned(),
+            garment: "tunic".to_owned(),
+            slot: "top".to_owned(),
+            variant: "default".to_owned(),
+            sleeve: "short".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: shirt_lod.clone(),
+            medium: shirt_lod,
+        },
+    );
+
+    // 3. Two-component `cloak:coat` sharing a coincident seam pair (v1 on
+    //    torso quad, v4 on sleeve quad, identical 3D coords, different indices
+    //    and slightly mismatched initial weights). `clear_cloak_over_points`
+    //    must keep the seam coincident and `sync_welded_seam_weights` must
+    //    unify their skinning weights.
+    let seam_a = [0.165f32, 1.34f32, 0.04f32];
+    let seam_b = [0.165f32, 1.24f32, 0.04f32];
+    let coat_pts = vec![
+        // Torso quad (indices 0..4), penetrates the 0.16 m shirt slightly at z=0.04
+        [0.08, 1.34, 0.14],
+        seam_a,
+        seam_b,
+        [0.08, 1.24, 0.14],
+        // Separate UV-seam sleeve quad (indices 4..8), coincident at seam_a/seam_b!
+        seam_a,
+        [0.26, 1.34, 0.02],
+        [0.26, 1.24, 0.02],
+        seam_b,
+    ];
+    let coat_tri = vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6];
+    let coat_j = vec![
+        [j_spine2, 0, 0, 0],
+        [j_lsh, j_spine2, 0, 0],
+        [j_lsh, j_spine2, 0, 0],
+        [j_spine2, 0, 0, 0],
+        [j_larm, j_lsh, 0, 0],
+        [j_larm, 0, 0, 0],
+        [j_larm, 0, 0, 0],
+        [j_larm, j_lsh, 0, 0],
+    ];
+    let coat_w = vec![
+        [1.0, 0.0, 0.0, 0.0],
+        [0.6, 0.4, 0.0, 0.0],
+        [0.6, 0.4, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.7, 0.3, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.7, 0.3, 0.0, 0.0],
+    ];
+    let coat_lod = make_lod(&coat_pts, coat_tri, coat_j, coat_w);
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "cloak:coat".to_owned(),
+        GarmentTemplate {
+            id: "cloak:coat".to_owned(),
+            garment: "coat".to_owned(),
+            slot: "cloak".to_owned(),
+            variant: "coat".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: coat_lod.clone(),
+            medium: coat_lod,
+        },
+    );
+
+    let mut r_shirt = CharacterRecipe::default();
+    r_shirt
+        .params
+        .insert("outfit.top".to_owned(), serde_json::json!("shirt"));
+    r_shirt
+        .params
+        .insert("outfit.bottom".to_owned(), serde_json::json!("long-skirt"));
+    r_shirt
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("coat"));
+
+    for lod in [Lod::Low, Lod::Medium] {
+        let ch = bundle
+            .assemble(&r_shirt, AssembleOptions { lod, ..options() })
+            .unwrap();
+        let skirt = ch
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "skirt")
+            .unwrap();
+        let shirt = ch
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "shirt")
+            .unwrap();
+        let coat = ch
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "coat")
+            .unwrap();
+
+        // A. Skirt ankle hem must flare wider than knee ring (`0.22 m` -> hem > knee).
+        let sk_pts = skirt.positions.as_chunks::<3>().0;
+        let knee_r = sk_pts[8..16]
+            .iter()
+            .map(|p| (p[0] * p[0] + p[2] * p[2]).sqrt())
+            .fold(0.0f32, f32::max);
+        let hem_r = sk_pts[16..24]
+            .iter()
+            .map(|p| (p[0] * p[0] + p[2] * p[2]).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(
+            hem_r > knee_r + 0.01,
+            "{lod:?} skirt:long ankle hem ({hem_r:.4}) must flare wider than knee ({knee_r:.4})"
+        );
+
+        // B. Shirt lower-hem triangles below skirt waistband must be culled / tucked.
+        let sh_pts = shirt.positions.as_chunks::<3>().0;
+        let min_used_y = shirt
+            .indices
+            .iter()
+            .map(|&i| sh_pts[i as usize][1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_used_y > 0.98,
+            "{lod:?} shirt paired with skirt:long must tuck inside waistband (min_y={min_used_y:.4})"
+        );
+        assert!(
+            shirt.indices.len() < shirt_tri.len(),
+            "{lod:?} lower shirt-tail triangles below tuck flange should be culled"
+        );
+
+        // C. Coat cross-panel seam pairs (1<->4 and 2<->7) must stay welded (<1mm)
+        //    and share unified skinning weights.
+        let c_pts = coat.positions.as_chunks::<3>().0;
+        for (a, b) in [(1usize, 4usize), (2usize, 7usize)] {
+            let gap = ((c_pts[a][0] - c_pts[b][0]).powi(2)
+                + (c_pts[a][1] - c_pts[b][1]).powi(2)
+                + (c_pts[a][2] - c_pts[b][2]).powi(2))
+            .sqrt();
+            assert!(
+                gap < 0.001,
+                "{lod:?} coat UV seam pair ({a},{b}) must remain welded, got gap={gap:.5}m"
+            );
+            assert_eq!(
+                coat.joints_4[a], coat.joints_4[b],
+                "{lod:?} welded seam pair ({a},{b}) must share identical joint indices"
+            );
+            for k in 0..4 {
+                assert!(
+                    (coat.weights_4[a][k] - coat.weights_4[b][k]).abs() < 1e-4,
+                    "{lod:?} welded seam pair ({a},{b}) must share identical weights"
+                );
+            }
+        }
+    }
+
+    // D. `tunic` over `skirt:long` must NOT be culled/tucked (remains untucked over-garment).
+    let mut r_tunic = r_shirt.clone();
+    r_tunic
+        .params
+        .insert("outfit.top".to_owned(), serde_json::json!("tunic"));
+    let ch_tunic = bundle.assemble(&r_tunic, options()).unwrap();
+    let tunic = ch_tunic
+        .garments
+        .rigid
+        .iter()
+        .find(|g| g.garment == "tunic")
+        .unwrap();
+    assert_eq!(
+        tunic.indices.len(),
+        shirt_tri.len(),
+        "tunic over skirt:long must keep its full untucked lower hem"
+    );
+}

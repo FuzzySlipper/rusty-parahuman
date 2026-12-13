@@ -181,11 +181,36 @@ pub fn fit_garments(
                 skin_positions,
                 &skin_normals,
             );
-            let indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
-            if slot == "top"
-                && clear_top_over_skirt(&mut positions, &normals, &indices, &out.rigid, lod)
+            let mut indices: Vec<u32> = lod_mesh.tri.iter().map(|&i| u32::from(i)).collect();
+            if slot == "bottom"
+                && template.garment == "skirt"
+                && (template.hem == "long"
+                    || template.variant == "long"
+                    || template.id == "skirt:long")
+                && flare_long_skirt_hem(&mut positions)
             {
                 normals = compute_smooth_normals(&positions, &indices);
+            }
+            if slot == "top" {
+                let has_skirt = out
+                    .rigid
+                    .iter()
+                    .any(|g| g.slot == "bottom" && g.garment == "skirt");
+                if template.garment == "shirt" && has_skirt {
+                    if tuck_shirt_into_skirt(
+                        &mut positions,
+                        &mut indices,
+                        &lod_mesh.flags,
+                        &out.rigid,
+                        skin_positions,
+                        body_h,
+                    ) {
+                        normals = compute_smooth_normals(&positions, &indices);
+                    }
+                } else if clear_top_over_skirt(&mut positions, &normals, &indices, &out.rigid, lod)
+                {
+                    normals = compute_smooth_normals(&positions, &indices);
+                }
             }
             if slot == "armor"
                 && clear_armor_over_inner_garments(
@@ -202,8 +227,8 @@ pub fn fit_garments(
             {
                 normals = compute_smooth_normals(&positions, &indices);
             }
-            if slot == "cloak"
-                && clear_cloak_over_inner_garments(
+            if slot == "cloak" {
+                let mut cloak_changed = clear_cloak_over_inner_garments(
                     &template.garment,
                     &mut positions,
                     &normals,
@@ -211,9 +236,24 @@ pub fn fit_garments(
                     &out.rigid,
                     &skinning.joint_ids,
                     lod,
-                )
-            {
-                normals = compute_smooth_normals(&positions, &indices);
+                );
+                if template.garment == "coat"
+                    && !out.rigid.iter().any(|g| g.slot == "armor")
+                    && soften_coat_shoulder_shelf(
+                        &mut positions,
+                        &normals,
+                        &out.rigid,
+                        skin_positions,
+                        &skinning.joint_ids,
+                        &skinning.joint_rest_positions,
+                        body_h,
+                    )
+                {
+                    cloak_changed = true;
+                }
+                if cloak_changed {
+                    normals = compute_smooth_normals(&positions, &indices);
+                }
             }
 
             // Collect waist-band vertices from non-cloak torso/armor garments for
@@ -365,6 +405,13 @@ pub fn fit_garments(
                         &skinning.joint_rest_positions,
                         body_h,
                     );
+                    sync_welded_seam_weights(
+                        &positions,
+                        &normals,
+                        &mut joints_4,
+                        &mut weights_4,
+                        skinning.joint_ids.len(),
+                    );
                 }
                 out.rigid.push(FittedGarment {
                     id: template.id.clone(),
@@ -460,13 +507,33 @@ pub fn tuck_garment_waist_under_belt(
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
+    let shirt_tucked_in_skirt = garments
+        .rigid
+        .iter()
+        .any(|g| g.slot == "top" && g.garment == "shirt")
+        && garments
+            .rigid
+            .iter()
+            .any(|g| g.slot == "bottom" && g.garment == "skirt");
     for garment in &mut garments.rigid {
         let (target_rx, target_rz, pad_below, pad_above) = match garment.slot.as_str() {
+            "top" if shirt_tucked_in_skirt && garment.garment == "shirt" => (
+                (belt.inner_rx - BELT_CINCH_BOTTOM_INSET_M * hs).max(0.03),
+                (belt.inner_rz - BELT_CINCH_BOTTOM_INSET_M * hs).max(0.025),
+                BELT_CINCH_TOP_PAD_BELOW_M * hs,
+                BELT_CINCH_TOP_PAD_ABOVE_M * hs,
+            ),
             "top" => (
                 belt.inner_rx,
                 belt.inner_rz,
                 BELT_CINCH_TOP_PAD_BELOW_M * hs,
                 BELT_CINCH_TOP_PAD_ABOVE_M * hs,
+            ),
+            "bottom" if shirt_tucked_in_skirt && garment.garment == "skirt" => (
+                belt.inner_rx,
+                belt.inner_rz,
+                BELT_CINCH_BOTTOM_PAD_BELOW_M * hs,
+                BELT_CINCH_BOTTOM_PAD_ABOVE_M * hs,
             ),
             "bottom" => (
                 (belt.inner_rx - BELT_CINCH_BOTTOM_INSET_M * hs).max(0.03),
@@ -1530,16 +1597,22 @@ fn clear_coat_sleeves_over_tops(
         // 4. Only expand tight coat sleeve vertices along the cylindrical arm
         //    tube (`s >= 0.055 * hs`, never the deltoid cap!) where a tucked inner
         //    shirt vertex in the same axial bin & angular neighborhood is closer
-        //    than `push_margin`.
+        //    than `push_margin`. Group by welded UV-seam representatives so
+        //    adjacent sleeve/armhole panels expand identically together without
+        //    cracking UV seams open.
         let coat = &mut rigid[coat_idx];
+        let coat_rep = build_weld_groups(&coat.positions, &coat.normals, 0.0025);
+        let nv_coat = coat.positions.len() / 3;
+        let mut rep_disp = vec![[0.0f32; 3]; nv_coat];
+        let mut rep_disp_len = vec![0.0f32; nv_coat];
         let mut coat_changed = false;
-        for (v, p) in coat.positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        for (v, &p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
             let aw = side_arm_weight(coat.joints_4[v], coat.weights_4[v]);
             let flagged = (coat.flags.get(v).copied().unwrap_or(0) & sleeve_flag) != 0;
             if aw < 0.30 && !flagged {
                 continue;
             }
-            let Some((s, total, closest, r, sec)) = project_arm(*p, arm_p, fore_p, hand_p) else {
+            let Some((s, total, closest, r, sec)) = project_arm(p, arm_p, fore_p, hand_p) else {
                 continue;
             };
             if r < 1e-4 || s < 0.055 * hs || s > coat_max_s {
@@ -1566,15 +1639,30 @@ fn clear_coat_sleeves_over_tops(
                 } else {
                     smoothstep(0.30, 0.50, aw)
                 };
-                let new_r = r + (target_r - r) * (w_s * w_a);
-                let scale = new_r / r;
-                p[0] = closest[0] + (p[0] - closest[0]) * scale;
-                p[1] = closest[1] + (p[1] - closest[1]) * scale;
-                p[2] = closest[2] + (p[2] - closest[2]) * scale;
-                coat_changed = true;
+                let delta = (target_r - r) * (w_s * w_a);
+                let rep = coat_rep[v];
+                if delta > rep_disp_len[rep] {
+                    let inv_r = 1.0 / r;
+                    rep_disp[rep] = [
+                        (p[0] - closest[0]) * inv_r * delta,
+                        (p[1] - closest[1]) * inv_r * delta,
+                        (p[2] - closest[2]) * inv_r * delta,
+                    ];
+                    rep_disp_len[rep] = delta;
+                    coat_changed = true;
+                }
             }
         }
         if coat_changed {
+            for (v, p) in coat.positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let rep = coat_rep[v];
+                if rep_disp_len[rep] > 0.0 {
+                    let d = rep_disp[rep];
+                    p[0] += d[0];
+                    p[1] += d[1];
+                    p[2] += d[2];
+                }
+            }
             coat.normals = compute_smooth_normals(&coat.positions, &coat.indices);
         }
     }
@@ -1810,17 +1898,24 @@ fn clear_cloak_over_points(
     let pos_chunks = cloak_positions.as_chunks::<3>().0;
     let nrm_chunks = cloak_normals.as_chunks::<3>().0;
 
-    // Build 1-ring vertex adjacency from the cloak's triangles so push
-    // directions and displacement magnitudes vary smoothly across neighbouring
-    // vertices.
+    // Weld coincident same-side vertices across UV/pattern seams (within 2.5 mm)
+    // so adjacent garment panels (e.g. coat torso and sleeves across the armhole
+    // seam) share welded adjacency, smoothed normals, and identical displacements
+    // instead of tearing open along UV seams.
+    let rep = build_weld_groups(cloak_positions, cloak_normals, 0.0025);
+
+    // Build 1-ring welded adjacency so push directions and displacement
+    // magnitudes propagate smoothly across both interior edges and UV seams.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut add_edge = |a: usize, b: usize| {
-        if a != b {
-            if !adj[a].contains(&b) {
-                adj[a].push(b);
+        let ra = rep[a];
+        let rb = rep[b];
+        if ra != rb {
+            if !adj[ra].contains(&rb) {
+                adj[ra].push(rb);
             }
-            if !adj[b].contains(&a) {
-                adj[b].push(a);
+            if !adj[rb].contains(&ra) {
+                adj[rb].push(ra);
             }
         }
     };
@@ -1831,23 +1926,38 @@ fn clear_cloak_over_points(
         add_edge(c, a);
     }
 
-    // Smooth push directions across 2 rings BEFORE measuring penetration so
-    // folded hem/collar boundary normals align with the surrounding panel and
-    // displacement runs along the exact axis penetration was measured on.
-    let mut dirs: Vec<[f32; 3]> = nrm_chunks
-        .iter()
-        .map(|&n| {
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if len > 1e-5 {
-                [n[0] / len, n[1] / len, n[2] / len]
-            } else {
-                [0.0, 0.0, 0.0]
-            }
-        })
-        .collect();
+    // Accumulate welded initial normals across coincident seam vertices, then
+    // smooth push directions across 2 rings BEFORE measuring penetration so
+    // folded hem/collar/armhole seam normals align smoothly across panels.
+    let mut dirs = vec![[0.0f32; 3]; nv];
+    for (v, &n) in nrm_chunks.iter().enumerate() {
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 1e-5 {
+            let r = rep[v];
+            dirs[r][0] += n[0] / len;
+            dirs[r][1] += n[1] / len;
+            dirs[r][2] += n[2] / len;
+        }
+    }
+    for (v, d) in dirs.iter_mut().enumerate() {
+        if rep[v] != v {
+            continue;
+        }
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 1e-5 {
+            d[0] /= len;
+            d[1] /= len;
+            d[2] /= len;
+        } else {
+            *d = [0.0, 0.0, 0.0];
+        }
+    }
     let mut dirs_next = vec![[0.0f32; 3]; nv];
     for _ in 0..2 {
         for v in 0..nv {
+            if rep[v] != v {
+                continue;
+            }
             let mut sx = dirs[v][0];
             let mut sy = dirs[v][1];
             let mut sz = dirs[v][2];
@@ -1871,6 +1981,9 @@ fn clear_cloak_over_points(
     // opening; push them forward (+Z) out over the inner shirt instead.
     if clamp_front_inward_x {
         for v in 0..nv {
+            if rep[v] != v {
+                continue;
+            }
             let rx = pos_chunks[v][0] - cx;
             let rz = pos_chunks[v][2] - cz;
             if rz > 0.02 && rx.abs() > 0.025 && rx * dirs[v][0] < 0.0 {
@@ -1902,11 +2015,12 @@ fn clear_cloak_over_points(
     let mut any_push = false;
 
     for v in 0..nv {
+        let r = rep[v];
         let p = pos_chunks[v];
         if p[1] < y_min - r_outer || p[1] > y_max + r_outer {
             continue;
         }
-        let n = dirs[v];
+        let n = dirs[r];
         if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 0.25 {
             continue;
         }
@@ -1956,8 +2070,8 @@ fn clear_cloak_over_points(
                 need = need.max((h + margin) * wt);
             }
         }
-        if need > 0.0 {
-            raw_push[v] = need;
+        if need > raw_push[r] {
+            raw_push[r] = need;
             any_push = true;
         }
     }
@@ -1965,13 +2079,17 @@ fn clear_cloak_over_points(
         return false;
     }
 
-    // Propagate and relax the scalar push field while preserving >= raw_push[v]
-    // everywhere: 4 ramp passes spread lifts smoothly into adjacent skirt/collar
-    // rings, followed by 4 clamped Laplacian passes for smooth curvature.
+    // Propagate and relax the scalar push field on the welded graph while
+    // preserving >= raw_push[r] everywhere: 4 ramp passes spread lifts smoothly
+    // into adjacent skirt/collar/sleeve rings, followed by 4 clamped Laplacian
+    // passes for smooth curvature.
     let mut push = raw_push.clone();
     let mut push_next = vec![0.0f32; nv];
     for _ in 0..4 {
         for v in 0..nv {
+            if rep[v] != v {
+                continue;
+            }
             if adj[v].is_empty() {
                 push_next[v] = push[v];
             } else {
@@ -1983,6 +2101,9 @@ fn clear_cloak_over_points(
     }
     for _ in 0..4 {
         for v in 0..nv {
+            if rep[v] != v {
+                continue;
+            }
             if adj[v].is_empty() {
                 push_next[v] = push[v];
             } else {
@@ -1999,12 +2120,505 @@ fn clear_cloak_over_points(
         .iter_mut()
         .enumerate()
     {
-        let amt = push[v];
+        let r = rep[v];
+        let amt = push[r];
         if amt > 0.0 {
-            let d = dirs[v];
+            let d = dirs[r];
             p[0] += d[0] * amt;
             p[1] += d[1] * amt;
             p[2] += d[2] * amt;
+        }
+    }
+    true
+}
+
+/// Group coincident same-side vertices (within `tol` meters and normal dot
+/// `> -0.25`) into deterministic equivalence classes `rep[v]` using a spatial
+/// hash grid (`O(N)`). Prevents UV/pattern seam tearing across garment panels
+/// while keeping back-to-back solidified plate walls distinct.
+fn build_weld_groups(positions: &[f32], normals: &[f32], tol: f32) -> Vec<usize> {
+    use std::collections::HashMap;
+    let nv = positions.len() / 3;
+    let mut parent: Vec<usize> = (0..nv).collect();
+    if nv == 0 || tol <= 0.0 {
+        return parent;
+    }
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let pos_c = positions.as_chunks::<3>().0;
+    let nrm_c = normals.as_chunks::<3>().0;
+    let inv_cell = 1.0 / tol;
+    let tol_sq = tol * tol;
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(nv);
+
+    for (v, &p) in pos_c.iter().enumerate() {
+        let cx = (p[0] * inv_cell).floor() as i32;
+        let cy = (p[1] * inv_cell).floor() as i32;
+        let cz = (p[2] * inv_cell).floor() as i32;
+        let nv_v = nrm_c.get(v).copied().unwrap_or([0.0; 3]);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &u in bucket {
+                            let q = pos_c[u];
+                            let d2 = (p[0] - q[0]).powi(2)
+                                + (p[1] - q[1]).powi(2)
+                                + (p[2] - q[2]).powi(2);
+                            if d2 > tol_sq {
+                                continue;
+                            }
+                            let nv_u = nrm_c.get(u).copied().unwrap_or([0.0; 3]);
+                            let dot = nv_v[0] * nv_u[0] + nv_v[1] * nv_u[1] + nv_v[2] * nv_u[2];
+                            let len_v = nv_v[0] * nv_v[0] + nv_v[1] * nv_v[1] + nv_v[2] * nv_v[2];
+                            let len_u = nv_u[0] * nv_u[0] + nv_u[1] * nv_u[1] + nv_u[2] * nv_u[2];
+                            if len_v > 1e-6 && len_u > 1e-6 && dot < -0.25 * (len_v * len_u).sqrt()
+                            {
+                                continue;
+                            }
+                            let ru = find(&mut parent, u);
+                            let rv = find(&mut parent, v);
+                            if ru != rv {
+                                if ru < rv {
+                                    parent[rv] = ru;
+                                } else {
+                                    parent[ru] = rv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry((cx, cy, cz)).or_default().push(v);
+    }
+    for v in 0..nv {
+        parent[v] = find(&mut parent, v);
+    }
+    parent
+}
+
+/// Unify skinning weights across coincident UV/pattern seam vertices (within
+/// `2.5 mm`) on fitted coats so re-posing from A-pose to T-pose and Mixamo
+/// animations move both sides of every armhole and shoulder seam identically.
+fn sync_welded_seam_weights(
+    positions: &[f32],
+    normals: &[f32],
+    joints_4: &mut [[u16; 4]],
+    weights_4: &mut [[f32; 4]],
+    n_joints: usize,
+) {
+    let rep = build_weld_groups(positions, normals, 0.0025);
+    let nv = joints_4.len();
+    let mut group_counts = vec![0usize; nv];
+    for &r in &rep {
+        group_counts[r] += 1;
+    }
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (v, &r) in rep.iter().enumerate() {
+        if group_counts[r] > 1 {
+            members[r].push(v);
+        }
+    }
+    let mut accum = vec![0.0f32; n_joints];
+    for grp in &members {
+        if grp.len() < 2 {
+            continue;
+        }
+        // Skip groups whose weights already match identically.
+        let first_j = joints_4[grp[0]];
+        let first_w = weights_4[grp[0]];
+        let all_same = grp[1..].iter().all(|&v| {
+            joints_4[v] == first_j && (0..4).all(|k| (weights_4[v][k] - first_w[k]).abs() < 1e-4)
+        });
+        if all_same {
+            continue;
+        }
+        accum.fill(0.0);
+        for &v in grp {
+            for k in 0..4 {
+                let w = weights_4[v][k];
+                let ji = usize::from(joints_4[v][k]);
+                if w > 1e-6 && ji < n_joints {
+                    accum[ji] += w;
+                }
+            }
+        }
+        let mut top_j = [0u16; 4];
+        let mut top_w = [0.0f32; 4];
+        for (ji, &w) in accum.iter().enumerate() {
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(s) = top_w.iter().position(|&tw| w > tw) {
+                for shift in (s + 1..4).rev() {
+                    top_j[shift] = top_j[shift - 1];
+                    top_w[shift] = top_w[shift - 1];
+                }
+                top_j[s] = ji as u16;
+                top_w[s] = w;
+            }
+        }
+        let sum: f32 = top_w.iter().sum();
+        if sum > 1e-6 {
+            for w in &mut top_w {
+                *w /= sum;
+            }
+            for &v in grp {
+                joints_4[v] = top_j;
+                weights_4[v] = top_w;
+            }
+        }
+    }
+}
+
+/// Give `skirt:long` a gentle outward A-line hem flare below the upper hip so
+/// long skirts drape softly outward at the ankles instead of tapering inward
+/// like a narrow barrel/tube below the knees.
+fn flare_long_skirt_hem(positions: &mut [f32]) -> bool {
+    let pts = positions.as_chunks::<3>().0;
+    if pts.len() < 8 {
+        return false;
+    }
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    for p in pts {
+        y_min = y_min.min(p[1]);
+        y_max = y_max.max(p[1]);
+    }
+    let span = y_max - y_min;
+    if span < 0.35 {
+        return false;
+    }
+    // Center XZ from the upper waist/hip band so asymmetric walk/drape hems
+    // flare symmetrically around the body axis.
+    let mut cx = 0.0f32;
+    let mut cz = 0.0f32;
+    let mut n = 0usize;
+    let upper_cut = y_max - 0.25 * span;
+    for p in pts {
+        if p[1] >= upper_cut {
+            cx += p[0];
+            cz += p[2];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    cx /= n as f32;
+    cz /= n as f32;
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut changed = false;
+    for p in positions.as_chunks_mut::<3>().0.iter_mut() {
+        let drop = ((y_max - p[1]) / span).clamp(0.0, 1.0);
+        if drop <= 0.40 {
+            continue;
+        }
+        let f = smoothstep(0.40, 1.0, drop);
+        let scale = 1.0 + 0.26 * f.powf(1.30);
+        p[0] = cx + (p[0] - cx) * scale;
+        p[2] = cz + (p[2] - cz) * scale;
+        changed = true;
+    }
+    changed
+}
+
+/// Tuck a fitted `shirt` (blouse/bodice) cleanly inside a layered `skirt`
+/// waistband below the waist instead of lifting its lower hem outside the
+/// skirt: pulls the waist transition ring smoothly inside the skirt waistband
+/// (clamped outside bare skin), culls lower shirt-tail triangles strictly below
+/// the tuck flange (`skirt_top_y - 0.035 * hs`), and clamps surviving border
+/// vertices to the tuck flange so no untucked smock panel hangs below the belt.
+fn tuck_shirt_into_skirt(
+    shirt_positions: &mut [f32],
+    shirt_indices: &mut Vec<u32>,
+    shirt_flags: &[u8],
+    inner_garments: &[FittedGarment],
+    skin_positions: &[f32],
+    body_h: f32,
+) -> bool {
+    let Some(skirt) = inner_garments
+        .iter()
+        .find(|g| g.slot == "bottom" && g.garment == "skirt")
+    else {
+        return false;
+    };
+    let skirt_pts = skirt.positions.as_chunks::<3>().0;
+    if skirt_pts.len() < 4 {
+        return false;
+    }
+    let hs = (body_h / 1.68).max(0.5);
+    let mut skirt_top_y = f32::NEG_INFINITY;
+    for p in skirt_pts {
+        skirt_top_y = skirt_top_y.max(p[1]);
+    }
+    let band_lo = skirt_top_y - 0.08 * hs;
+    let mut cx = 0.0f32;
+    let mut cz = 0.0f32;
+    let mut n = 0usize;
+    for p in skirt_pts {
+        if p[1] >= band_lo {
+            cx += p[0];
+            cz += p[2];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    cx /= n as f32;
+    cz /= n as f32;
+
+    // Measure skirt waistband inner radius and bare skin max radius per 16
+    // angular sectors around `(cx, cz)` near `skirt_top_y`.
+    const N_SEC: usize = 16;
+    let mut skirt_min_r = [f32::INFINITY; N_SEC];
+    let mut skin_max_r = [0.0f32; N_SEC];
+    let sector_of = |dx: f32, dz: f32| -> usize {
+        let frac = (dz.atan2(dx) + std::f32::consts::PI) / std::f32::consts::TAU;
+        ((frac * N_SEC as f32).floor() as usize) % N_SEC
+    };
+    for p in skirt_pts {
+        if p[1] >= band_lo {
+            let dx = p[0] - cx;
+            let dz = p[2] - cz;
+            let r = (dx * dx + dz * dz).sqrt();
+            if r > 0.02 {
+                let s = sector_of(dx, dz);
+                skirt_min_r[s] = skirt_min_r[s].min(r);
+            }
+        }
+    }
+    let avg_skirt_r = {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for &r in &skirt_min_r {
+            if r.is_finite() {
+                sum += r;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            sum / cnt as f32
+        } else {
+            0.12 * hs
+        }
+    };
+    for r in &mut skirt_min_r {
+        if !r.is_finite() {
+            *r = avg_skirt_r;
+        }
+    }
+    for p in skin_positions.as_chunks::<3>().0 {
+        if p[1] >= skirt_top_y - 0.08 * hs && p[1] <= skirt_top_y + 0.04 * hs {
+            let dx = p[0] - cx;
+            let dz = p[2] - cz;
+            if dx.abs() < 0.24 * hs {
+                let r = (dx * dx + dz * dz).sqrt();
+                let s = sector_of(dx, dz);
+                skin_max_r[s] = skin_max_r[s].max(r);
+            }
+        }
+    }
+
+    let tuck_y = skirt_top_y - 0.035 * hs;
+    let ease_hi = skirt_top_y + 0.028 * hs;
+    let arm_x_gate = 0.23 * hs;
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let nv = shirt_positions.len() / 3;
+    let mut is_torso_below = vec![false; nv];
+    let mut changed = false;
+
+    for (v, p) in shirt_positions
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let flagged_sleeve =
+            (shirt_flags.get(v).copied().unwrap_or(0) & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0;
+        if flagged_sleeve {
+            continue;
+        }
+        let dx = p[0] - cx;
+        if dx.abs() > arm_x_gate {
+            continue;
+        }
+        if p[1] < tuck_y {
+            is_torso_below[v] = true;
+        }
+        if p[1] <= ease_hi {
+            let dz = p[2] - cz;
+            let r = (dx * dx + dz * dz).sqrt();
+            if r > 1e-4 {
+                let s = sector_of(dx, dz);
+                let target_r = (skirt_min_r[s] - 0.009 * hs).max(skin_max_r[s] + 0.002 * hs);
+                if r > target_r {
+                    let w = 1.0 - smoothstep(skirt_top_y - 0.012 * hs, ease_hi, p[1]);
+                    let new_r = r + (target_r - r) * w;
+                    let scale = new_r / r;
+                    p[0] = cx + dx * scale;
+                    p[2] = cz + dz * scale;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Cull triangles whose vertices are all non-sleeve torso vertices strictly
+    // below the tucked waistband flange, then lift any remaining below-flange
+    // border vertices up to `tuck_y` so coarse Low-LOD triangles never dangle
+    // out below the skirt waistband.
+    let mut kept = Vec::with_capacity(shirt_indices.len());
+    for tri in shirt_indices.as_chunks::<3>().0 {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if is_torso_below[a] && is_torso_below[b] && is_torso_below[c] {
+            changed = true;
+            continue;
+        }
+        kept.extend_from_slice(tri);
+    }
+    if kept.len() != shirt_indices.len() {
+        *shirt_indices = kept;
+    }
+    for &idx in shirt_indices.iter() {
+        let v = idx as usize;
+        if is_torso_below[v] {
+            let o = v * 3;
+            if shirt_positions[o + 1] < tuck_y {
+                shirt_positions[o + 1] = tuck_y;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Soften `cloak:coat`'s boxy upper-shoulder / upper-back shelf when worn
+/// without plate armor underneath: smoothly settles excessive vertical loft
+/// above the deltoid/shoulder line toward a natural tailored shoulder slope
+/// while strictly preserving clearance over inner `top` garments and bare skin
+/// and keeping welded UV-seam vertices synchronized.
+fn soften_coat_shoulder_shelf(
+    coat_positions: &mut [f32],
+    coat_normals: &[f32],
+    inner_garments: &[FittedGarment],
+    skin_positions: &[f32],
+    joint_ids: &[String],
+    joint_rest_positions: &[[f32; 3]],
+    body_h: f32,
+) -> bool {
+    let find_pos = |name: &str| -> Option<[f32; 3]> {
+        let idx = joint_ids.iter().position(|id| id == name)?;
+        joint_rest_positions.get(idx).copied()
+    };
+    let (Some(neck), Some(l_arm), Some(r_arm)) = (
+        find_pos("mixamorig:Neck"),
+        find_pos("mixamorig:LeftArm"),
+        find_pos("mixamorig:RightArm"),
+    ) else {
+        return false;
+    };
+    let hs = (body_h / 1.68).max(0.5);
+    let arm_y = 0.5 * (l_arm[1] + r_arm[1]);
+    let arm_x = 0.5 * (l_arm[0].abs() + r_arm[0].abs());
+
+    // Measure inner shoulder ceiling (`max_y` of inner `top` + bare `skin`)
+    // across lateral `|x|` bands so settling never touches the shirt or skin.
+    const N_X: usize = 8;
+    let x_lo = 0.08 * hs;
+    let x_hi = (arm_x + 0.07 * hs).max(0.24 * hs);
+    let mut inner_y_max = [f32::NEG_INFINITY; N_X];
+    let x_bin = |ax: f32| -> usize {
+        (((ax - x_lo) / (x_hi - x_lo)).clamp(0.0, 1.0) * (N_X - 1) as f32).round() as usize
+    };
+    let mut record_inner = |pts: &[f32]| {
+        for p in pts.as_chunks::<3>().0 {
+            let ax = p[0].abs();
+            if ax >= x_lo && ax <= x_hi && p[1] >= arm_y - 0.05 * hs && p[1] <= neck[1] + 0.08 * hs
+            {
+                let b = x_bin(ax);
+                inner_y_max[b] = inner_y_max[b].max(p[1]);
+            }
+        }
+    };
+    record_inner(skin_positions);
+    for g in inner_garments {
+        if g.slot == "top" {
+            record_inner(&g.positions);
+        }
+    }
+    for b in 1..N_X {
+        if !inner_y_max[b].is_finite() {
+            inner_y_max[b] = inner_y_max[b - 1];
+        }
+    }
+    for b in (0..N_X - 1).rev() {
+        if !inner_y_max[b].is_finite() {
+            inner_y_max[b] = inner_y_max[b + 1];
+        }
+    }
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let rep = build_weld_groups(coat_positions, coat_normals, 0.0025);
+    let nv = coat_positions.len() / 3;
+    let mut drop_y = vec![0.0f32; nv];
+    let mut changed = false;
+
+    for (v, &p) in coat_positions.as_chunks::<3>().0.iter().enumerate() {
+        let r = rep[v];
+        if r != v {
+            continue;
+        }
+        let ax = (p[0] - neck[0]).abs();
+        if ax < 0.095 * hs || ax > x_hi {
+            continue;
+        }
+        // Only settle the top/upper-back shoulder shelf (above arm centerline,
+        // lateral to the standing neck collar at |x| <= 0.095*hs).
+        let b = x_bin(ax);
+        let ceiling = inner_y_max[b];
+        if !ceiling.is_finite() {
+            continue;
+        }
+        let target_y = ceiling + 0.011 * hs;
+        if p[1] <= target_y {
+            continue;
+        }
+        let w_x = smoothstep(0.095 * hs, 0.145 * hs, ax)
+            * (1.0 - smoothstep(arm_x + 0.015 * hs, arm_x + 0.075 * hs, ax));
+        let w_y = smoothstep(arm_y + 0.025 * hs, arm_y + 0.065 * hs, p[1]);
+        let excess = (p[1] - target_y).min(0.016 * hs);
+        let d = excess * 0.55 * w_x * w_y;
+        if d > 1e-4 {
+            drop_y[r] = d;
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    for (v, p) in coat_positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let d = drop_y[rep[v]];
+        if d > 0.0 {
+            p[1] -= d;
         }
     }
     true
