@@ -3405,13 +3405,26 @@ fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
     //    `defaultTint`; `wardrobeTints` -> `hairColor`/`beardColor` -> `defaultTint`)
     //    and GLB embedded PNG dye tinting.
     let mut bundle = load();
-    let overlay = overlay_files();
+    let mut overlay = overlay_files();
+    // 4-pixel test texture covering neutral midtone, deep shadow, protected
+    // high-saturation brass hardware, and transparent alpha.
+    let test_rgba: [u8; 16] = [
+        148, 148, 148, 255, // neutral midtone -> maps to target dye swatch
+        26, 26, 26, 255, // deep shadow -> stays dark cool-umber shadow
+        212, 162, 56, 255, // brass hardware -> protected from dye
+        148, 148, 148, 0, // transparent -> untouched
+    ];
+    let test_png = encode_png_rgba(4, 1, &test_rgba);
+    overlay.insert(
+        "garments/tunic/overlay-tunic.png".to_owned(),
+        test_png.clone(),
+    );
     bundle
         .extend_with_overlay(|path| overlay.get(path).cloned())
         .unwrap();
 
     // Mark overlay's `synth-tunic` tintable with defaultTint `#2f4752`, and
-    // overlay's `hat/synth-hat` tintable with defaultTint `#4b4336`.
+    // overlay's `hat/synth-hat` tintable with defaultTint `#4b4336` + our 4-px PNG.
     if let Some(t) = bundle
         .garments
         .textures
@@ -3428,6 +3441,9 @@ fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
     {
         hat.tintable = true;
         hat.default_tint = Some("#4b4336".to_owned());
+        if let Some(tex) = hat.material.texture.as_mut() {
+            tex.bytes = test_png.clone();
+        }
     }
 
     // 2a. Explicit garmentTints + wardrobeTints override defaults and outfit.*Color.
@@ -3513,8 +3529,10 @@ fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
         Some([0x2f, 0x47, 0x52])
     );
 
-    // 2c. build_character_glb exposes tint_srgb on GlbMaterialKind::Garment and
-    //     embeds shadow-preserving tinted PNG bytes (neutral baseColorFactor).
+    // 2c. build_character_glb exposes tint_srgb on GlbMaterialKind::Garment /
+    //     WardrobePiece, embeds shadow-preserving dye-tinted PNG bytes in the
+    //     GLB binary chunk, and keeps baseColorFactor neutral white RGB for
+    //     textured tinted materials (while leaving non-tintable textures raw).
     let rig = fit_rest(&mut ch1.body, &ch1.skinning, &t_pose()).unwrap();
     rig.repose_worn(&mut ch1.wardrobe);
     rig.repose_garments(&mut ch1.garments);
@@ -3541,6 +3559,114 @@ fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
             ..
         } if slot == "top"
     )));
+    assert!(built.materials.iter().any(|m| matches!(
+        &m.kind,
+        GlbMaterialKind::WardrobePiece {
+            tint_srgb: Some([0x6c, 0x36, 0x20]),
+            ..
+        }
+    )));
+
+    // Decode the emitted GLB JSON + BIN chunks and inspect each material's
+    // baseColorFactor and embedded image bufferView directly.
+    assert_eq!(&built.bytes[0..4], b"glTF");
+    let json_len = u32::from_le_bytes(built.bytes[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&built.bytes[16..20], b"JSON");
+    let doc: serde_json::Value = serde_json::from_slice(&built.bytes[20..20 + json_len]).unwrap();
+    let bin_hdr = 20 + json_len;
+    let bin_len =
+        u32::from_le_bytes(built.bytes[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+    assert_eq!(&built.bytes[bin_hdr + 4..bin_hdr + 8], b"BIN\0");
+    let bin = &built.bytes[bin_hdr + 8..bin_hdr + 8 + bin_len];
+
+    let inspect_glb_material = |name: &str| -> ([f64; 4], Vec<u8>) {
+        let mat = doc["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing GLB material {name:?}"));
+        let pbr = &mat["pbrMetallicRoughness"];
+        let bcf = pbr["baseColorFactor"].as_array().unwrap();
+        let factor = [
+            bcf[0].as_f64().unwrap(),
+            bcf[1].as_f64().unwrap(),
+            bcf[2].as_f64().unwrap(),
+            bcf[3].as_f64().unwrap(),
+        ];
+        let tex_idx = pbr["baseColorTexture"]["index"].as_u64().unwrap() as usize;
+        let img_idx = doc["textures"][tex_idx]["source"].as_u64().unwrap() as usize;
+        let bv_idx = doc["images"][img_idx]["bufferView"].as_u64().unwrap() as usize;
+        let bv = &doc["bufferViews"][bv_idx];
+        let off = bv["byteOffset"].as_u64().unwrap() as usize;
+        let len = bv["byteLength"].as_u64().unwrap() as usize;
+        (factor, bin[off..off + len].to_vec())
+    };
+
+    // Garment (`garment/tunic`): dye-tinted to `#874b1e` with white baseColorFactor.
+    let (tunic_bcf, tunic_png) = inspect_glb_material("garment/tunic");
+    assert_eq!(tunic_bcf, [1.0, 1.0, 1.0, 1.0]);
+    assert_ne!(
+        tunic_png, test_png,
+        "emitted garment PNG must be dye-tinted, not raw source bytes"
+    );
+    let (tw, th, tunic_rgba) = decode_png_rgba("garment/tunic", &tunic_png).unwrap();
+    assert_eq!((tw, th), (4, 1));
+    let mut expected_tunic = test_rgba.to_vec();
+    dye_tint_rgba(&mut expected_tunic, [0x87, 0x4b, 0x1e]);
+    assert_eq!(tunic_rgba, expected_tunic);
+    assert!((i16::from(tunic_rgba[0]) - 0x87).abs() <= 2);
+    assert!((i16::from(tunic_rgba[1]) - 0x4b).abs() <= 2);
+    assert!((i16::from(tunic_rgba[2]) - 0x1e).abs() <= 2);
+    assert_eq!(
+        &tunic_rgba[8..12],
+        &[212, 162, 56, 255],
+        "protected brass hardware in emitted garment PNG must stay gold"
+    );
+    assert_eq!(
+        &tunic_rgba[12..16],
+        &[148, 148, 148, 0],
+        "transparent pixels in emitted garment PNG must stay untouched"
+    );
+
+    // Non-tintable garment (`garment/skirt:long`): raw untinted PNG + white baseColorFactor.
+    let (skirt_bcf, skirt_png) = inspect_glb_material("garment/skirt:long");
+    assert_eq!(skirt_bcf, [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(
+        skirt_png, overlay["garments/skirt/synth-skirt.png"],
+        "non-tintable garment must emit raw untinted PNG bytes"
+    );
+
+    // Tintable wardrobe accessory (`hat/synth-hat`): dye-tinted to `#6c3620`
+    // with neutral white RGB baseColorFactor (not flat-multiplied).
+    let (hat_bcf, hat_png) = inspect_glb_material("hat/synth-hat");
+    assert_eq!(
+        &hat_bcf[0..3],
+        &[1.0, 1.0, 1.0],
+        "textured dye-tinted wardrobe piece must keep neutral white RGB baseColorFactor"
+    );
+    assert_ne!(
+        hat_png, test_png,
+        "emitted wardrobe PNG must be dye-tinted, not raw source bytes"
+    );
+    let (hw, hh, hat_rgba) = decode_png_rgba("hat/synth-hat", &hat_png).unwrap();
+    assert_eq!((hw, hh), (4, 1));
+    let mut expected_hat = test_rgba.to_vec();
+    dye_tint_rgba(&mut expected_hat, [0x6c, 0x36, 0x20]);
+    assert_eq!(hat_rgba, expected_hat);
+    assert!((i16::from(hat_rgba[0]) - 0x6c).abs() <= 2);
+    assert!((i16::from(hat_rgba[1]) - 0x36).abs() <= 2);
+    assert!((i16::from(hat_rgba[2]) - 0x20).abs() <= 2);
+    assert_eq!(
+        &hat_rgba[8..12],
+        &[212, 162, 56, 255],
+        "protected brass hardware in emitted wardrobe PNG must stay gold"
+    );
+    assert_eq!(
+        &hat_rgba[12..16],
+        &[148, 148, 148, 0],
+        "transparent pixels in emitted wardrobe PNG must stay untouched"
+    );
 
     // 3. faceLayers.irisPx override (e.g. irisPx=9 produces 9x9 quantized blocks
     //    and a distinct iris_texture_key from default 18).
