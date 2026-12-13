@@ -618,5 +618,252 @@ fn bundle_end_to_end_when_present() {
                 "real {label}: aspect ratio drift ({fitted_aspect:.4} vs {raw_aspect:.4})"
             );
         }
+
+        // Den #11655: real-bundle regression for `frame.height`/`body.fat`,
+        // Low/Medium `cloak:coat` sleeve clearance over `shirt`, and `cloak:coat`
+        // collar weight stabilization.
+        let mut r_short_heavy = CharacterRecipe::default();
+        r_short_heavy
+            .params
+            .insert("body.gender".to_owned(), serde_json::json!(0.0));
+        r_short_heavy
+            .params
+            .insert("frame.height".to_owned(), serde_json::json!(1.65));
+        r_short_heavy
+            .params
+            .insert("body.fat".to_owned(), serde_json::json!(0.85));
+        r_short_heavy
+            .params
+            .insert("outfit.top".to_owned(), serde_json::json!("shirt"));
+        r_short_heavy
+            .params
+            .insert("outfit.cloak".to_owned(), serde_json::json!("coat"));
+
+        let mut r_tall_lean = r_short_heavy.clone();
+        r_tall_lean
+            .params
+            .insert("frame.height".to_owned(), serde_json::json!(1.85));
+        r_tall_lean
+            .params
+            .insert("body.fat".to_owned(), serde_json::json!(0.15));
+
+        let ch_sh = bundle
+            .assemble(
+                &r_short_heavy,
+                AssembleOptions {
+                    lod: Lod::Low,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: false,
+                },
+            )
+            .expect("assemble short heavy");
+        let ch_tl = bundle
+            .assemble(
+                &r_tall_lean,
+                AssembleOptions {
+                    lod: Lod::Low,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: false,
+                },
+            )
+            .expect("assemble tall lean");
+        let h_sh = ch_sh.landmarks.bounds_max[1] - ch_sh.landmarks.bounds_min[1];
+        let h_tl = ch_tl.landmarks.bounds_max[1] - ch_tl.landmarks.bounds_min[1];
+        assert!(
+            (h_sh - 1.65).abs() < 0.03,
+            "frame.height=1.65 must produce ~1.65m body, got {h_sh:.4}"
+        );
+        assert!(
+            (h_tl - 1.85).abs() < 0.03,
+            "frame.height=1.85 must produce ~1.85m body, got {h_tl:.4}"
+        );
+        let torso_depth = |pos: &[f32], y_min: f32, h: f32| -> f32 {
+            let (mut zmin, mut zmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in pos.as_chunks::<3>().0 {
+                if p[0].abs() < 0.14 && p[1] > y_min + 0.52 * h && p[1] < y_min + 0.66 * h {
+                    zmin = zmin.min(p[2]);
+                    zmax = zmax.max(p[2]);
+                }
+            }
+            zmax - zmin
+        };
+        let d_heavy = torso_depth(&ch_sh.body.positions, ch_sh.landmarks.bounds_min[1], h_sh);
+        let d_lean = torso_depth(&ch_tl.body.positions, ch_tl.landmarks.bounds_min[1], h_tl);
+        assert!(
+            d_heavy > d_lean + 0.015,
+            "body.fat=0.85 torso depth ({d_heavy:.4}) must exceed body.fat=0.15 ({d_lean:.4})"
+        );
+
+        for lod in [Lod::Low, Lod::Medium] {
+            let assembled = bundle
+                .assemble(
+                    &r_short_heavy,
+                    AssembleOptions {
+                        lod,
+                        build_expressions: false,
+                        compose_skin_size: None,
+                        headless: false,
+                    },
+                )
+                .expect("assemble shirt + coat");
+            let shirt = assembled
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.slot == "top")
+                .expect("shirt");
+            let coat = assembled
+                .garments
+                .rigid
+                .iter()
+                .find(|g| g.garment == "coat")
+                .expect("coat");
+            let j_pos = |name: &str| -> [f32; 3] {
+                let idx = assembled
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .position(|id| id == name)
+                    .unwrap();
+                assembled.skinning.joint_rest_positions[idx]
+            };
+            for (arm_n, fore_n, hand_n) in [
+                (
+                    "mixamorig:LeftArm",
+                    "mixamorig:LeftForeArm",
+                    "mixamorig:LeftHand",
+                ),
+                (
+                    "mixamorig:RightArm",
+                    "mixamorig:RightForeArm",
+                    "mixamorig:RightHand",
+                ),
+            ] {
+                let arm = j_pos(arm_n);
+                let fore = j_pos(fore_n);
+                let hand = j_pos(hand_n);
+                let u1 = [fore[0] - arm[0], fore[1] - arm[1], fore[2] - arm[2]];
+                let l1 = (u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]).sqrt();
+                let u2 = [hand[0] - fore[0], hand[1] - fore[1], hand[2] - fore[2]];
+                let l2 = (u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2]).sqrt();
+                let side_sign = arm[0].signum();
+                let max_r = |pts: &[f32], s_lo: f32, s_hi: f32| -> f32 {
+                    let mut mr = 0.0f32;
+                    for p in pts.as_chunks::<3>().0 {
+                        if p[0] * side_sign < 0.05 {
+                            continue;
+                        }
+                        let d1 = ((p[0] - arm[0]) * u1[0]
+                            + (p[1] - arm[1]) * u1[1]
+                            + (p[2] - arm[2]) * u1[2])
+                            / l1;
+                        if d1 < 0.0 {
+                            continue;
+                        }
+                        let t1 = (d1 / l1).clamp(0.0, 1.0);
+                        let c1 = [
+                            arm[0] + t1 * u1[0],
+                            arm[1] + t1 * u1[1],
+                            arm[2] + t1 * u1[2],
+                        ];
+                        let r1 = ((p[0] - c1[0]).powi(2)
+                            + (p[1] - c1[1]).powi(2)
+                            + (p[2] - c1[2]).powi(2))
+                        .sqrt();
+                        let d2 = ((p[0] - fore[0]) * u2[0]
+                            + (p[1] - fore[1]) * u2[1]
+                            + (p[2] - fore[2]) * u2[2])
+                            / l2;
+                        let t2 = (d2 / l2).clamp(0.0, 1.0);
+                        let c2 = [
+                            fore[0] + t2 * u2[0],
+                            fore[1] + t2 * u2[1],
+                            fore[2] + t2 * u2[2],
+                        ];
+                        let r2 = ((p[0] - c2[0]).powi(2)
+                            + (p[1] - c2[1]).powi(2)
+                            + (p[2] - c2[2]).powi(2))
+                        .sqrt();
+                        let (s, r) = if r1 <= r2 {
+                            (t1 * l1, r1)
+                        } else {
+                            (l1 + t2 * l2, r2)
+                        };
+                        if s >= s_lo && s <= s_hi {
+                            mr = mr.max(r);
+                        }
+                    }
+                    mr
+                };
+                let sh_upper = max_r(&shirt.positions, 0.08, l1);
+                let ct_upper = max_r(&coat.positions, 0.08, l1);
+                assert!(
+                    ct_upper > sh_upper + 0.015,
+                    "{lod:?} {arm_n} upper-arm coat ({ct_upper:.4}) must clear shirt ({sh_upper:.4}) by >15mm"
+                );
+            }
+
+            let head_idx = assembled
+                .skinning
+                .joint_ids
+                .iter()
+                .position(|id| id == "mixamorig:Head")
+                .unwrap() as u16;
+            let neck_idx = assembled
+                .skinning
+                .joint_ids
+                .iter()
+                .position(|id| id == "mixamorig:Neck")
+                .unwrap() as u16;
+            let lsh_idx = assembled
+                .skinning
+                .joint_ids
+                .iter()
+                .position(|id| id == "mixamorig:LeftShoulder")
+                .unwrap() as u16;
+            let rsh_idx = assembled
+                .skinning
+                .joint_ids
+                .iter()
+                .position(|id| id == "mixamorig:RightShoulder")
+                .unwrap() as u16;
+            let neck_y = assembled.skinning.joint_rest_positions[usize::from(neck_idx)][1];
+            let mut max_head = 0.0f32;
+            let mut max_neck = 0.0f32;
+            let mut max_collar_sh = 0.0f32;
+            for (v, p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
+                let mut sh_w = 0.0f32;
+                for k in 0..4 {
+                    let j = coat.joints_4[v][k];
+                    let w = coat.weights_4[v][k];
+                    if j == head_idx {
+                        max_head = max_head.max(w);
+                    }
+                    if j == neck_idx {
+                        max_neck = max_neck.max(w);
+                    }
+                    if j == lsh_idx || j == rsh_idx {
+                        sh_w += w;
+                    }
+                }
+                if p[1] > neck_y + 0.025 && p[0].abs() < 0.12 {
+                    max_collar_sh = max_collar_sh.max(sh_w);
+                }
+            }
+            assert!(
+                max_head < 1e-5,
+                "{lod:?} coat must carry zero Head weight, got {max_head}"
+            );
+            assert!(
+                max_neck <= 0.151,
+                "{lod:?} coat Neck weight must be <= 0.15, got {max_neck}"
+            );
+            assert!(
+                max_collar_sh <= 0.25,
+                "{lod:?} coat high inner-collar Shoulder weight must be <= 0.25, got {max_collar_sh}"
+            );
+        }
     }
 }

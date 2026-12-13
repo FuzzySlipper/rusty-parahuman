@@ -3714,3 +3714,345 @@ fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
         }
     }
 }
+
+#[test]
+fn frame_height_body_fat_aliases_and_coat_sleeve_collar_fixes() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate, TargetSlice};
+    use parahuman_core::garments::FLAG_OUTER_SHELL;
+
+    let mut bundle = load();
+
+    // 1. Asset Studio `frame.height` and `body.fat` fallback aliases + precedence.
+    // Inject a synthetic `race-female-young-averagemuscle-maxweight` macro target
+    // so `body.weight` / `body.fat` visibly widens vertex 0 in X.
+    let offset = bundle.targets_macro.idx.len();
+    bundle.targets_macro.unit = 0.001;
+    bundle.targets_macro.idx.push(0);
+    bundle.targets_macro.deltas.extend_from_slice(&[100, 0, 0]);
+    bundle.targets_macro.targets.insert(
+        "universal-female-young-averagemuscle-maxweight".to_owned(),
+        TargetSlice { offset, count: 1 },
+    );
+
+    let mut r_frame = CharacterRecipe::default();
+    r_frame
+        .params
+        .insert("body.gender".to_owned(), serde_json::json!(0.0));
+    r_frame
+        .params
+        .insert("body.age".to_owned(), serde_json::json!(0.5));
+    r_frame
+        .params
+        .insert("body.muscle".to_owned(), serde_json::json!(0.5));
+    r_frame
+        .params
+        .insert("frame.height".to_owned(), serde_json::json!(1.90));
+    r_frame
+        .params
+        .insert("body.fat".to_owned(), serde_json::json!(1.0));
+
+    let mut r_body = r_frame.clone();
+    r_body.params.remove("frame.height");
+    r_body.params.remove("body.fat");
+    r_body
+        .params
+        .insert("body.height".to_owned(), serde_json::json!(1.90));
+    r_body
+        .params
+        .insert("body.weight".to_owned(), serde_json::json!(1.0));
+
+    let mut r_default = r_body.clone();
+    r_default.params.remove("body.height");
+    r_default.params.remove("body.weight");
+
+    let mut r_precedence = r_frame.clone();
+    r_precedence
+        .params
+        .insert("body.height".to_owned(), serde_json::json!(1.55));
+    r_precedence
+        .params
+        .insert("body.weight".to_owned(), serde_json::json!(0.0));
+
+    let ch_frame = bundle.assemble(&r_frame, options()).unwrap();
+    let ch_body = bundle.assemble(&r_body, options()).unwrap();
+    let ch_def = bundle.assemble(&r_default, options()).unwrap();
+    let ch_prec = bundle.assemble(&r_precedence, options()).unwrap();
+
+    assert_eq!(
+        ch_frame.body.positions, ch_body.body.positions,
+        "frame.height/body.fat must match body.height/body.weight exactly"
+    );
+    assert!(
+        ch_frame.landmarks.bounds_max[1] > ch_def.landmarks.bounds_max[1] + 0.10,
+        "frame.height=1.90 must grow stature over default 1.72"
+    );
+    assert!(
+        ch_frame.body.positions[0] > ch_prec.body.positions[0] + 0.05,
+        "body.fat=1.0 must apply weight morph while body.weight=0.0 overrides it"
+    );
+    assert!(
+        ch_prec.landmarks.bounds_max[1] < ch_def.landmarks.bounds_max[1] - 0.10,
+        "body.height must take precedence over frame.height when both are present"
+    );
+
+    // 2. Sleeved `cloak:coat` sleeve clearance over inner `top` sleeves and
+    //    collar weight stabilization (zero Head weight, bounded Neck & inner
+    //    Shoulder weight).
+    let j_idx = |name: &str| -> u8 {
+        ch_def
+            .skinning
+            .joint_ids
+            .iter()
+            .position(|id| id == name)
+            .unwrap() as u8
+    };
+    let j_spine2 = j_idx("mixamorig:Spine2");
+    let j_neck = j_idx("mixamorig:Neck");
+    let j_head = j_idx("mixamorig:Head");
+    let j_lsh = j_idx("mixamorig:LeftShoulder");
+    let j_larm = j_idx("mixamorig:LeftArm");
+    let j_lfore = j_idx("mixamorig:LeftForeArm");
+
+    // Anchor vertices to skin vertex 0 so refit_shell_positions places them at
+    // `skin[0] + offset`. Compute offsets relative to skin[0].
+    let s0 = [
+        ch_def.body.positions[0],
+        ch_def.body.positions[1],
+        ch_def.body.positions[2],
+    ];
+    let j_lhand = j_idx("mixamorig:LeftHand");
+    let arm_p = ch_def.skinning.joint_rest_positions[usize::from(j_larm)];
+    let fore_p = ch_def.skinning.joint_rest_positions[usize::from(j_lfore)];
+    let hand_p = ch_def.skinning.joint_rest_positions[usize::from(j_lhand)];
+    let upper_c = [
+        0.25 * arm_p[0] + 0.75 * fore_p[0],
+        0.25 * arm_p[1] + 0.75 * fore_p[1],
+        0.25 * arm_p[2] + 0.75 * fore_p[2],
+    ];
+    let fore_c = [
+        0.2 * fore_p[0] + 0.8 * hand_p[0],
+        0.2 * fore_p[1] + 0.8 * hand_p[1],
+        0.2 * fore_p[2] + 0.8 * hand_p[2],
+    ];
+    let neck_p = ch_def.skinning.joint_rest_positions[usize::from(j_neck)];
+
+    // Orthonormal basis perpendicular to the `arm_p -> fore_p` axis.
+    let ax = [
+        fore_p[0] - arm_p[0],
+        fore_p[1] - arm_p[1],
+        fore_p[2] - arm_p[2],
+    ];
+    let ax_l = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt();
+    let ax = [ax[0] / ax_l, ax[1] / ax_l, ax[2] / ax_l];
+    let e1 = [ax[1], -ax[0], 0.0];
+    let e1_l = (e1[0] * e1[0] + e1[1] * e1[1]).sqrt();
+    let e1 = [e1[0] / e1_l, e1[1] / e1_l, 0.0];
+    let e2 = [
+        ax[1] * e1[2] - ax[2] * e1[1],
+        ax[2] * e1[0] - ax[0] * e1[2],
+        ax[0] * e1[1] - ax[1] * e1[0],
+    ];
+    // Helper: 4-vertex ring perpendicular to the arm axis at radius `r`.
+    let make_ring = |center: [f32; 3], r: f32| -> Vec<[f32; 3]> {
+        vec![
+            [
+                center[0] + r * e1[0],
+                center[1] + r * e1[1],
+                center[2] + r * e1[2],
+            ],
+            [
+                center[0] + r * e2[0],
+                center[1] + r * e2[1],
+                center[2] + r * e2[2],
+            ],
+            [
+                center[0] - r * e1[0],
+                center[1] - r * e1[1],
+                center[2] - r * e1[2],
+            ],
+            [
+                center[0] - r * e2[0],
+                center[1] - r * e2[1],
+                center[2] - r * e2[2],
+            ],
+        ]
+    };
+
+    // Puffed shirt sleeve (radius 0.105 m — wider than coat's 0.092 m!).
+    let mut shirt_pts = make_ring(upper_c, 0.105);
+    shirt_pts.extend(make_ring(fore_c, 0.105));
+    let make_lod = |pts: &[[f32; 3]],
+                    joints_per_v: Vec<[u8; 4]>,
+                    weights_per_v: Vec<[f32; 4]>|
+     -> GarmentLodMesh {
+        let nv = pts.len();
+        let mut offset = Vec::with_capacity(nv * 3);
+        for p in pts {
+            offset.extend_from_slice(&[p[0] - s0[0], p[1] - s0[1], p[2] - s0[2]]);
+        }
+        let mut tri = Vec::new();
+        if nv >= 8 {
+            for i in 0..4u16 {
+                let n = (i + 1) % 4;
+                tri.extend_from_slice(&[i, n, i + 4, n, n + 4, i + 4]);
+            }
+        }
+        GarmentLodMesh {
+            verts: nv,
+            triangles: tri.len() / 3,
+            outer_verts: nv,
+            uv: vec![0.5; nv * 2],
+            uv_v1: None,
+            tri,
+            src_v: vec![0u16; nv],
+            src_w: vec![1.0f32; nv],
+            offset,
+            joints: joints_per_v.into_iter().flatten().collect(),
+            weights: weights_per_v.into_iter().flatten().collect(),
+            flags: vec![FLAG_OUTER_SHELL; nv],
+            pin_weights: None,
+            pin_joints: None,
+        }
+    };
+
+    let shirt_lod = make_lod(
+        &shirt_pts,
+        vec![[j_larm, 0, 0, 0]; shirt_pts.len()],
+        vec![[1.0, 0.0, 0.0, 0.0]; shirt_pts.len()],
+    );
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "shirt".to_owned(),
+        GarmentTemplate {
+            id: "shirt".to_owned(),
+            garment: "shirt".to_owned(),
+            slot: "top".to_owned(),
+            variant: "default".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: shirt_lod.clone(),
+            medium: shirt_lod,
+        },
+    );
+
+    // Coat sleeve (radius 0.092 m — tighter than shirt's 0.105 m before fix!)
+    // plus 2 high inner-collar vertices carrying Head=0.35 + LeftShoulder=0.50.
+    let mut coat_pts = make_ring(upper_c, 0.092);
+    coat_pts.extend(make_ring(fore_c, 0.092));
+    coat_pts.push([0.05, neck_p[1] + 0.055, neck_p[2] - 0.04]); // collar back-left
+    coat_pts.push([0.09, neck_p[1] + 0.050, neck_p[2] - 0.01]); // collar side-left
+    let mut coat_j = vec![[j_larm, 0, 0, 0]; 8];
+    let mut coat_w = vec![[1.0, 0.0, 0.0, 0.0]; 8];
+    coat_j.push([j_head, j_lsh, j_neck, j_spine2]);
+    coat_w.push([0.35, 0.25, 0.25, 0.15]);
+    coat_j.push([j_lsh, j_head, j_spine2, 0]);
+    coat_w.push([0.50, 0.20, 0.30, 0.0]);
+    let coat_lod = make_lod(&coat_pts, coat_j, coat_w);
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "cloak:coat".to_owned(),
+        GarmentTemplate {
+            id: "cloak:coat".to_owned(),
+            garment: "coat".to_owned(),
+            slot: "cloak".to_owned(),
+            variant: "coat".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: coat_lod.clone(),
+            medium: coat_lod,
+        },
+    );
+
+    let mut r_coat = CharacterRecipe::default();
+    r_coat
+        .params
+        .insert("outfit.top".to_owned(), serde_json::json!("shirt"));
+    r_coat
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("coat"));
+    let ch_coat = bundle
+        .assemble(
+            &r_coat,
+            AssembleOptions {
+                lod: Lod::Low,
+                ..options()
+            },
+        )
+        .unwrap();
+
+    let shirt_g = ch_coat
+        .garments
+        .rigid
+        .iter()
+        .find(|g| g.slot == "top")
+        .expect("fitted shirt");
+    let coat_g = ch_coat
+        .garments
+        .rigid
+        .iter()
+        .find(|g| g.garment == "coat")
+        .expect("fitted coat");
+
+    // Upper-arm ring vertices (0..4): coat must clear tucked shirt sleeve strictly.
+    let radial = |p: [f32; 3]| {
+        let v = [p[0] - upper_c[0], p[1] - upper_c[1], p[2] - upper_c[2]];
+        let along = v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2];
+        let rx = v[0] - along * ax[0];
+        let ry = v[1] - along * ax[1];
+        let rz = v[2] - along * ax[2];
+        (rx * rx + ry * ry + rz * rz).sqrt()
+    };
+    let shirt_max_r = shirt_g.positions.as_chunks::<3>().0[..4]
+        .iter()
+        .map(|&p| radial(p))
+        .fold(0.0f32, f32::max);
+    let coat_min_r = coat_g.positions.as_chunks::<3>().0[..4]
+        .iter()
+        .map(|&p| radial(p))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        coat_min_r > shirt_max_r + 0.008,
+        "Low-LOD coat sleeve ({coat_min_r:.4}) must clear tucked shirt sleeve ({shirt_max_r:.4}) by >8mm"
+    );
+
+    // Collar vertices (8..10): zero Head weight, Neck <= 0.15, Shoulder <= 0.25.
+    for v in 8..10 {
+        let mut head_w = 0.0f32;
+        let mut neck_w = 0.0f32;
+        let mut sh_w = 0.0f32;
+        let mut total_w = 0.0f32;
+        for k in 0..4 {
+            let j = coat_g.joints_4[v][k];
+            let w = coat_g.weights_4[v][k];
+            total_w += w;
+            if j == u16::from(j_head) {
+                head_w += w;
+            }
+            if j == u16::from(j_neck) {
+                neck_w += w;
+            }
+            if j == u16::from(j_lsh) {
+                sh_w += w;
+            }
+        }
+        assert!((total_w - 1.0).abs() < 1e-4, "weights must stay normalized");
+        assert!(
+            head_w < 1e-5,
+            "coat collar must carry zero Head weight, got {head_w}"
+        );
+        assert!(
+            neck_w <= 0.151,
+            "coat collar Neck weight must be <= 0.15, got {neck_w}"
+        );
+        assert!(
+            sh_w <= 0.25,
+            "high inner-collar Shoulder weight must be damped <= 0.25, got {sh_w}"
+        );
+    }
+}

@@ -362,6 +362,23 @@ fn measure_eye(pos: &[f32], spec: &EyeAnchorSpec, scale_y: f32) -> EyePlacement 
     }
 }
 
+/// Read the first numeric value present across `keys` (falling back to
+/// `default`), supporting Asset Studio canonical keys (`frame.height`,
+/// `body.fat`) alongside `rusty-parahuman` aliases (`body.height`, `body.weight`).
+fn param_f32_any(recipe: &CharacterRecipe, keys: &[&str], default: f32) -> f32 {
+    for &key in keys {
+        if let Some(value) = recipe.params.get(key) {
+            if let Some(n) = value.as_f64() {
+                return n as f32;
+            }
+            if let Some(s) = value.as_str().and_then(|s| s.parse::<f32>().ok()) {
+                return s;
+            }
+        }
+    }
+    default
+}
+
 /// Evaluate MPFB2 base + macro + breast + key facial detail morphs in pure Rust.
 pub fn evaluate_morph(
     mesh: &MeshPack,
@@ -374,8 +391,9 @@ pub fn evaluate_morph(
     let g = recipe.gender_scalar();
     let age = clamp01(recipe.param_f32("body.age", 0.35)).max(0.1875);
     let muscle = clamp01(recipe.param_f32("body.muscle", 0.50));
-    let weight = clamp01(recipe.param_f32("body.weight", 0.45));
-    let target_height_m = recipe.param_f32("body.height", 1.72).clamp(1.35, 2.25);
+    let weight = clamp01(param_f32_any(recipe, &["body.weight", "body.fat"], 0.45));
+    let target_height_m =
+        param_f32_any(recipe, &["body.height", "frame.height"], 1.72).clamp(1.35, 2.25);
     let height_ratio = clamp01((target_height_m - 1.45) / 0.55);
     let proportions = clamp01(recipe.param_f32("body.proportions", 0.50));
 

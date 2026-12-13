@@ -204,6 +204,7 @@ pub fn fit_garments(
             }
             if slot == "cloak"
                 && clear_cloak_over_inner_garments(
+                    &template.garment,
                     &mut positions,
                     &normals,
                     &indices,
@@ -355,6 +356,15 @@ pub fn fit_garments(
                 if slot == "cloak" && template.garment != "coat" && template.garment != "waistcoat"
                 {
                     restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
+                } else if slot == "cloak" && template.garment == "coat" {
+                    stabilize_coat_collar_weights(
+                        &positions,
+                        &mut joints_4,
+                        &mut weights_4,
+                        &skinning.joint_ids,
+                        &skinning.joint_rest_positions,
+                        body_h,
+                    );
                 }
                 out.rigid.push(FittedGarment {
                     id: template.id.clone(),
@@ -377,6 +387,18 @@ pub fn fit_garments(
             }
         }
     }
+
+    // Sleeved coats (`cloak:coat`) cover inner `top` sleeves: tuck covered
+    // inner sleeves smoothly inside the coat sleeve (outside bare skin) and
+    // guarantee positive coat sleeve clearance on both `Low` and `Medium` LODs.
+    clear_coat_sleeves_over_tops(
+        &mut out.rigid,
+        skin_positions,
+        &skinning.joint_ids,
+        &skinning.joint_rest_positions,
+        body_h,
+        lod,
+    );
 
     out
 }
@@ -1061,6 +1083,506 @@ fn restrict_to_torso_joints(
     }
 }
 
+/// Stabilize `cloak:coat` collar and inner-shoulder skinning weights so Mixamo
+/// idle shoulder lifts and head turns do not hunch the coat collar up around
+/// jaw/ear level.
+///
+/// Strips `mixamorig:Head` influence (redirecting to `mixamorig:Spine2`), caps
+/// `mixamorig:Neck` influence to `<= 0.15`, and smoothly damps
+/// `LeftShoulder`/`RightShoulder` influence on high collar vertices medial to
+/// the shoulder cap (`|x - spine2_x| < 0.16 * hs`) back into `Spine2`, while
+/// leaving the outer shoulder cap and arm sleeves untouched.
+fn stabilize_coat_collar_weights(
+    positions: &[f32],
+    joints_4: &mut [[u16; 4]],
+    weights_4: &mut [[f32; 4]],
+    joint_ids: &[String],
+    joint_rest_positions: &[[f32; 3]],
+    body_h: f32,
+) {
+    let find = |name: &str| -> Option<u16> {
+        joint_ids
+            .iter()
+            .position(|id| id == name)
+            .map(|idx| idx as u16)
+    };
+    let Some(spine2) = find("mixamorig:Spine2").or_else(|| find("mixamorig:Spine1")) else {
+        return;
+    };
+    let head = find("mixamorig:Head");
+    let neck = find("mixamorig:Neck");
+    let left_sh = find("mixamorig:LeftShoulder");
+    let right_sh = find("mixamorig:RightShoulder");
+
+    let hs = (body_h / 1.68).max(0.5);
+    let spine2_x = joint_rest_positions
+        .get(usize::from(spine2))
+        .map_or(0.0, |p| p[0]);
+    let neck_y = neck
+        .and_then(|j| joint_rest_positions.get(usize::from(j)))
+        .map(|p| p[1])
+        .unwrap_or(0.84 * body_h);
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let n_joints = joint_ids.len();
+    let mut accum = vec![0.0f32; n_joints];
+
+    for (v, (js, ws)) in joints_4.iter_mut().zip(weights_4.iter_mut()).enumerate() {
+        let o = v * 3;
+        let px = positions[o];
+        let py = positions[o + 1];
+
+        let ty = smoothstep(neck_y - 0.030 * hs, neck_y + 0.015 * hs, py);
+        let tx = 1.0 - smoothstep(0.125 * hs, 0.175 * hs, (px - spine2_x).abs());
+        let collar_t = ty * tx;
+        let max_sh = 1.0 - 0.78 * collar_t; // 1.0 on armhole -> 0.22 at high inner collar
+
+        let mut sh_total = 0.0f32;
+        let mut needs_rewrite = false;
+        for k in 0..4 {
+            if ws[k] <= 1e-6 {
+                continue;
+            }
+            let j = js[k];
+            if Some(j) == left_sh || Some(j) == right_sh {
+                sh_total += ws[k];
+            }
+            if Some(j) == head || (Some(j) == neck && ws[k] > 0.15) {
+                needs_rewrite = true;
+            }
+        }
+        if sh_total > max_sh + 1e-4 {
+            needs_rewrite = true;
+        }
+        if !needs_rewrite {
+            continue;
+        }
+        let sh_scale = if sh_total > max_sh + 1e-4 {
+            max_sh / sh_total
+        } else {
+            1.0
+        };
+
+        accum.fill(0.0);
+        for k in 0..4 {
+            let w = ws[k];
+            if w <= 1e-6 {
+                continue;
+            }
+            let j = js[k];
+            let ji = usize::from(j);
+            if ji >= n_joints {
+                continue;
+            }
+            if Some(j) == head {
+                accum[usize::from(spine2)] += w;
+            } else if Some(j) == neck {
+                let keep = w.min(0.15);
+                accum[ji] += keep;
+                accum[usize::from(spine2)] += w - keep;
+            } else if sh_scale < 1.0 && (Some(j) == left_sh || Some(j) == right_sh) {
+                let keep = w * sh_scale;
+                accum[ji] += keep;
+                accum[usize::from(spine2)] += w - keep;
+            } else {
+                accum[ji] += w;
+            }
+        }
+
+        let mut top_j = [0u16; 4];
+        let mut top_w = [0.0f32; 4];
+        for (ji, &w) in accum.iter().enumerate() {
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(s) = top_w.iter().position(|&tw| w > tw) {
+                for shift in (s + 1..4).rev() {
+                    top_j[shift] = top_j[shift - 1];
+                    top_w[shift] = top_w[shift - 1];
+                }
+                top_j[s] = ji as u16;
+                top_w[s] = w;
+            }
+        }
+        let sum: f32 = top_w.iter().sum();
+        if sum > 1e-6 {
+            for w in &mut top_w {
+                *w /= sum;
+            }
+            *js = top_j;
+            *ws = top_w;
+        } else {
+            *js = [spine2, 0, 0, 0];
+            *ws = [1.0, 0.0, 0.0, 0.0];
+        }
+    }
+}
+
+/// Clear sleeved `cloak:coat` sleeves over inner `top` garment sleeves across
+/// both `Lod::Low` and `Lod::Medium`:
+/// 1. Smoothly tucks covered inner `top` upper-arm and forearm sleeve vertices
+///    radially inward inside the coat sleeve envelope (clamped safely outside
+///    bare skin, easing out before the coat cuff).
+/// 2. Gently expands any tight `cloak:coat` sleeve rings radially outward around
+///    the arm centerline so coat sleeves keep positive clearance over tucked
+///    inner sleeves even on coarse `Lod::Low` meshes.
+fn clear_coat_sleeves_over_tops(
+    rigid: &mut [FittedGarment],
+    skin_positions: &[f32],
+    joint_ids: &[String],
+    joint_rest_positions: &[[f32; 3]],
+    body_h: f32,
+    lod: Lod,
+) {
+    const N_BINS: usize = 16;
+    const N_SECTORS: usize = 8;
+
+    let Some(coat_idx) = rigid
+        .iter()
+        .position(|g| g.slot == "cloak" && g.garment == "coat")
+    else {
+        return;
+    };
+    if !rigid.iter().any(|g| g.slot == "top") {
+        return;
+    }
+
+    let find = |name: &str| -> Option<u16> {
+        joint_ids
+            .iter()
+            .position(|id| id == name)
+            .map(|idx| idx as u16)
+    };
+    let hs = (body_h / 1.68).max(0.5);
+    let tuck_margin = match lod {
+        Lod::Low => 0.014 * hs,
+        Lod::Medium => 0.010 * hs,
+    };
+    let push_margin = match lod {
+        Lod::Low => 0.010 * hs,
+        Lod::Medium => 0.007 * hs,
+    };
+    let skin_pad = 0.005 * hs;
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    // Project `p` onto the two-segment arm centerline `(arm -> forearm -> hand)`,
+    // returning `(s, total_len, closest_pt, r, sector_idx)` where `sector_idx`
+    // bins the azimuth around the local segment axis into `N_SECTORS` wedges.
+    let project_arm = |p: [f32; 3],
+                       arm: [f32; 3],
+                       forearm: [f32; 3],
+                       hand: [f32; 3]|
+     -> Option<(f32, f32, [f32; 3], f32, usize)> {
+        let u1 = [
+            forearm[0] - arm[0],
+            forearm[1] - arm[1],
+            forearm[2] - arm[2],
+        ];
+        let l1 = (u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]).sqrt();
+        let u2 = [
+            hand[0] - forearm[0],
+            hand[1] - forearm[1],
+            hand[2] - forearm[2],
+        ];
+        let l2 = (u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2]).sqrt();
+        if l1 < 1e-4 || l2 < 1e-4 {
+            return None;
+        }
+        let d1_raw =
+            ((p[0] - arm[0]) * u1[0] + (p[1] - arm[1]) * u1[1] + (p[2] - arm[2]) * u1[2]) / l1;
+        if d1_raw < -0.010 * hs {
+            return None;
+        }
+        let t1 = (d1_raw / l1).clamp(0.0, 1.0);
+        let c1 = [
+            arm[0] + t1 * u1[0],
+            arm[1] + t1 * u1[1],
+            arm[2] + t1 * u1[2],
+        ];
+        let r1_v = [p[0] - c1[0], p[1] - c1[1], p[2] - c1[2]];
+        let r1_sq = r1_v[0] * r1_v[0] + r1_v[1] * r1_v[1] + r1_v[2] * r1_v[2];
+
+        let d2_raw = ((p[0] - forearm[0]) * u2[0]
+            + (p[1] - forearm[1]) * u2[1]
+            + (p[2] - forearm[2]) * u2[2])
+            / l2;
+        let t2 = (d2_raw / l2).clamp(0.0, 1.0);
+        let c2 = [
+            forearm[0] + t2 * u2[0],
+            forearm[1] + t2 * u2[1],
+            forearm[2] + t2 * u2[2],
+        ];
+        let r2_v = [p[0] - c2[0], p[1] - c2[1], p[2] - c2[2]];
+        let r2_sq = r2_v[0] * r2_v[0] + r2_v[1] * r2_v[1] + r2_v[2] * r2_v[2];
+
+        let (s, closest, rv, r, axis) = if r1_sq <= r2_sq {
+            (
+                t1 * l1,
+                c1,
+                r1_v,
+                r1_sq.sqrt(),
+                [u1[0] / l1, u1[1] / l1, u1[2] / l1],
+            )
+        } else {
+            (
+                l1 + t2 * l2,
+                c2,
+                r2_v,
+                r2_sq.sqrt(),
+                [u2[0] / l2, u2[1] / l2, u2[2] / l2],
+            )
+        };
+        // Orthonormal frame perpendicular to `axis` using world +Z as reference.
+        let e1 = [axis[1], -axis[0], 0.0]; // cross(axis, +Z)
+        let e1_len = (e1[0] * e1[0] + e1[1] * e1[1]).sqrt();
+        let e1 = if e1_len > 1e-4 {
+            [e1[0] / e1_len, e1[1] / e1_len, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let e2 = [
+            axis[1] * e1[2] - axis[2] * e1[1],
+            axis[2] * e1[0] - axis[0] * e1[2],
+            axis[0] * e1[1] - axis[1] * e1[0],
+        ];
+        let px = rv[0] * e1[0] + rv[1] * e1[1] + rv[2] * e1[2];
+        let py = rv[0] * e2[0] + rv[1] * e2[1] + rv[2] * e2[2];
+        let ang = py.atan2(px); // [-PI, PI]
+        let frac = (ang + std::f32::consts::PI) / std::f32::consts::TAU;
+        let sector = ((frac * N_SECTORS as f32).floor() as usize) % N_SECTORS;
+        Some((s, l1 + l2, closest, r, sector))
+    };
+
+    let sample_bin = |bins: &[f32; N_BINS], s: f32, total: f32| -> f32 {
+        let u = (s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32;
+        let i0 = (u.floor() as usize).min(N_BINS - 1);
+        let i1 = (i0 + 1).min(N_BINS - 1);
+        let f = u - i0 as f32;
+        bins[i0] * (1.0 - f) + bins[i1] * f
+    };
+
+    let sides = [
+        (
+            "mixamorig:LeftArm",
+            "mixamorig:LeftForeArm",
+            "mixamorig:LeftHand",
+            FLAG_SLEEVE_L,
+        ),
+        (
+            "mixamorig:RightArm",
+            "mixamorig:RightForeArm",
+            "mixamorig:RightHand",
+            FLAG_SLEEVE_R,
+        ),
+    ];
+
+    for (arm_name, fore_name, hand_name, sleeve_flag) in sides {
+        let (Some(arm_j), Some(fore_j), Some(hand_j)) =
+            (find(arm_name), find(fore_name), find(hand_name))
+        else {
+            continue;
+        };
+        let (Some(&arm_p), Some(&fore_p), Some(&hand_p)) = (
+            joint_rest_positions.get(usize::from(arm_j)),
+            joint_rest_positions.get(usize::from(fore_j)),
+            joint_rest_positions.get(usize::from(hand_j)),
+        ) else {
+            continue;
+        };
+        let side_arm_weight = |js: [u16; 4], ws: [f32; 4]| -> f32 {
+            (0..4)
+                .filter(|&k| js[k] == arm_j || js[k] == fore_j || js[k] == hand_j)
+                .map(|k| ws[k])
+                .sum()
+        };
+
+        // 1. Measure bare skin max radius per axial bin along this arm.
+        let mut skin_max_r = [0.0f32; N_BINS];
+        for &p in skin_positions.as_chunks::<3>().0 {
+            let Some((s, total, _, r, _)) = project_arm(p, arm_p, fore_p, hand_p) else {
+                continue;
+            };
+            if s < 0.03 * hs || r > 0.095 * hs {
+                continue;
+            }
+            let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
+                .min(N_BINS - 1);
+            skin_max_r[b] = skin_max_r[b].max(r);
+        }
+        for b in 1..N_BINS {
+            if skin_max_r[b] == 0.0 {
+                skin_max_r[b] = skin_max_r[b - 1];
+            }
+        }
+        for b in (0..N_BINS - 1).rev() {
+            if skin_max_r[b] == 0.0 {
+                skin_max_r[b] = skin_max_r[b + 1];
+            }
+        }
+
+        // 2. Measure the coat sleeve's minimum radius per (bin, sector) and reach.
+        let mut coat_min_r = [f32::INFINITY; N_BINS];
+        let mut coat_max_s = 0.0f32;
+        {
+            let coat = &rigid[coat_idx];
+            for (v, &p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
+                let aw = side_arm_weight(coat.joints_4[v], coat.weights_4[v]);
+                let flagged = (coat.flags.get(v).copied().unwrap_or(0) & sleeve_flag) != 0;
+                if aw < 0.30 && !flagged {
+                    continue;
+                }
+                let Some((s, total, _, r, _)) = project_arm(p, arm_p, fore_p, hand_p) else {
+                    continue;
+                };
+                if r < 0.020 * hs || r > 0.145 * hs {
+                    continue;
+                }
+                coat_max_s = coat_max_s.max(s);
+                let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
+                    .min(N_BINS - 1);
+                coat_min_r[b] = coat_min_r[b].min(r);
+            }
+        }
+        if coat_max_s < 0.08 * hs {
+            continue;
+        }
+        for b in 1..N_BINS {
+            if !coat_min_r[b].is_finite() {
+                coat_min_r[b] = coat_min_r[b - 1];
+            }
+        }
+        for b in (0..N_BINS - 1).rev() {
+            if !coat_min_r[b].is_finite() {
+                coat_min_r[b] = coat_min_r[b + 1];
+            }
+        }
+
+        // 3. Tuck covered inner `top` garment sleeves smoothly inside the coat
+        //    sleeve while staying safely outside bare skin. Track per-(bin, sector)
+        //    max tucked radius strictly along the cylindrical sleeve (`s >= 0.06*hs`).
+        let mut top_sector_r = [[0.0f32; N_SECTORS]; N_BINS];
+        for (gi, garment) in rigid.iter_mut().enumerate() {
+            if gi == coat_idx || garment.slot != "top" {
+                continue;
+            }
+            let mut changed = false;
+            for (v, p) in garment
+                .positions
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let aw = side_arm_weight(garment.joints_4[v], garment.weights_4[v]);
+                let flagged = (garment.flags.get(v).copied().unwrap_or(0) & sleeve_flag) != 0;
+                if aw < 0.08 && !flagged {
+                    continue;
+                }
+                let Some((s, total, closest, r, sec)) = project_arm(*p, arm_p, fore_p, hand_p)
+                else {
+                    continue;
+                };
+                if r < 1e-4 || s > coat_max_s + 0.02 * hs {
+                    continue;
+                }
+                let w_arm = if flagged {
+                    1.0
+                } else {
+                    smoothstep(0.08, 0.25, aw)
+                };
+                let w_cuff = 1.0 - smoothstep(coat_max_s - 0.03 * hs, coat_max_s + 0.01 * hs, s);
+                let blend = w_arm * w_cuff;
+                let coat_r = sample_bin(&coat_min_r, s, total);
+                let skin_r = sample_bin(&skin_max_r, s, total);
+                let cap_r = (coat_r - tuck_margin).max(skin_r + skin_pad);
+                let mut new_r = r;
+                if blend > 1e-4 && coat_r.is_finite() && r > cap_r {
+                    new_r = r + (cap_r - r) * blend;
+                    let scale = new_r / r;
+                    p[0] = closest[0] + (p[0] - closest[0]) * scale;
+                    p[1] = closest[1] + (p[1] - closest[1]) * scale;
+                    p[2] = closest[2] + (p[2] - closest[2]) * scale;
+                    changed = true;
+                }
+                if s >= 0.06 * hs
+                    && s <= coat_max_s
+                    && new_r <= 0.105 * hs
+                    && (aw >= 0.35 || flagged)
+                {
+                    let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
+                        .min(N_BINS - 1);
+                    top_sector_r[b][sec] = top_sector_r[b][sec].max(new_r);
+                }
+            }
+            if changed {
+                garment.normals = compute_smooth_normals(&garment.positions, &garment.indices);
+            }
+        }
+
+        // 4. Only expand tight coat sleeve vertices along the cylindrical arm
+        //    tube (`s >= 0.07 * hs`, never the deltoid cap!) where a tucked inner
+        //    shirt vertex in the same axial bin & angular neighborhood is closer
+        //    than `push_margin`.
+        let coat = &mut rigid[coat_idx];
+        let mut coat_changed = false;
+        for (v, p) in coat.positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let aw = side_arm_weight(coat.joints_4[v], coat.weights_4[v]);
+            let flagged = (coat.flags.get(v).copied().unwrap_or(0) & sleeve_flag) != 0;
+            if aw < 0.40 && !flagged {
+                continue;
+            }
+            let Some((s, total, closest, r, sec)) = project_arm(*p, arm_p, fore_p, hand_p) else {
+                continue;
+            };
+            if r < 1e-4 || s < 0.07 * hs || s > coat_max_s {
+                continue;
+            }
+            let b = (((s / total).clamp(0.0, 1.0) * (N_BINS - 1) as f32).round() as usize)
+                .min(N_BINS - 1);
+            let s_prev = (sec + N_SECTORS - 1) % N_SECTORS;
+            let s_next = (sec + 1) % N_SECTORS;
+            let mut inner_r = top_sector_r[b][sec]
+                .max(top_sector_r[b][s_prev] * 0.97)
+                .max(top_sector_r[b][s_next] * 0.97);
+            if b > 0 {
+                inner_r = inner_r.max(top_sector_r[b - 1][sec] * 0.95);
+            }
+            if b + 1 < N_BINS {
+                inner_r = inner_r.max(top_sector_r[b + 1][sec] * 0.95);
+            }
+            if inner_r <= 1e-4 {
+                continue;
+            }
+            let target_r = inner_r + push_margin;
+            if r < target_r {
+                let w_s = smoothstep(0.07 * hs, 0.12 * hs, s);
+                let w_a = if flagged {
+                    1.0
+                } else {
+                    smoothstep(0.40, 0.65, aw)
+                };
+                let new_r = r + (target_r - r) * (w_s * w_a);
+                let scale = new_r / r;
+                p[0] = closest[0] + (p[0] - closest[0]) * scale;
+                p[1] = closest[1] + (p[1] - closest[1]) * scale;
+                p[2] = closest[2] + (p[2] - closest[2]) * scale;
+                coat_changed = true;
+            }
+        }
+        if coat_changed {
+            coat.normals = compute_smooth_normals(&coat.positions, &coat.indices);
+        }
+    }
+}
+
 /// Smoothly lifts rigid cloak shells over fitted `belt` wardrobe geometry so
 /// belt straps/pouches never poke through deep cloak waist pleats.
 pub(crate) fn clear_cloak_over_belt(
@@ -1168,6 +1690,7 @@ pub(crate) fn clear_greaves_over_boots(
 /// balloons, or collar slivers) while clearing breastplates, backplates, and
 /// tunic shoulders across both `Low` and `Medium` LODs.
 fn clear_cloak_over_inner_garments(
+    cloak_garment: &str,
     cloak_positions: &mut [f32],
     cloak_normals: &[f32],
     cloak_indices: &[u32],
@@ -1216,9 +1739,21 @@ fn clear_cloak_over_inner_garments(
             inner_pts.push((p, [n[0] / nl, n[1] / nl, n[2] / nl]));
         }
     }
-    let (base_margin, shoulder_margin) = match lod {
-        Lod::Medium => (0.015f32, 0.021f32),
-        Lod::Low => (0.016f32, 0.023f32),
+    let has_armor = inner_garments.iter().any(|g| g.slot == "armor");
+    // Fitted coats (`cloak:coat`) are already draped over cloth shirts in the
+    // bundle pack: when no plate armor is worn underneath, use a tailored cloth
+    // margin instead of plate-armor shoulder padding so coat shoulders and
+    // collars do not float upward by >2 cm.
+    let (base_margin, shoulder_margin) = if cloak_garment == "coat" && !has_armor {
+        match lod {
+            Lod::Medium => (0.006f32, 0.008f32),
+            Lod::Low => (0.007f32, 0.010f32),
+        }
+    } else {
+        match lod {
+            Lod::Medium => (0.015f32, 0.021f32),
+            Lod::Low => (0.016f32, 0.023f32),
+        }
     };
     clear_cloak_over_points(
         cloak_positions,
