@@ -80,24 +80,114 @@ fn u16s(values: impl IntoIterator<Item = u16>) -> Vec<u8> {
     values.into_iter().flat_map(u16::to_le_bytes).collect()
 }
 
+/// MPFB2 bone names corresponding 1-to-1 with [`JOINTS`].
+const MPFB_BASE_NAMES: [&str; 22] = [
+    "pelvis",
+    "spine_01",
+    "spine_02",
+    "spine_04",
+    "neck_01",
+    "head",
+    "clavicle_l",
+    "upperarm_l",
+    "lowerarm_l",
+    "hand_l",
+    "clavicle_r",
+    "upperarm_r",
+    "lowerarm_r",
+    "hand_r",
+    "thigh_l",
+    "calf_l",
+    "foot_l",
+    "ball_l",
+    "thigh_r",
+    "calf_r",
+    "foot_r",
+    "ball_r",
+];
+
+/// Extra MPFB2 bones (spine_03, forearm twists, and 30 finger phalanges) so the
+/// synthetic bundle exercises the full 57-joint [`crate::BoneProfile::FirstPerson`]
+/// skeleton in `--no-default-features --features synthetic` tests.
+fn extra_mpfb_bones() -> Vec<(String, usize, [f32; 3], u8)> {
+    // (bone_name, parent_bone_index_in_skeleton, rest_pos, body_region)
+    let mut out = vec![
+        ("spine_03".to_owned(), 2, [0.0, 1.225, 0.0], 0u8),
+        ("lowerarm_twist_01_l".to_owned(), 8, [0.44, 1.14, 0.0], 3u8),
+        ("lowerarm_twist_02_l".to_owned(), 8, [0.50, 1.08, 0.0], 3u8),
+        (
+            "lowerarm_twist_01_r".to_owned(),
+            12,
+            [-0.44, 1.14, 0.0],
+            4u8,
+        ),
+        (
+            "lowerarm_twist_02_r".to_owned(),
+            12,
+            [-0.50, 1.08, 0.0],
+            4u8,
+        ),
+    ];
+    // Finger bones: parented to hand_l (9) / hand_r (13), extending outward
+    // from the wrist (staying above y=1.01 so they never enter the waist belt
+    // band) with index more superior/anterior than pinky for a clean palm frame.
+    let fingers: [(&str, [f32; 3], f32, f32); 5] = [
+        ("middle", [0.080, 0.112, 0.138], 0.000, 0.000),
+        ("index", [0.076, 0.106, 0.130], 0.012, 0.025),
+        ("ring", [0.076, 0.106, 0.130], -0.004, -0.018),
+        ("pinky", [0.066, 0.090, 0.110], -0.008, -0.036),
+        ("thumb", [0.038, 0.066, 0.090], 0.018, 0.042),
+    ];
+    for (is_left, hand_bone, region) in [(true, 9usize, 5u8), (false, 13usize, 6u8)] {
+        let side = if is_left { "l" } else { "r" };
+        let sx = if is_left { 1.0f32 } else { -1.0f32 };
+        let hand_p = JOINTS[hand_bone].2;
+        for (finger, lens, y_off, z_off) in fingers {
+            let mut parent = hand_bone;
+            for (seg, dist) in lens.iter().enumerate() {
+                // Bones 0..22 are JOINTS, 22..24 are eye.L/eye.R, 24.. are extra.
+                let bone_idx = 24 + out.len();
+                let pos = [hand_p[0] + sx * dist, hand_p[1] + y_off, hand_p[2] + z_off];
+                out.push((format!("{finger}_0{}_{side}", seg + 1), parent, pos, region));
+                parent = bone_idx;
+            }
+        }
+    }
+    out
+}
+
 pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
-    let n = JOINTS.len();
-    // Each skin vertex sits just in front of its joint; the triangles join
-    // each joint to its parent and back a little.
-    let base: Vec<f32> = JOINTS
+    let extra = extra_mpfb_bones();
+    let n_base = JOINTS.len();
+    let n = n_base + extra.len();
+    // Each skin vertex sits just in front of its joint; vertices 0..22 match
+    // JOINTS[0..22] and vertices 22.. match extra_mpfb_bones().
+    let mut base: Vec<f32> = JOINTS
         .iter()
         .flat_map(|(_, _, p)| [p[0], p[1], p[2] + 0.02])
         .collect();
+    for (_, _, p, _) in &extra {
+        base.extend([p[0], p[1], p[2] + 0.02]);
+    }
     let mut tri = Vec::new();
     for (j, (_, parent, _)) in JOINTS.iter().enumerate() {
         if let Some(p) = parent {
-            tri.extend([*p as u16, j as u16, ((j + 1) % n) as u16]);
+            tri.extend([*p as u16, j as u16, ((j + 1) % n_base) as u16]);
         }
     }
+    for (k, (_, parent_bone, _, _)) in extra.iter().enumerate() {
+        let v = (n_base + k) as u16;
+        let pv = if *parent_bone < n_base {
+            *parent_bone as u16
+        } else {
+            (*parent_bone - 2) as u16
+        };
+        tri.extend([pv, v, ((v as usize + 1) % n) as u16]);
+    }
     let base_bytes = f32s(base.iter().copied());
-    // Assign canonical MPFB2 region IDs to each of the 22 synthetic stick-figure
-    // vertices (0 torso, 1 head, 2 neck, 3/4 arms, 5/6 hands, 7/8 legs, 9/10 feet).
-    let regions: Vec<u8> = JOINTS
+    // Assign canonical MPFB2 region IDs to each synthetic stick-figure vertex
+    // (0 torso, 1 head, 2 neck, 3/4 arms, 5/6 hands, 7/8 legs, 9/10 feet).
+    let mut regions: Vec<u8> = JOINTS
         .iter()
         .map(|(name, _, _)| match *name {
             "Head" => 1,
@@ -113,6 +203,7 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
             _ => 0,
         })
         .collect();
+    regions.extend(extra.iter().map(|(_, _, _, r)| *r));
     let mesh = aspack(
         json!({
             "skinVerts": n,
@@ -136,7 +227,7 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         .enumerate()
         .map(|(j, (_, parent, p))| {
             json!({
-                "name": format!("mpfb{j}"),
+                "name": MPFB_BASE_NAMES[j],
                 "parent": parent.map_or(-1, |p| p as i32),
                 "kind": "deform",
                 "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, p[0],p[1],p[2],1],
@@ -155,11 +246,45 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         "kind": "eye",
         "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, -0.03, 1.60, 0.08, 1],
     }));
+    for (name, parent, p, _) in &extra {
+        bones.push(json!({
+            "name": name,
+            "parent": *parent as i32,
+            "kind": "deform",
+            "world": [1,0,0,0, 0,1,0,0, 0,0,1,0, p[0],p[1],p[2],1],
+        }));
+    }
+    // Use k = 2 so each of the 22 base joint vertices shares a tiny crease-ring
+    // weight (35/65535 ≈ 0.00053) with its parent joint — matching real MPFB2
+    // joint seams so `JointRegions` anchors each Mixamo joint to its own vertex
+    // rather than averaging rolled-up fingertip vertices.
+    let mut bone_idx_per_vert: Vec<u8> = Vec::with_capacity(n * 2);
+    let mut bone_w_per_vert: Vec<u16> = Vec::with_capacity(n * 2);
+    for (j, (_, parent, _)) in JOINTS.iter().enumerate() {
+        if let Some(p) = parent {
+            bone_idx_per_vert.push(j as u8);
+            bone_idx_per_vert.push(*p as u8);
+            bone_w_per_vert.push(u16::MAX - 35);
+            bone_w_per_vert.push(35);
+        } else {
+            bone_idx_per_vert.push(j as u8);
+            bone_idx_per_vert.push(j as u8);
+            bone_w_per_vert.push(u16::MAX);
+            bone_w_per_vert.push(0);
+        }
+    }
+    for k in 0..extra.len() {
+        let b = (n_base + 2 + k) as u8;
+        bone_idx_per_vert.push(b);
+        bone_idx_per_vert.push(b);
+        bone_w_per_vert.push(u16::MAX);
+        bone_w_per_vert.push(0);
+    }
     let skeleton = aspack(
-        json!({ "bones": bones, "k": 1 }),
+        json!({ "bones": bones, "k": 2 }),
         &[
-            ("idx", (0..n as u8).collect()),
-            ("w", u16s(std::iter::repeat_n(u16::MAX, n))),
+            ("idx", bone_idx_per_vert),
+            ("w", u16s(bone_w_per_vert)),
             ("points", f32s(base.iter().copied())),
         ],
     );
@@ -171,23 +296,26 @@ pub fn bundle_files() -> BTreeMap<String, Vec<u8>> {
         .iter()
         .enumerate()
         .map(|(j, (name, parent, _))| {
+            // Extra child bones (`spine_03`, `lowerarm_twist_*`, fingers) roll
+            // up automatically via their parent chain in `build_mpfb_rollup_table`
+            // without shifting `JointRegions` rest centroids on Standard rigs.
             json!({
                 "index": j,
                 "id": mixamo(name),
                 "parent": parent.map(|p| mixamo(JOINTS[p].0)),
-                "mpfb": [format!("mpfb{j}")],
+                "mpfb": [MPFB_BASE_NAMES[j]],
             })
         })
         .collect();
     map_joints.push(json!({
-        "index": n,
+        "index": n_base,
         "id": "mixamorig:LeftEye",
         "parent": "mixamorig:Head",
         "mpfb": ["eye.L"],
         "optional": true,
     }));
     map_joints.push(json!({
-        "index": n + 1,
+        "index": n_base + 1,
         "id": "mixamorig:RightEye",
         "parent": "mixamorig:Head",
         "mpfb": ["eye.R"],
@@ -457,7 +585,14 @@ fn synthetic_garments_pack() -> Vec<u8> {
                 f32s([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
             ));
             chunks.push((format!("{p}.tri"), u16s([0, 2, 1, 1, 2, 3])));
-            chunks.push((format!("{p}.srcV"), u16s([3, 2, 1, 0])));
+            // Bind tunic vertex 1 (FLAG_SLEEVE_L) to skin vertex 24 (`lowerarm_twist_02_l`)
+            // so `BoneProfile::FirstPerson` exercises sleeve forearm-twist weight transfer.
+            let src_v = if id == "tunic" {
+                [3u16, 24, 1, 0]
+            } else {
+                [3u16, 2, 1, 0]
+            };
+            chunks.push((format!("{p}.srcV"), u16s(src_v)));
             chunks.push((format!("{p}.srcW"), f32s([1.0, 1.0, 1.0, 1.0])));
             chunks.push((
                 format!("{p}.offset"),
@@ -465,10 +600,12 @@ fn synthetic_garments_pack() -> Vec<u8> {
                     -0.12, 0.0, z_off, 0.12, 0.0, z_off, -0.14, -0.25, z_off, 0.14, -0.25, z_off,
                 ]),
             ));
-            chunks.push((
-                format!("{p}.joints"),
-                vec![3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-            ));
+            let joints = if id == "tunic" {
+                vec![3u8, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+            } else {
+                vec![3u8, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+            };
+            chunks.push((format!("{p}.joints"), joints));
             chunks.push((
                 format!("{p}.weights"),
                 f32s([

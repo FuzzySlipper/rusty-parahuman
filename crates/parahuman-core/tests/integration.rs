@@ -224,6 +224,7 @@ fn bundle_end_to_end_when_present() {
                 build_expressions: false,
                 compose_skin_size: None,
                 headless: false,
+                ..AssembleOptions::default()
             },
         )
         .expect("assemble low");
@@ -268,6 +269,7 @@ fn bundle_end_to_end_when_present() {
                         build_expressions: false,
                         compose_skin_size: None,
                         headless: false,
+                        ..AssembleOptions::default()
                     },
                 )
                 .expect("assemble head-size check");
@@ -324,6 +326,7 @@ fn bundle_end_to_end_when_present() {
                         build_expressions: false,
                         compose_skin_size: None,
                         headless: false,
+                        ..AssembleOptions::default()
                     },
                 )
                 .expect("assemble new garment templates");
@@ -360,6 +363,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: false,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("assemble knee-length skirt");
@@ -388,6 +392,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: false,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("assemble ankle-length skirt");
@@ -426,6 +431,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: false,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("assemble tintable hair");
@@ -457,6 +463,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: true,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("full hero assemble");
@@ -468,6 +475,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: true,
                     compose_skin_size: None,
                     headless: true,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("headless hero assemble");
@@ -555,6 +563,7 @@ fn bundle_end_to_end_when_present() {
                         build_expressions: false,
                         compose_skin_size: None,
                         headless: false,
+                        ..AssembleOptions::default()
                     },
                 )
                 .expect("assemble for eyewear test");
@@ -655,6 +664,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: false,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("assemble short heavy");
@@ -666,6 +676,7 @@ fn bundle_end_to_end_when_present() {
                     build_expressions: false,
                     compose_skin_size: None,
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .expect("assemble tall lean");
@@ -705,6 +716,7 @@ fn bundle_end_to_end_when_present() {
                         build_expressions: false,
                         compose_skin_size: None,
                         headless: false,
+                        ..AssembleOptions::default()
                     },
                 )
                 .expect("assemble shirt + coat");
@@ -939,6 +951,7 @@ fn bundle_end_to_end_when_present() {
                         build_expressions: false,
                         compose_skin_size: None,
                         headless: false,
+                        ..AssembleOptions::default()
                     },
                 )
                 .expect("assemble shirt + skirt:long + coat");
@@ -1246,5 +1259,233 @@ fn bundle_end_to_end_when_present() {
                 under_gap * 1000.0
             );
         }
+    }
+
+    // Den #11662: FirstPerson 57-joint MPFB2 skeleton, sleeve & bracer twist weights,
+    // FirstPersonAnchors, headless eye_clearance_m, and 57-joint fit_rest on real ./data.
+    {
+        let mut fps_recipe = parahuman_core::CharacterRecipe::default();
+        fps_recipe
+            .params
+            .insert("body.height".to_owned(), serde_json::json!(1.74));
+        fps_recipe
+            .params
+            .insert("outfit.top".to_owned(), serde_json::json!("shirt"));
+        fps_recipe
+            .params
+            .insert("outfit.collar".to_owned(), serde_json::json!("folded"));
+        fps_recipe
+            .params
+            .insert("outfit.bottom".to_owned(), serde_json::json!("trousers"));
+        fps_recipe
+            .params
+            .insert("outfit.cloak".to_owned(), serde_json::json!("long"));
+        if let Some(bracer) = bundle.wardrobe.pieces.iter().find(|p| p.slot == "bracers") {
+            fps_recipe
+                .wardrobe
+                .insert("bracers".to_owned(), bracer.id.clone());
+        }
+        if let Some(pauldron) = bundle
+            .wardrobe
+            .pieces
+            .iter()
+            .find(|p| p.slot == "pauldrons")
+        {
+            fps_recipe
+                .wardrobe
+                .insert("pauldrons".to_owned(), pauldron.id.clone());
+        }
+
+        let no_clear = bundle
+            .assemble(
+                &fps_recipe,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: true,
+                    bone_profile: parahuman_core::BoneProfile::FirstPerson,
+                    eye_clearance_m: None,
+                },
+            )
+            .expect("FirstPerson assemble without clearance");
+
+        // Use 0.25m clearance on a 1.74m body: eye_anchor_rest sits ~0.20m above/in front
+        // of the folded shirt collar & cloak neckline, so 0.25m trims the collar lip cleanly
+        // without touching the shoulders, chest, or sleeves.
+        let clearance_m = 0.25f32;
+        let mut cleared = bundle
+            .assemble(
+                &fps_recipe,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: true,
+                    bone_profile: parahuman_core::BoneProfile::FirstPerson,
+                    eye_clearance_m: Some(clearance_m),
+                },
+            )
+            .expect("FirstPerson assemble with eye clearance");
+
+        assert_eq!(cleared.skinning.joint_ids.len(), 57);
+        assert!(
+            cleared.warnings.is_empty(),
+            "unexpected FirstPerson warnings: {:?}",
+            cleared.warnings
+        );
+        let jidx = |name: &str| -> u16 {
+            cleared
+                .skinning
+                .joint_ids
+                .iter()
+                .position(|id| id == name)
+                .unwrap_or_else(|| panic!("missing MPFB2 joint {name}")) as u16
+        };
+
+        // 1. All 30 finger joints + 4 forearm twist joints carry non-zero body skinning weights.
+        for name in [
+            "lowerarm_twist_01_l",
+            "lowerarm_twist_02_l",
+            "lowerarm_twist_01_r",
+            "lowerarm_twist_02_r",
+            "middle_01_l",
+            "middle_03_l",
+            "thumb_01_l",
+            "index_01_r",
+            "pinky_03_r",
+        ] {
+            let j = jidx(name);
+            let max_w: f32 = cleared
+                .skinning
+                .joints_4
+                .iter()
+                .zip(&cleared.skinning.weights_4)
+                .map(|(js, ws)| (0..4).filter(|&k| js[k] == j).map(|k| ws[k]).sum::<f32>())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_w > 0.1,
+                "body skin must carry non-zero weight on {name} (max={max_w:.4})"
+            );
+        }
+
+        // 2. Shirt long sleeves transfer weights onto lowerarm_twist_01/02_{l,r}.
+        let shirt = cleared
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "shirt")
+            .expect("shirt");
+        for name in ["lowerarm_twist_01_l", "lowerarm_twist_02_l"] {
+            let j = jidx(name);
+            let max_w: f32 = shirt
+                .joints_4
+                .iter()
+                .zip(&shirt.weights_4)
+                .map(|(js, ws)| (0..4).filter(|&k| js[k] == j).map(|k| ws[k]).sum::<f32>())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_w > 0.1,
+                "shirt sleeve must inherit {name} weight on FirstPerson rig (max={max_w:.4})"
+            );
+        }
+
+        // 3. Bracers blend smoothly across lowerarm + lowerarm_twist_01/02.
+        let bracer_parts: Vec<_> = cleared
+            .wardrobe
+            .parts
+            .iter()
+            .filter(|p| bundle.wardrobe_pieces[p.piece].slot == "bracers")
+            .collect();
+        if !bracer_parts.is_empty() {
+            for name in ["lowerarm_l", "lowerarm_twist_01_l", "lowerarm_twist_02_l"] {
+                let j = jidx(name);
+                let max_w: f32 = bracer_parts
+                    .iter()
+                    .flat_map(|p| p.joints_4.iter().zip(&p.weights_4))
+                    .map(|(js, ws)| (0..4).filter(|&k| js[k] == j).map(|k| ws[k]).sum::<f32>())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_w > 0.1,
+                    "bracer must carry weight on {name} (max={max_w:.4})"
+                );
+            }
+        }
+
+        // 4. FirstPersonAnchors palm normals point inward (left: -X, right: +X) and are right-handed.
+        let anchors = cleared.first_person_anchors();
+        assert!(
+            anchors.palm_l.up[0] < -0.2,
+            "left palm normal should point inward (-X), got {:?}",
+            anchors.palm_l.up
+        );
+        assert!(
+            anchors.palm_r.up[0] > 0.2,
+            "right palm normal should point inward (+X), got {:?}",
+            anchors.palm_r.up
+        );
+
+        // 5. eye_clearance_m = 0.25 culls near-eye collar/cloak triangles cleanly while
+        //    preserving the overwhelming majority of garment geometry.
+        let count_tris = |ch: &parahuman_core::AssembledCharacter| -> usize {
+            ch.garments.rigid.iter().map(|g| g.indices.len() / 3).sum()
+        };
+        let cleared_tris = count_tris(&cleared);
+        let un_cleared_tris = count_tris(&no_clear);
+        assert!(
+            cleared_tris < un_cleared_tris && cleared_tris * 10 > un_cleared_tris * 8,
+            "eye_clearance_m={clearance_m} should trim only near-eye collar/cloak tris (cleared={cleared_tris} vs none={un_cleared_tris})"
+        );
+        let eye = cleared.eye_anchor_rest();
+        for g in &cleared.garments.rigid {
+            for tri in g.indices.as_chunks::<3>().0 {
+                for &idx in tri {
+                    let v = (idx as usize) * 3;
+                    let d = ((g.positions[v] - eye[0]).powi(2)
+                        + (g.positions[v + 1] - eye[1]).powi(2)
+                        + (g.positions[v + 2] - eye[2]).powi(2))
+                    .sqrt();
+                    assert!(
+                        d >= clearance_m - 1e-3,
+                        "garment {} triangle vertex within eye clearance sphere ({d:.3}m < {clearance_m:.3}m)",
+                        g.id
+                    );
+                }
+            }
+        }
+
+        // 6. 57-joint fit_rest onto a 1.12x scaled target rig produces a valid 57-joint GLB.
+        let target: Vec<parahuman_core::TargetJoint> = cleared
+            .skinning
+            .joint_ids
+            .iter()
+            .zip(&cleared.skinning.joint_rest_positions)
+            .map(|(name, &p)| parahuman_core::TargetJoint {
+                name: name.clone(),
+                translation: [p[0] * 1.12, p[1] * 1.12, p[2] * 1.12],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            })
+            .collect();
+        let rig = parahuman_core::fit_rest(&mut cleared.body, &cleared.skinning, &target)
+            .expect("real 57-joint fit_rest");
+        rig.repose_worn(&mut cleared.wardrobe);
+        rig.repose_garments(&mut cleared.garments);
+        let built = parahuman_core::build_character_glb(parahuman_core::CharacterGlbOptions {
+            body: &cleared.body,
+            skinning: &cleared.skinning,
+            rig: &rig,
+            surface: parahuman_core::BodySurface::Color([0.82, 0.68, 0.56, 1.0]),
+            worn: &cleared.wardrobe,
+            pieces: &bundle.wardrobe_pieces,
+            piece_textures: true,
+            face: None,
+            eyes: Some(&cleared.eyes),
+            iris_png: None,
+            iris_nearest: false,
+            garments: Some(&cleared.garments),
+            garment_textures: Some(bundle.garment_textures()),
+        });
+        assert_eq!(built.joint_ids.len(), 57);
+        assert!(built.bytes.len() > 20_000);
     }
 }

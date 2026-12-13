@@ -29,8 +29,11 @@ pub mod tint;
 pub mod wardrobe;
 
 pub use aspack::GarmentsPack;
-pub use bone_map::{BoneMap, EyeLookLimitsDeg, JointRegions, QuantizedSkinning};
-pub use bundle::{AssembleOptions, AssembledCharacter, BundleManifest, ParahumanBundle};
+pub use bone_map::{BoneMap, BoneProfile, EyeLookLimitsDeg, JointRegions, QuantizedSkinning};
+pub use bundle::{
+    AssembleOptions, AssembledCharacter, BundleManifest, FirstPersonAnchors, HandGripFrame,
+    ParahumanBundle,
+};
 pub use catalogs::{
     default_slot_attach_preset, FacesIndex, GarmentUvBounds, GarmentsIndex, HairPolicy,
     WardrobeAttachSpec, WardrobeFitSpec, WardrobeIndex,
@@ -63,6 +66,7 @@ pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod,
 pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
 pub use tint::{dye_tint_png, dye_tint_rgb01, dye_tint_rgba};
 pub use wardrobe::{
-    apply_hat_crown_tuck, is_head_mounted_piece, measure_eyewear_landmarks, measure_skull_bounds,
-    BeltFitInfo, BracerFitInfo, EyewearLandmarks, Side, SkullBounds, WardrobePiece, Worn, WornPart,
+    apply_hat_crown_tuck, is_head_mounted_piece, is_neck_mounted_piece, measure_eyewear_landmarks,
+    measure_skull_bounds, BeltFitInfo, BracerFitInfo, EyewearLandmarks, Side, SkullBounds,
+    WardrobePiece, Worn, WornPart,
 };

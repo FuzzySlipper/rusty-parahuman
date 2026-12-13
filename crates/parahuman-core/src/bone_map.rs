@@ -11,6 +11,20 @@ use crate::aspack::{RawBoneSpec, SkeletonPack};
 use crate::error::Error;
 use crate::error::Result;
 
+/// Target runtime skeleton profile produced by [`crate::ParahumanBundle::assemble`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoneProfile {
+    /// Default 24-joint NPC skeleton declared by `bone-map.json` (`mixamo-22+eyes`).
+    #[default]
+    Standard,
+    /// 57-joint MPFB2 first-person / hero skeleton (`mpfb-57-fps`): full 4-segment
+    /// spine (`spine_01..04`), all 30 finger bones (`index`/`middle`/`ring`/`pinky`/
+    /// `thumb` `_01..03`), and 4 forearm twist bones (`lowerarm_twist_01/02_{l,r}`),
+    /// quantized to top-4 weights per vertex (`JOINTS_0`/`WEIGHTS_0`).
+    FirstPerson,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuntimeJointSpec {
     pub index: u16,
@@ -93,9 +107,151 @@ impl BoneMap {
         Ok(map)
     }
 
+    /// Builds the canonical 57-joint MPFB2 first-person / hero skeleton
+    /// (`mpfb-57-fps`) from `packs/skeleton.aspack` without requiring a bundle
+    /// re-export.
+    ///
+    /// Joint order is strictly parent-before-child with `hand_{l,r}` preceding
+    /// `lowerarm_twist_01/02_{l,r}` and `middle_01_{l,r}` preceding other digits
+    /// so [`crate::rest::fit_rest`] aligns forearm and palm axes cleanly.
+    pub fn first_person(&self) -> Self {
+        let mut joints: Vec<RuntimeJointSpec> = Vec::with_capacity(57);
+        let mut push = |id: &str, parent: Option<&str>, mpfb: &[&str], optional: bool| {
+            let index = joints.len() as u16;
+            joints.push(RuntimeJointSpec {
+                index,
+                id: id.to_owned(),
+                parent: parent.map(str::to_owned),
+                mpfb: mpfb.iter().map(|s| (*s).to_owned()).collect(),
+                optional,
+            });
+        };
+
+        // Torso & head (7 joints)
+        push("pelvis", None, &["pelvis", "Root"], false);
+        push("spine_01", Some("pelvis"), &["spine_01"], false);
+        push("spine_02", Some("spine_01"), &["spine_02"], false);
+        push("spine_03", Some("spine_02"), &["spine_03"], false);
+        push(
+            "spine_04",
+            Some("spine_03"),
+            &["spine_04", "breast_l", "breast_r"],
+            false,
+        );
+        push("neck_01", Some("spine_04"), &["neck_01"], false);
+        push("head", Some("neck_01"), &["head"], false);
+
+        // Left & right arms, forearm twist helpers, and 15 finger bones per hand (42 joints)
+        for s in ["l", "r"] {
+            let clav = format!("clavicle_{s}");
+            let upper = format!("upperarm_{s}");
+            let lower = format!("lowerarm_{s}");
+            let hand = format!("hand_{s}");
+            let twist1 = format!("lowerarm_twist_01_{s}");
+            let twist2 = format!("lowerarm_twist_02_{s}");
+            push(&clav, Some("spine_04"), &[&clav], false);
+            push(&upper, Some(&clav), &[&upper], false);
+            push(&lower, Some(&upper), &[&lower], false);
+            push(&hand, Some(&lower), &[&hand], false);
+            push(&twist1, Some(&lower), &[&twist1], true);
+            push(&twist2, Some(&lower), &[&twist2], true);
+            // Put `middle_01` first under `hand` so palm-direction child selection
+            // in `fit_rest` always tracks the palm centerline rather than thumb.
+            for finger in ["middle", "index", "ring", "pinky", "thumb"] {
+                let b1 = format!("{finger}_01_{s}");
+                let b2 = format!("{finger}_02_{s}");
+                let b3 = format!("{finger}_03_{s}");
+                push(&b1, Some(&hand), &[&b1], false);
+                push(&b2, Some(&b1), &[&b2], false);
+                push(&b3, Some(&b2), &[&b3], false);
+            }
+        }
+
+        // Legs (8 joints)
+        for s in ["l", "r"] {
+            let thigh = format!("thigh_{s}");
+            let calf = format!("calf_{s}");
+            let foot = format!("foot_{s}");
+            let ball = format!("ball_{s}");
+            push(&thigh, Some("pelvis"), &[&thigh], false);
+            push(&calf, Some(&thigh), &[&calf], false);
+            push(&foot, Some(&calf), &[&foot], false);
+            push(&ball, Some(&foot), &[&ball], false);
+        }
+
+        Self {
+            schema: self.schema.clone(),
+            source_profile: self.source_profile.clone(),
+            target_profile: "mpfb-57-fps".to_owned(),
+            max_weights_per_vertex: 4,
+            joints,
+            expressions: self.expressions.clone(),
+            eye_look_limits_deg: self.eye_look_limits_deg,
+        }
+    }
+
     /// Return the target joint index for `id`, if present in this bone map.
     pub fn joint_index(&self, id: &str) -> Option<u16> {
         self.joints.iter().find(|j| j.id == id).map(|j| j.index)
+    }
+
+    /// Roll up MPFB2 skin-cage weights onto this bone map and return top-4
+    /// normalized `(joints_4, weights_4)` indexed by `skin_vert` (`0..skin_verts`).
+    /// Used by garment skin-cage weight transfer for [`BoneProfile::FirstPerson`].
+    pub(crate) fn quantize_skin_cage_weights(
+        &self,
+        skeleton: &SkeletonPack,
+    ) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+        let rollup = self.build_mpfb_rollup_table(&skeleton.bones);
+        let n_joints = self.joints.len();
+        let k = skeleton.k;
+        let skin_verts = skeleton.idx.len().checked_div(k).unwrap_or(0);
+        let mut joints_4 = Vec::with_capacity(skin_verts);
+        let mut weights_4 = Vec::with_capacity(skin_verts);
+        let mut accum = vec![0.0f32; n_joints];
+
+        for sv in 0..skin_verts {
+            accum.fill(0.0);
+            let base = sv * k;
+            for s in 0..k {
+                let w = skeleton.weights[base + s];
+                if w <= 1e-6 {
+                    continue;
+                }
+                let raw_bone = usize::from(skeleton.idx[base + s]);
+                let target = rollup.get(raw_bone).copied().unwrap_or(0) as usize;
+                if target < n_joints {
+                    accum[target] += w;
+                }
+            }
+            let mut top_j = [0u16; 4];
+            let mut top_w = [0.0f32; 4];
+            for (ji, &w) in accum.iter().enumerate() {
+                if w <= 1e-6 {
+                    continue;
+                }
+                if let Some(slot) = top_w.iter().position(|&tw| w > tw) {
+                    for shift in (slot + 1..4).rev() {
+                        top_j[shift] = top_j[shift - 1];
+                        top_w[shift] = top_w[shift - 1];
+                    }
+                    top_j[slot] = ji as u16;
+                    top_w[slot] = w;
+                }
+            }
+            let sum: f32 = top_w.iter().sum();
+            if sum > 1e-6 {
+                for w in &mut top_w {
+                    *w /= sum;
+                }
+            } else {
+                top_j = [0, 0, 0, 0];
+                top_w = [1.0, 0.0, 0.0, 0.0];
+            }
+            joints_4.push(top_j);
+            weights_4.push(top_w);
+        }
+        (joints_4, weights_4)
     }
 
     /// Resolve every MPFB2 bone index (`0..bones.len()`) to its target Mixamo joint index
@@ -220,6 +376,137 @@ impl BoneMap {
             joints_4,
             weights_4,
         }
+    }
+}
+
+/// Resolve a canonical joint name (either Mixamo `mixamorig:*` or MPFB2 name)
+/// against `joint_ids`, returning the matching joint index for whichever
+/// [`BoneProfile`] (`Standard` or `FirstPerson`) is active.
+pub(crate) fn find_joint(joint_ids: &[String], name: &str) -> Option<u16> {
+    if let Some(idx) = joint_ids.iter().position(|id| id == name) {
+        return Some(idx as u16);
+    }
+    let aliases: &[&str] = match name {
+        "mixamorig:Hips" | "pelvis" | "hips" => &["mixamorig:Hips", "pelvis"],
+        "mixamorig:Spine" | "spine_01" | "spine" => &["mixamorig:Spine", "spine_01"],
+        "mixamorig:Spine1" | "spine_02" | "spine1" => &["mixamorig:Spine1", "spine_02"],
+        "mixamorig:Spine2" | "spine_04" | "spine_03" | "chest" | "spine2" => {
+            &["mixamorig:Spine2", "spine_04", "spine_03"]
+        }
+        "mixamorig:Neck" | "neck_01" | "neck" => &["mixamorig:Neck", "neck_01"],
+        "mixamorig:Head" | "head" => &["mixamorig:Head", "head"],
+        "mixamorig:LeftEye" | "eye.L" => &["mixamorig:LeftEye", "eye.L"],
+        "mixamorig:RightEye" | "eye.R" => &["mixamorig:RightEye", "eye.R"],
+        "mixamorig:LeftShoulder" | "clavicle_l" | "shoulder.L" => {
+            &["mixamorig:LeftShoulder", "clavicle_l"]
+        }
+        "mixamorig:RightShoulder" | "clavicle_r" | "shoulder.R" => {
+            &["mixamorig:RightShoulder", "clavicle_r"]
+        }
+        "mixamorig:LeftArm" | "upperarm_l" | "upperarm.L" => &["mixamorig:LeftArm", "upperarm_l"],
+        "mixamorig:RightArm" | "upperarm_r" | "upperarm.R" => &["mixamorig:RightArm", "upperarm_r"],
+        "mixamorig:LeftForeArm" | "lowerarm_l" | "forearm.L" => {
+            &["mixamorig:LeftForeArm", "lowerarm_l"]
+        }
+        "mixamorig:RightForeArm" | "lowerarm_r" | "forearm.R" => {
+            &["mixamorig:RightForeArm", "lowerarm_r"]
+        }
+        "mixamorig:LeftHand" | "hand_l" | "hand.L" => &["mixamorig:LeftHand", "hand_l"],
+        "mixamorig:RightHand" | "hand_r" | "hand.R" => &["mixamorig:RightHand", "hand_r"],
+        "mixamorig:LeftUpLeg" | "thigh_l" | "thigh.L" => &["mixamorig:LeftUpLeg", "thigh_l"],
+        "mixamorig:RightUpLeg" | "thigh_r" | "thigh.R" => &["mixamorig:RightUpLeg", "thigh_r"],
+        "mixamorig:LeftLeg" | "calf_l" | "shin.L" => &["mixamorig:LeftLeg", "calf_l"],
+        "mixamorig:RightLeg" | "calf_r" | "shin.R" => &["mixamorig:RightLeg", "calf_r"],
+        "mixamorig:LeftFoot" | "foot_l" | "foot.L" => &["mixamorig:LeftFoot", "foot_l"],
+        "mixamorig:RightFoot" | "foot_r" | "foot.R" => &["mixamorig:RightFoot", "foot_r"],
+        "mixamorig:LeftToeBase" | "ball_l" => &["mixamorig:LeftToeBase", "ball_l"],
+        "mixamorig:RightToeBase" | "ball_r" => &["mixamorig:RightToeBase", "ball_r"],
+        _ => return None,
+    };
+    for &alias in aliases {
+        if let Some(idx) = joint_ids.iter().position(|id| id == alias) {
+            return Some(idx as u16);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `id` is a core torso joint in either `Standard` (Mixamo) or
+/// `FirstPerson` (MPFB2) naming.
+pub(crate) fn is_torso_joint(id: &str) -> bool {
+    matches!(
+        id,
+        "mixamorig:Hips"
+            | "mixamorig:Spine"
+            | "mixamorig:Spine1"
+            | "mixamorig:Spine2"
+            | "mixamorig:Neck"
+            | "pelvis"
+            | "spine_01"
+            | "spine_02"
+            | "spine_03"
+            | "spine_04"
+            | "neck_01"
+    )
+}
+
+/// Returns `true` if `id` belongs to an arm, forearm twist, hand, or finger
+/// chain in either `Standard` (Mixamo) or `FirstPerson` (MPFB2) naming.
+pub(crate) fn is_arm_joint(id: &str) -> bool {
+    is_side_arm_joint(id, true) || is_side_arm_joint(id, false)
+}
+
+/// Returns `true` if `id` belongs to the specified side's arm/forearm/twist/hand
+/// chain (`is_left == true` for left side, `false` for right side).
+pub(crate) fn is_side_arm_joint(id: &str, is_left: bool) -> bool {
+    if is_left {
+        matches!(
+            id,
+            "mixamorig:LeftArm"
+                | "mixamorig:LeftForeArm"
+                | "mixamorig:LeftHand"
+                | "upperarm_l"
+                | "lowerarm_l"
+                | "lowerarm_twist_01_l"
+                | "lowerarm_twist_02_l"
+                | "hand_l"
+        ) || (id.ends_with("_l")
+            && (id.starts_with("thumb_")
+                || id.starts_with("index_")
+                || id.starts_with("middle_")
+                || id.starts_with("ring_")
+                || id.starts_with("pinky_")))
+    } else {
+        matches!(
+            id,
+            "mixamorig:RightArm"
+                | "mixamorig:RightForeArm"
+                | "mixamorig:RightHand"
+                | "upperarm_r"
+                | "lowerarm_r"
+                | "lowerarm_twist_01_r"
+                | "lowerarm_twist_02_r"
+                | "hand_r"
+        ) || (id.ends_with("_r")
+            && (id.starts_with("thumb_")
+                || id.starts_with("index_")
+                || id.starts_with("middle_")
+                || id.starts_with("ring_")
+                || id.starts_with("pinky_")))
+    }
+}
+
+/// Mirrors a sided joint ID across left/right in both Mixamo (`mixamorig:Left*`
+/// <-> `mixamorig:Right*`) and MPFB2 (`*_l` <-> `*_r`) naming conventions.
+pub(crate) fn mirror_joint_id(joint_id: &str) -> Option<String> {
+    if let Some(rest) = joint_id.strip_prefix("mixamorig:Left") {
+        Some(format!("mixamorig:Right{rest}"))
+    } else if let Some(rest) = joint_id.strip_prefix("mixamorig:Right") {
+        Some(format!("mixamorig:Left{rest}"))
+    } else if let Some(stem) = joint_id.strip_suffix("_l") {
+        Some(format!("{stem}_r"))
+    } else {
+        joint_id.strip_suffix("_r").map(|stem| format!("{stem}_l"))
     }
 }
 

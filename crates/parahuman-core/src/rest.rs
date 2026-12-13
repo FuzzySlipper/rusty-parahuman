@@ -157,6 +157,60 @@ impl FittedRig {
         })
     }
 
+    /// Re-poses [`crate::FirstPersonAnchors`] (eye midpoint, left/right
+    /// shoulder joints, and canonical left/right palm grip frames) from MPFB2
+    /// rest into this fitted target rest.
+    pub fn repose_first_person_anchors(
+        &self,
+        anchors: &crate::bundle::FirstPersonAnchors,
+    ) -> crate::bundle::FirstPersonAnchors {
+        let xform_pt = |p: [f32; 3], j: usize| -> [f32; 3] {
+            add(
+                self.world_translations[j],
+                rotate(self.turns[j], sub(p, self.body_rest[j])),
+            )
+        };
+        let head_j = crate::bone_map::find_joint(&self.joint_ids, HEAD_JOINT)
+            .or_else(|| crate::bone_map::find_joint(&self.joint_ids, "mixamorig:Neck"))
+            .map(usize::from)
+            .unwrap_or(0);
+        let sh_l_j = crate::bone_map::find_joint(&self.joint_ids, "upperarm_l")
+            .map(usize::from)
+            .unwrap_or(0);
+        let sh_r_j = crate::bone_map::find_joint(&self.joint_ids, "upperarm_r")
+            .map(usize::from)
+            .unwrap_or(0);
+        let hand_l_j = crate::bone_map::find_joint(&self.joint_ids, "hand_l")
+            .map(usize::from)
+            .unwrap_or(sh_l_j);
+        let hand_r_j = crate::bone_map::find_joint(&self.joint_ids, "hand_r")
+            .map(usize::from)
+            .unwrap_or(sh_r_j);
+
+        let repose_palm =
+            |palm: &crate::bundle::HandGripFrame, j: usize| -> crate::bundle::HandGripFrame {
+                let origin = xform_pt(palm.origin, j);
+                let wrist = xform_pt(palm.wrist, j);
+                let q = self.turns[j];
+                crate::bundle::HandGripFrame {
+                    origin,
+                    right: rotate(q, palm.right),
+                    up: rotate(q, palm.up),
+                    forward: rotate(q, palm.forward),
+                    wrist,
+                    palm_offset: sub(origin, wrist),
+                }
+            };
+
+        crate::bundle::FirstPersonAnchors {
+            eye_rest: xform_pt(anchors.eye_rest, head_j),
+            shoulder_l_rest: xform_pt(anchors.shoulder_l_rest, sh_l_j),
+            shoulder_r_rest: xform_pt(anchors.shoulder_r_rest, sh_r_j),
+            palm_l: repose_palm(&anchors.palm_l, hand_l_j),
+            palm_r: repose_palm(&anchors.palm_r, hand_r_j),
+        }
+    }
+
     /// Re-poses every part of `worn` (and any morph target deltas on it, such
     /// as a 3D beard's jaw expressions) into this rest.
     pub fn repose_worn(&self, worn: &mut crate::wardrobe::Worn) {
@@ -205,10 +259,8 @@ impl FittedRig {
         for target in &mut targets {
             self.turn_deltas(&mut target.deltas, &skinning.joints_4, &skinning.weights_4);
         }
-        let head = skinning
-            .joint_ids
-            .iter()
-            .position(|id| id == HEAD_JOINT)
+        let head = crate::bone_map::find_joint(&skinning.joint_ids, HEAD_JOINT)
+            .map(usize::from)
             .ok_or_else(|| Error::Rest(format!("the body has no joint `{HEAD_JOINT}`")))?;
         let head = u16::try_from(head).expect("a rig has few joints");
         let (mut positions, mut normals, indices) = expressions.mouth_interior.ellipsoid();
@@ -326,18 +378,30 @@ pub fn fit_rest(
         target_rows.push(row);
     }
 
-    // The first child of each joint that is also present in `target` carries
-    // its bone's direction (so optional missing leaf joints like eyes never
-    // hijack their parent's bone swing).
-    let mut primary_child = vec![None; n];
+    // Pick each joint's primary child present in `target` to define its bone
+    // direction. Prefer canonical anatomical chains (`lowerarm -> hand` over
+    // forearm twist helpers, `hand -> middle_01` over thumb, `spine_04 -> neck`
+    // over clavicles, `pelvis -> spine_01` over thighs) so multi-child hubs on
+    // the 57-joint MPFB2 FPS rig always align along the true limb/palm axis.
+    let mut primary_child: Vec<Option<(usize, u8)>> = vec![None; n];
     for (j, parent) in parents.iter().enumerate() {
         if target_rows[j].is_none() {
             continue;
         }
         if let Some(p) = parent {
-            primary_child[usize::from(*p)].get_or_insert(j);
+            let p_idx = usize::from(*p);
+            let prio = primary_child_priority(&skinning.joint_ids[p_idx], &skinning.joint_ids[j]);
+            match primary_child[p_idx] {
+                None => primary_child[p_idx] = Some((j, prio)),
+                Some((_, best)) if prio > best => primary_child[p_idx] = Some((j, prio)),
+                _ => {}
+            }
         }
     }
+    let primary_child: Vec<Option<usize>> = primary_child
+        .into_iter()
+        .map(|entry| entry.map(|(j, _)| j))
+        .collect();
 
     // `turn[j]` turns joint j's bone from the body's rest onto the target's
     // direction; `posed[j]` is where joint j rests once turned. The root keeps
@@ -425,6 +489,45 @@ pub fn fit_rest(
 
 /// Moves each vertex and normal by its joints' turns (linear blend skinning
 /// from the body's rest into the fitted rest).
+/// Priority score for selecting a multi-child joint's primary bone-direction
+/// child in [`fit_rest`]. Ensures forearm twist helpers and thumbs never hijack
+/// forearm or palm alignment on the 57-joint MPFB2 first-person skeleton.
+fn primary_child_priority(parent: &str, child: &str) -> u8 {
+    match parent {
+        "lowerarm_l" | "lowerarm_r" | "mixamorig:LeftForeArm" | "mixamorig:RightForeArm" => {
+            if child == "hand_l"
+                || child == "hand_r"
+                || child == "mixamorig:LeftHand"
+                || child == "mixamorig:RightHand"
+            {
+                4
+            } else if child.contains("twist") {
+                0
+            } else {
+                1
+            }
+        }
+        "hand_l" | "hand_r" | "mixamorig:LeftHand" | "mixamorig:RightHand" => {
+            if child.starts_with("middle_01") || child.contains("Middle1") {
+                4
+            } else if child.starts_with("index_01")
+                || child.starts_with("ring_01")
+                || child.contains("Index1")
+                || child.contains("Ring1")
+            {
+                3
+            } else if child.starts_with("pinky_01") || child.contains("Pinky1") {
+                2
+            } else {
+                0
+            }
+        }
+        "spine_04" | "mixamorig:Spine2" if child == "neck_01" || child == "mixamorig:Neck" => 4,
+        "pelvis" | "mixamorig:Hips" if child == "spine_01" || child == "mixamorig:Spine" => 4,
+        _ => 1,
+    }
+}
+
 fn repose(
     positions: &mut [f32],
     normals: &mut [f32],

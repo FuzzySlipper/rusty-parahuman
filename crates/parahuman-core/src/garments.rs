@@ -133,6 +133,39 @@ pub fn fit_garments(
     lod: Lod,
     soft_slots: &[String],
 ) -> FittedGarments {
+    fit_garments_with_skin_cage(
+        pack,
+        catalog,
+        mesh,
+        skin_positions,
+        skinning,
+        recipe,
+        lod,
+        soft_slots,
+        None,
+    )
+}
+
+/// Like [`fit_garments`], additionally transferring garment skinning weights
+/// from `skin_cage_weights` (`(joints_4, weights_4)` indexed by `skin_vert`)
+/// via each template's `src_v`/`src_w` bindings when `Some`. Used for
+/// [`crate::BoneProfile::FirstPerson`] so long sleeves follow `lowerarm_twist_01/02`
+/// and every garment targets the active 57-joint MPFB2 skeleton.
+#[allow(clippy::too_many_arguments)]
+pub(crate) type SkinCageWeights<'a> = (&'a [[u16; 4]], &'a [[f32; 4]]);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_garments_with_skin_cage(
+    pack: &GarmentsPack,
+    catalog: &GarmentsIndex,
+    mesh: &MeshPack,
+    skin_positions: &[f32],
+    skinning: &QuantizedSkinning,
+    recipe: &CharacterRecipe,
+    lod: Lod,
+    soft_slots: &[String],
+    skin_cage_weights: Option<SkinCageWeights<'_>>,
+) -> FittedGarments {
     let mut out = FittedGarments::default();
     if pack.garments.is_empty() || pack.bind_k == 0 {
         return out;
@@ -286,19 +319,30 @@ pub fn fit_garments(
                     .pin_weights
                     .clone()
                     .unwrap_or_else(|| vec![1.0; lod_mesh.verts]);
-                let pin_joints: Vec<u16> = lod_mesh
-                    .pin_joints
-                    .as_ref()
-                    .map(|pj| pj.iter().map(|&j| u16::from(j)).collect())
-                    .unwrap_or_else(|| {
-                        lod_mesh
-                            .joints
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|j| u16::from(j[0]))
-                            .collect()
-                    });
+                let pin_joints: Vec<u16> = if let Some((sc_j, sc_w)) = skin_cage_weights {
+                    let (tj, _) = transfer_skin_cage_weights(
+                        lod_mesh,
+                        pack.bind_k,
+                        sc_j,
+                        sc_w,
+                        skinning.joint_ids.len(),
+                    );
+                    tj.into_iter().map(|j| j[0]).collect()
+                } else {
+                    lod_mesh
+                        .pin_joints
+                        .as_ref()
+                        .map(|pj| pj.iter().map(|&j| u16::from(j)).collect())
+                        .unwrap_or_else(|| {
+                            lod_mesh
+                                .joints
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|j| u16::from(j[0]))
+                                .collect()
+                        })
+                };
                 let mut attachments = Vec::new();
                 for v in 0..lod_mesh.verts {
                     let pw = pin_weights.get(v).copied().unwrap_or(0.0);
@@ -350,27 +394,38 @@ pub fn fit_garments(
                     attachments,
                 });
             } else {
-                let mut joints_4: Vec<[u16; 4]> = lod_mesh
-                    .joints
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|j| {
-                        [
-                            u16::from(j[0]),
-                            u16::from(j[1]),
-                            u16::from(j[2]),
-                            u16::from(j[3]),
-                        ]
-                    })
-                    .collect();
-                let mut weights_4: Vec<[f32; 4]> = lod_mesh
-                    .weights
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|w| [w[0], w[1], w[2], w[3]])
-                    .collect();
+                let (mut joints_4, mut weights_4) = if let Some((sc_j, sc_w)) = skin_cage_weights {
+                    transfer_skin_cage_weights(
+                        lod_mesh,
+                        pack.bind_k,
+                        sc_j,
+                        sc_w,
+                        skinning.joint_ids.len(),
+                    )
+                } else {
+                    let j4: Vec<[u16; 4]> = lod_mesh
+                        .joints
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|j| {
+                            [
+                                u16::from(j[0]),
+                                u16::from(j[1]),
+                                u16::from(j[2]),
+                                u16::from(j[3]),
+                            ]
+                        })
+                        .collect();
+                    let w4: Vec<[f32; 4]> = lod_mesh
+                        .weights
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| [w[0], w[1], w[2], w[3]])
+                        .collect();
+                    (j4, w4)
+                };
                 // Flowing cape/tabard/apron cloaks (`cloak`, `cloak:short`,
                 // `cloak:tabard`, `cloak:apron`) must never skin to arm/shoulder/leg
                 // joints: lifting arms from A-pose to T-pose (or swinging them in walk
@@ -1000,18 +1055,10 @@ fn clear_armor_over_inner_garments(
     if garment_kind != "cuirass" {
         return false;
     }
-    let is_arm_joint = |j: u16| -> bool {
-        joint_ids.get(usize::from(j)).is_some_and(|id| {
-            matches!(
-                id.as_str(),
-                "mixamorig:LeftArm"
-                    | "mixamorig:LeftForeArm"
-                    | "mixamorig:LeftHand"
-                    | "mixamorig:RightArm"
-                    | "mixamorig:RightForeArm"
-                    | "mixamorig:RightHand"
-            )
-        })
+    let is_arm = |j: u16| -> bool {
+        joint_ids
+            .get(usize::from(j))
+            .is_some_and(|id| crate::bone_map::is_arm_joint(id))
     };
     let mut inner_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
     for g in inner_garments {
@@ -1027,7 +1074,7 @@ fn clear_armor_over_inner_garments(
             // Exclude upper-arm / short-sleeve vertices weighted to arm joints
             // so sleeves never flare the cuirass's lateral armpit edges outward.
             let arm_w: f32 = (0..4)
-                .filter(|&k| is_arm_joint(g.joints_4[v][k]))
+                .filter(|&k| is_arm(g.joints_4[v][k]))
                 .map(|k| g.weights_4[v][k])
                 .sum();
             if arm_w >= 0.15 {
@@ -1128,22 +1175,13 @@ fn restrict_to_torso_joints(
     joint_ids: &[String],
 ) {
     let is_torso = |j: u16| -> bool {
-        joint_ids.get(usize::from(j)).is_some_and(|id| {
-            matches!(
-                id.as_str(),
-                "mixamorig:Hips"
-                    | "mixamorig:Spine"
-                    | "mixamorig:Spine1"
-                    | "mixamorig:Spine2"
-                    | "mixamorig:Neck"
-            )
-        })
+        joint_ids
+            .get(usize::from(j))
+            .is_some_and(|id| crate::bone_map::is_torso_joint(id))
     };
-    let fallback = joint_ids
-        .iter()
-        .position(|id| id == "mixamorig:Spine2")
-        .or_else(|| joint_ids.iter().position(|id| id == "mixamorig:Spine1"))
-        .unwrap_or(0) as u16;
+    let fallback = crate::bone_map::find_joint(joint_ids, "mixamorig:Spine2")
+        .or_else(|| crate::bone_map::find_joint(joint_ids, "mixamorig:Spine1"))
+        .unwrap_or(0);
     for (js, ws) in joints_4.iter_mut().zip(weights_4.iter_mut()) {
         let mut sum = 0.0f32;
         for k in 0..4 {
@@ -1182,12 +1220,7 @@ fn stabilize_coat_collar_weights(
     joint_rest_positions: &[[f32; 3]],
     body_h: f32,
 ) {
-    let find = |name: &str| -> Option<u16> {
-        joint_ids
-            .iter()
-            .position(|id| id == name)
-            .map(|idx| idx as u16)
-    };
+    let find = |name: &str| -> Option<u16> { crate::bone_map::find_joint(joint_ids, name) };
     let Some(spine2) = find("mixamorig:Spine2").or_else(|| find("mixamorig:Spine1")) else {
         return;
     };
@@ -1334,12 +1367,7 @@ fn clear_coat_sleeves_over_tops(
         return;
     }
 
-    let find = |name: &str| -> Option<u16> {
-        joint_ids
-            .iter()
-            .position(|id| id == name)
-            .map(|idx| idx as u16)
-    };
+    let find = |name: &str| -> Option<u16> { crate::bone_map::find_joint(joint_ids, name) };
     let hs = (body_h / 1.68).max(0.5);
     let tuck_margin = match lod {
         Lod::Low => 0.014 * hs,
@@ -1485,9 +1513,14 @@ fn clear_coat_sleeves_over_tops(
         ) else {
             continue;
         };
+        let is_left = sleeve_flag == FLAG_SLEEVE_L;
         let side_arm_weight = |js: [u16; 4], ws: [f32; 4]| -> f32 {
             (0..4)
-                .filter(|&k| js[k] == arm_j || js[k] == fore_j || js[k] == hand_j)
+                .filter(|&k| {
+                    joint_ids
+                        .get(usize::from(js[k]))
+                        .is_some_and(|id| crate::bone_map::is_side_arm_joint(id, is_left))
+                })
                 .map(|k| ws[k])
                 .sum()
         };
@@ -1849,17 +1882,9 @@ fn clear_cloak_over_inner_garments(
     lod: Lod,
 ) -> bool {
     let is_arm_joint = |j: u16| -> bool {
-        joint_ids.get(usize::from(j)).is_some_and(|id| {
-            matches!(
-                id.as_str(),
-                "mixamorig:LeftArm"
-                    | "mixamorig:LeftForeArm"
-                    | "mixamorig:LeftHand"
-                    | "mixamorig:RightArm"
-                    | "mixamorig:RightForeArm"
-                    | "mixamorig:RightHand"
-            )
-        })
+        joint_ids
+            .get(usize::from(j))
+            .is_some_and(|id| crate::bone_map::is_arm_joint(id))
     };
 
     let mut inner_pts: Vec<([f32; 3], [f32; 3])> = Vec::new();
@@ -2665,14 +2690,9 @@ fn soften_coat_shoulder_shelf(
     else {
         return false;
     };
-    let find_idx = |name: &str| -> Option<u16> {
-        joint_ids
-            .iter()
-            .position(|id| id == name)
-            .map(|idx| idx as u16)
-    };
+    let find_idx = |name: &str| -> Option<u16> { crate::bone_map::find_joint(joint_ids, name) };
     let find_pos = |name: &str| -> Option<[f32; 3]> {
-        let idx = joint_ids.iter().position(|id| id == name)?;
+        let idx = usize::from(crate::bone_map::find_joint(joint_ids, name)?);
         joint_rest_positions.get(idx).copied()
     };
     let (Some(spine2), Some(neck), Some(l_arm), Some(r_arm)) = (
@@ -2842,7 +2862,18 @@ fn soften_coat_shoulder_shelf(
             crate::morph::REGION_HAND_R,
         ),
     ] {
-        let (Some(arm_j), Some(fore_j), Some(hand_j)) =
+        let is_left = arm_region == crate::morph::REGION_ARM_L;
+        let side_aw = |js: [u16; 4], ws: [f32; 4]| -> f32 {
+            (0..4)
+                .filter(|&k| {
+                    joint_ids
+                        .get(usize::from(js[k]))
+                        .is_some_and(|id| crate::bone_map::is_side_arm_joint(id, is_left))
+                })
+                .map(|k| ws[k])
+                .sum()
+        };
+        let (Some(arm_j), Some(fore_j), Some(_hand_j)) =
             (find_idx(arm_n), find_idx(fore_n), find_idx(hand_n))
         else {
             continue;
@@ -2926,14 +2957,7 @@ fn soften_coat_shoulder_shelf(
                 continue;
             }
             for (v, &p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
-                let aw: f32 = (0..4)
-                    .filter(|&k| {
-                        g.joints_4[v][k] == arm_j
-                            || g.joints_4[v][k] == fore_j
-                            || g.joints_4[v][k] == hand_j
-                    })
-                    .map(|k| g.weights_4[v][k])
-                    .sum();
+                let aw = side_aw(g.joints_4[v], g.weights_4[v]);
                 let is_outer_sh =
                     p[0] * side_sign >= arm_x - 0.03 * hs && p[1] >= arm_y - 0.01 * hs;
                 if aw < 0.20 && !is_outer_sh {
@@ -2981,14 +3005,7 @@ fn soften_coat_shoulder_shelf(
         let mut side_changed = false;
 
         for (v, &p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
-            let aw: f32 = (0..4)
-                .filter(|&k| {
-                    coat.joints_4[v][k] == arm_j
-                        || coat.joints_4[v][k] == fore_j
-                        || coat.joints_4[v][k] == hand_j
-                })
-                .map(|k| coat.weights_4[v][k])
-                .sum();
+            let aw = side_aw(coat.joints_4[v], coat.weights_4[v]);
             let is_deltoid_cap =
                 p[0] * side_sign >= arm_x - 0.055 * hs && p[1] >= arm_y - 0.015 * hs;
             if aw < 0.14 && !is_deltoid_cap {
@@ -3285,14 +3302,9 @@ fn smooth_coat_underarm_folds(
     else {
         return false;
     };
-    let find_idx = |name: &str| -> Option<u16> {
-        joint_ids
-            .iter()
-            .position(|id| id == name)
-            .map(|idx| idx as u16)
-    };
+    let find_idx = |name: &str| -> Option<u16> { crate::bone_map::find_joint(joint_ids, name) };
     let find_pos = |name: &str| -> Option<[f32; 3]> {
-        let idx = joint_ids.iter().position(|id| id == name)?;
+        let idx = usize::from(crate::bone_map::find_joint(joint_ids, name)?);
         joint_rest_positions.get(idx).copied()
     };
     let (Some(spine2), Some(neck)) = (find_pos("mixamorig:Spine2"), find_pos("mixamorig:Neck"))
@@ -3344,7 +3356,18 @@ fn smooth_coat_underarm_folds(
             crate::morph::REGION_HAND_R,
         ),
     ] {
-        let (Some(arm_j), Some(fore_j), Some(hand_j)) =
+        let is_left = arm_region == crate::morph::REGION_ARM_L;
+        let side_aw = |js: [u16; 4], ws: [f32; 4]| -> f32 {
+            (0..4)
+                .filter(|&k| {
+                    joint_ids
+                        .get(usize::from(js[k]))
+                        .is_some_and(|id| crate::bone_map::is_side_arm_joint(id, is_left))
+                })
+                .map(|k| ws[k])
+                .sum()
+        };
+        let (Some(arm_j), Some(fore_j), Some(_hand_j)) =
             (find_idx(arm_n), find_idx(fore_n), find_idx(hand_n))
         else {
             continue;
@@ -3428,14 +3451,7 @@ fn smooth_coat_underarm_folds(
                 continue;
             }
             for (v, &p) in g.positions.as_chunks::<3>().0.iter().enumerate() {
-                let aw: f32 = (0..4)
-                    .filter(|&k| {
-                        g.joints_4[v][k] == arm_j
-                            || g.joints_4[v][k] == fore_j
-                            || g.joints_4[v][k] == hand_j
-                    })
-                    .map(|k| g.weights_4[v][k])
-                    .sum();
+                let aw = side_aw(g.joints_4[v], g.weights_4[v]);
                 if aw < 0.25 {
                     continue;
                 }
@@ -3504,14 +3520,7 @@ fn smooth_coat_underarm_folds(
         let mut mask = vec![0.0f32; nv];
         let mut any_masked = false;
         for (v, &p) in coat.positions.as_chunks::<3>().0.iter().enumerate() {
-            let aw: f32 = (0..4)
-                .filter(|&k| {
-                    coat.joints_4[v][k] == arm_j
-                        || coat.joints_4[v][k] == fore_j
-                        || coat.joints_4[v][k] == hand_j
-                })
-                .map(|k| coat.weights_4[v][k])
-                .sum();
+            let aw = side_aw(coat.joints_4[v], coat.weights_4[v]);
             if aw < 0.30 {
                 continue;
             }
@@ -3639,6 +3648,122 @@ fn smooth_coat_underarm_folds(
         coat.normals = compute_smooth_normals(&coat.positions, &coat.indices);
     }
     any_changed
+}
+
+/// Transfers skinning weights from the body's skin-cage vertices onto a
+/// garment template using its `bind_k` `(src_v, src_w)` bindings, re-quantizing
+/// to top-4 normalized joints on the active [`crate::BoneMap`].
+fn transfer_skin_cage_weights(
+    lod_mesh: &GarmentLodMesh,
+    bind_k: usize,
+    skin_cage_j: &[[u16; 4]],
+    skin_cage_w: &[[f32; 4]],
+    n_joints: usize,
+) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+    let nv = lod_mesh.verts;
+    let mut joints_4 = Vec::with_capacity(nv);
+    let mut weights_4 = Vec::with_capacity(nv);
+    let mut accum = vec![0.0f32; n_joints];
+
+    for v in 0..nv {
+        accum.fill(0.0);
+        let base_k = v * bind_k;
+        for b in 0..bind_k {
+            let sv = usize::from(lod_mesh.src_v[base_k + b]);
+            let bw = lod_mesh.src_w[base_k + b];
+            if bw <= 1e-6 || sv >= skin_cage_j.len() {
+                continue;
+            }
+            let sj = skin_cage_j[sv];
+            let sw = skin_cage_w[sv];
+            for s in 0..4 {
+                let w = bw * sw[s];
+                let ji = usize::from(sj[s]);
+                if w > 1e-6 && ji < n_joints {
+                    accum[ji] += w;
+                }
+            }
+        }
+        let mut top_j = [0u16; 4];
+        let mut top_w = [0.0f32; 4];
+        for (ji, &w) in accum.iter().enumerate() {
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(slot) = top_w.iter().position(|&tw| w > tw) {
+                for shift in (slot + 1..4).rev() {
+                    top_j[shift] = top_j[shift - 1];
+                    top_w[shift] = top_w[shift - 1];
+                }
+                top_j[slot] = ji as u16;
+                top_w[slot] = w;
+            }
+        }
+        let sum: f32 = top_w.iter().sum();
+        if sum > 1e-6 {
+            for w in &mut top_w {
+                *w /= sum;
+            }
+        } else {
+            top_j = [0, 0, 0, 0];
+            top_w = [1.0, 0.0, 0.0, 0.0];
+        }
+        joints_4.push(top_j);
+        weights_4.push(top_w);
+    }
+    (joints_4, weights_4)
+}
+
+/// Culls garment triangles whose vertices encroach within `radius` metres of
+/// `eye` so tall collars (`shirt:folded`), hoods, or high cloak rims never
+/// clip the first-person near plane in headless mode.
+pub(crate) fn cull_garments_near_eye(garments: &mut FittedGarments, eye: [f32; 3], radius: f32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let r2 = radius * radius;
+    let keep_tri = |positions: &[f32], tri: &[u32; 3]| -> bool {
+        let pos_c = positions.as_chunks::<3>().0;
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut cz = 0.0f32;
+        for &vi in tri {
+            let Some(&p) = pos_c.get(vi as usize) else {
+                return false;
+            };
+            let dx = p[0] - eye[0];
+            let dy = p[1] - eye[1];
+            let dz = p[2] - eye[2];
+            if dx * dx + dy * dy + dz * dz < r2 {
+                return false;
+            }
+            cx += p[0];
+            cy += p[1];
+            cz += p[2];
+        }
+        let cdx = cx / 3.0 - eye[0];
+        let cdy = cy / 3.0 - eye[1];
+        let cdz = cz / 3.0 - eye[2];
+        cdx * cdx + cdy * cdy + cdz * cdz >= r2
+    };
+    for g in &mut garments.rigid {
+        let mut kept = Vec::with_capacity(g.indices.len());
+        for tri in g.indices.as_chunks::<3>().0 {
+            if keep_tri(&g.positions, tri) {
+                kept.extend_from_slice(tri);
+            }
+        }
+        g.indices = kept;
+    }
+    for s in &mut garments.soft {
+        let mut kept = Vec::with_capacity(s.indices.len());
+        for tri in s.indices.as_chunks::<3>().0 {
+            if keep_tri(&s.positions, tri) {
+                kept.extend_from_slice(tri);
+            }
+        }
+        s.indices = kept;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

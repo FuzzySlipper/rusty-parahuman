@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "fs")]
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::aspack::{GarmentsPack, LowProxyPack, MeshPack, SkeletonPack, TargetBank};
-use crate::bone_map::{BoneMap, JointRegions, QuantizedSkinning};
+use crate::bone_map::{find_joint, BoneMap, BoneProfile, JointRegions, QuantizedSkinning};
 use crate::catalogs::{FacesIndex, GarmentsIndex, WardrobeIndex};
 use crate::error::{Error, Result};
 use crate::expressions::{build_expression_rig, ExpressionRigData};
@@ -16,15 +17,16 @@ use crate::face_compose::{
     compose_iris_texture, compose_skin_texture, FaceLayerCache, RgbaTexture,
 };
 use crate::garments::{
-    cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, tuck_garment_waist_under_belt,
-    FittedGarments,
+    cut_trousers_under_boots, fit_garments_with_skin_cage, tuck_garment_sleeves,
+    tuck_garment_waist_under_belt, FittedGarments,
 };
 use crate::morph::{
     build_body_mesh, evaluate_morph, measure_natural_waist_y, BodyMeshData, FaceLandmarks,
 };
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
 use crate::wardrobe::{
-    cut_below, fit_wardrobe, is_head_mounted_piece, BodyRest, WardrobePiece, Worn,
+    cut_below, fit_wardrobe, is_head_mounted_piece, is_neck_mounted_piece, BodyRest, WardrobePiece,
+    Worn,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -60,6 +62,42 @@ pub struct BundleManifest {
     pub files: Vec<ManifestFileEntry>,
 }
 
+/// Canonical right-handed orthonormal palm/grip frame for one hand in
+/// character space (`+Y` up, `+Z` forward, `+X` character's left).
+///
+/// Derived from `hand`, `index_01`, `middle_01`, and `pinky_01` matching Motion
+/// Studio's `parahuman-mpfb-123-v1` `handFrame` convention (falling back to the
+/// forearm-to-hand axis on 22-joint rigs without finger bones):
+/// - `forward`: unit vector pointing distally along the fingers (`hand -> middle_01`)
+/// - `up`: unit palm normal pointing inward out of the palm
+/// - `right`: `normalize(cross(up, forward))` completing a right-handed basis
+/// - `origin`: palm grip pocket center (`wrist + palm_offset`)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HandGripFrame {
+    pub origin: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub wrist: [f32; 3],
+    pub palm_offset: [f32; 3],
+}
+
+/// Rest-space calibration anchors for first-person camera tethering and
+/// weapon/prop mounting across any body height or proportion morph.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FirstPersonAnchors {
+    /// Eye midpoint `0.5 * (eye_l.center + eye_r.center)` in character space.
+    pub eye_rest: [f32; 3],
+    /// Left upper-arm joint (`upperarm_l` / `mixamorig:LeftArm`) in character space.
+    pub shoulder_l_rest: [f32; 3],
+    /// Right upper-arm joint (`upperarm_r` / `mixamorig:RightArm`) in character space.
+    pub shoulder_r_rest: [f32; 3],
+    /// Canonical left-hand palm/grip frame.
+    pub palm_l: HandGripFrame,
+    /// Canonical right-hand palm/grip frame.
+    pub palm_r: HandGripFrame,
+}
+
 /// A character assembled from a `parahuman/1` recipe, in MPFB2's rest pose.
 #[derive(Debug, Clone)]
 pub struct AssembledCharacter {
@@ -67,6 +105,8 @@ pub struct AssembledCharacter {
     pub body: BodyMeshData,
     pub skinning: QuantizedSkinning,
     pub landmarks: FaceLandmarks,
+    /// Rest-space eye, shoulder, and palm/grip calibration anchors for FPS use.
+    pub first_person_anchors: FirstPersonAnchors,
     /// The 8 facial blendshapes and the mouth backing, when requested.
     pub expressions: Option<ExpressionRigData>,
     /// The composited skin and face texture, when requested.
@@ -93,6 +133,12 @@ impl AssembledCharacter {
         self.landmarks.eye_anchor_rest()
     }
 
+    /// Rest-space eye, shoulder, and palm/grip calibration anchors for FPS
+    /// camera tethering and weapon/prop mounting.
+    pub fn first_person_anchors(&self) -> FirstPersonAnchors {
+        self.first_person_anchors
+    }
+
     /// Returns a headless (head + neck culled) body triangle index buffer
     /// sharing `self.body`'s vertex and skinning buffers, so an engine can
     /// assemble once with `headless: false` and upload two index buffers for
@@ -113,6 +159,15 @@ pub struct AssembleOptions {
     /// `helmet`, `hat`, and custom slots attached to `Head`), while keeping
     /// the vertex buffer, skeleton, garments, and torso/limb wardrobe intact.
     pub headless: bool,
+    /// Target runtime skeleton profile (`Standard` 24-joint Mixamo default or
+    /// `FirstPerson` 57-joint MPFB2 hero rig with fingers & forearm twist).
+    pub bone_profile: BoneProfile,
+    /// Optional near-camera clearance radius in metres around `eye_anchor_rest`
+    /// applied when `headless: true`: suppresses `neck`-mounted wardrobe pieces
+    /// (scarves/hoods/collars) and culls garment/wardrobe triangles encroaching
+    /// inside this sphere so tall collars or pauldron rims never clip the near
+    /// plane. `None` preserves existing headless behavior.
+    pub eye_clearance_m: Option<f32>,
 }
 
 impl Default for AssembleOptions {
@@ -122,8 +177,19 @@ impl Default for AssembleOptions {
             build_expressions: true,
             compose_skin_size: Some(512),
             headless: false,
+            bone_profile: BoneProfile::Standard,
+            eye_clearance_m: None,
         }
     }
+}
+
+/// Lazily initialized 57-joint MPFB2 first-person bone map, joint regions, and
+/// skin-cage weight tables for [`BoneProfile::FirstPerson`].
+struct FirstPersonRigCache {
+    bone_map: BoneMap,
+    joint_regions: JointRegions,
+    skin_cage_joints: Vec<[u16; 4]>,
+    skin_cage_weights: Vec<[f32; 4]>,
 }
 
 /// A read-only `parahuman-data/1` bundle, shared by every character built
@@ -144,6 +210,9 @@ pub struct ParahumanBundle {
     /// The wardrobe's pieces, in `wardrobe.pieces` order.
     pub wardrobe_pieces: Vec<WardrobePiece>,
     joint_regions: JointRegions,
+    /// Lazily built 57-joint MPFB2 first-person bone map, joint regions, and
+    /// skin-cage weight tables for [`BoneProfile::FirstPerson`].
+    first_person_cache: OnceLock<FirstPersonRigCache>,
     /// Face layer PNGs by their faces-index `file`.
     face_layers: BTreeMap<String, Vec<u8>>,
     /// Garment texture PNGs by their garments-index `file`.
@@ -444,6 +513,7 @@ impl ParahumanBundle {
             wardrobe,
             wardrobe_pieces,
             joint_regions,
+            first_person_cache: OnceLock::new(),
             face_layers,
             garment_textures,
             face_layer_cache: FaceLayerCache::default(),
@@ -523,6 +593,27 @@ impl ParahumanBundle {
         &self.garment_textures
     }
 
+    /// Returns the lazily initialized 57-joint MPFB2 first-person bone map
+    /// (`mpfb-57-fps`) derived from this bundle's `packs/skeleton.aspack`.
+    pub fn first_person_bone_map(&self) -> &BoneMap {
+        &self.first_person_data().bone_map
+    }
+
+    fn first_person_data(&self) -> &FirstPersonRigCache {
+        self.first_person_cache.get_or_init(|| {
+            let bone_map = self.bone_map.first_person();
+            let joint_regions = JointRegions::new(&bone_map, &self.skeleton);
+            let (skin_cage_joints, skin_cage_weights) =
+                bone_map.quantize_skin_cage_weights(&self.skeleton);
+            FirstPersonRigCache {
+                bone_map,
+                joint_regions,
+                skin_cage_joints,
+                skin_cage_weights,
+            }
+        })
+    }
+
     /// Assemble a complete runtime character from a ~1 KB `CharacterRecipe`.
     pub fn assemble(
         &self,
@@ -536,15 +627,27 @@ impl ParahumanBundle {
             recipe,
         );
         let mut body = build_body_mesh(&self.mesh, self.low_proxy.as_ref(), &morph, opts.lod);
-        let joints = self.joint_regions.refit_for_morph(
+        let (active_map, active_regions, skin_cage_weights) = match opts.bone_profile {
+            BoneProfile::Standard => (&self.bone_map, &self.joint_regions, None),
+            BoneProfile::FirstPerson => {
+                let fp = self.first_person_data();
+                (
+                    &fp.bone_map,
+                    &fp.joint_regions,
+                    Some((
+                        fp.skin_cage_joints.as_slice(),
+                        fp.skin_cage_weights.as_slice(),
+                    )),
+                )
+            }
+        };
+        let joints = active_regions.refit_for_morph(
             &morph.skin_positions,
             &self.skeleton.points,
             morph.landmarks.eye_l.center,
             morph.landmarks.eye_r.center,
         );
-        let skinning = self
-            .bone_map
-            .quantize_skin_weights(&self.skeleton, &body.uv_map, joints);
+        let skinning = active_map.quantize_skin_weights(&self.skeleton, &body.uv_map, joints);
 
         let build_expressions = !opts.headless && opts.build_expressions;
         let expressions =
@@ -568,7 +671,7 @@ impl ParahumanBundle {
             }
         };
         let mut garments = match &self.garments_pack {
-            Some(pack) => fit_garments(
+            Some(pack) => fit_garments_with_skin_cage(
                 pack,
                 &self.garments,
                 &self.mesh,
@@ -577,9 +680,11 @@ impl ParahumanBundle {
                 recipe,
                 opts.lod,
                 &recipe.soft_slots,
+                skin_cage_weights,
             ),
             None => FittedGarments::default(),
         };
+        let suppress_neck = opts.headless && opts.eye_clearance_m.is_some_and(|r| r > 0.0);
         let mut warnings = Vec::new();
         let equipped: Vec<usize> = recipe
             .wardrobe
@@ -597,7 +702,16 @@ impl ParahumanBundle {
                 }
                 found
             })
-            .filter(|&idx| !opts.headless || !is_head_mounted_piece(&self.wardrobe_pieces[idx]))
+            .filter(|&idx| {
+                let piece = &self.wardrobe_pieces[idx];
+                if opts.headless && is_head_mounted_piece(piece) {
+                    return false;
+                }
+                if suppress_neck && is_neck_mounted_piece(piece) {
+                    return false;
+                }
+                true
+            })
             .collect();
         let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
         let waist_center_y = measure_natural_waist_y(
@@ -606,7 +720,7 @@ impl ParahumanBundle {
             &self.mesh.landmarks,
             height,
         );
-        let wardrobe = fit_wardrobe(
+        let mut wardrobe = fit_wardrobe(
             &BodyRest {
                 skin: &morph.skin_positions,
                 joint_ids: &skinning.joint_ids,
@@ -657,12 +771,22 @@ impl ParahumanBundle {
             &self.wardrobe_pieces,
             opts.lod,
         );
+        if opts.headless {
+            if let Some(clear_r) = opts.eye_clearance_m.filter(|&r| r > 0.0) {
+                let eye = morph.landmarks.eye_anchor_rest();
+                crate::garments::cull_garments_near_eye(&mut garments, eye, clear_r);
+                crate::wardrobe::cull_worn_near_eye(&mut wardrobe, eye, clear_r);
+            }
+        }
+        let first_person_anchors =
+            compute_first_person_anchors(&skinning, morph.landmarks.eye_anchor_rest(), height);
 
         Ok(AssembledCharacter {
             recipe_hash: recipe.cache_key(),
             body,
             skinning,
             landmarks: morph.landmarks,
+            first_person_anchors,
             expressions,
             skin_texture,
             eyes,
@@ -671,6 +795,117 @@ impl ParahumanBundle {
             wardrobe,
             warnings,
         })
+    }
+}
+
+fn compute_first_person_anchors(
+    skinning: &QuantizedSkinning,
+    eye_rest: [f32; 3],
+    height_m: f32,
+) -> FirstPersonAnchors {
+    let hs = (height_m / 1.68).max(0.5);
+    let jpos = |name: &str| -> Option<[f32; 3]> {
+        let idx = usize::from(find_joint(&skinning.joint_ids, name)?);
+        skinning.joint_rest_positions.get(idx).copied()
+    };
+    let shoulder_l_rest = jpos("upperarm_l").unwrap_or([0.17 * hs, eye_rest[1] - 0.22 * hs, 0.0]);
+    let shoulder_r_rest = jpos("upperarm_r").unwrap_or([-0.17 * hs, eye_rest[1] - 0.22 * hs, 0.0]);
+
+    let sub3 = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let add3 = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let scale3 = |a: [f32; 3], s: f32| [a[0] * s, a[1] * s, a[2] * s];
+    let cross3 = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm3 = |v: [f32; 3], fallback: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-6 {
+            [v[0] / l, v[1] / l, v[2] / l]
+        } else {
+            fallback
+        }
+    };
+
+    let build_palm = |is_left: bool| -> HandGripFrame {
+        let (hand_n, fore_n, idx_n, mid_n, pnk_n) = if is_left {
+            (
+                "hand_l",
+                "lowerarm_l",
+                "index_01_l",
+                "middle_01_l",
+                "pinky_01_l",
+            )
+        } else {
+            (
+                "hand_r",
+                "lowerarm_r",
+                "index_01_r",
+                "middle_01_r",
+                "pinky_01_r",
+            )
+        };
+        let wrist = jpos(hand_n).unwrap_or(if is_left {
+            shoulder_l_rest
+        } else {
+            shoulder_r_rest
+        });
+        let palm_inward_fallback = if is_left {
+            [-1.0, 0.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        if let (Some(idx), Some(mid), Some(pnk)) = (jpos(idx_n), jpos(mid_n), jpos(pnk_n)) {
+            let hand_vec = sub3(mid, wrist);
+            let forward = norm3(hand_vec, [0.0, -1.0, 0.0]);
+            let knuckle = sub3(idx, pnk);
+            // Left: cross(forward, index - pinky) points inward out of the palm;
+            // Right: cross(index - pinky, forward) points inward out of the palm.
+            let raw_up = if is_left {
+                cross3(forward, knuckle)
+            } else {
+                cross3(knuckle, forward)
+            };
+            let up = norm3(raw_up, palm_inward_fallback);
+            let right = norm3(cross3(up, forward), [0.0, 0.0, 1.0]);
+            let up = norm3(cross3(forward, right), up);
+            let palm_offset = add3(scale3(hand_vec, 0.55), scale3(up, 0.014 * hs));
+            let origin = add3(wrist, palm_offset);
+            HandGripFrame {
+                origin,
+                right,
+                up,
+                forward,
+                wrist,
+                palm_offset,
+            }
+        } else {
+            let fore = jpos(fore_n).unwrap_or(add3(wrist, [0.0, 0.25 * hs, 0.0]));
+            let forward = norm3(sub3(wrist, fore), [0.0, -1.0, 0.0]);
+            let right = norm3(cross3(palm_inward_fallback, forward), [0.0, 0.0, 1.0]);
+            let up = norm3(cross3(forward, right), palm_inward_fallback);
+            let palm_offset = add3(scale3(forward, 0.055 * hs), scale3(up, 0.014 * hs));
+            let origin = add3(wrist, palm_offset);
+            HandGripFrame {
+                origin,
+                right,
+                up,
+                forward,
+                wrist,
+                palm_offset,
+            }
+        }
+    };
+
+    FirstPersonAnchors {
+        eye_rest,
+        shoulder_l_rest,
+        shoulder_r_rest,
+        palm_l: build_palm(true),
+        palm_r: build_palm(false),
     }
 }
 

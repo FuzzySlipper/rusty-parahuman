@@ -8,9 +8,9 @@ use std::time::Instant;
 use parahuman_core::face_compose::encode_png_rgba;
 use parahuman_core::synthetic::t_pose;
 use parahuman_core::{
-    build_character_glb, fit_rest, generate_npc, AssembleOptions, BodySurface, CharacterGlbOptions,
-    CharacterRecipe, Gender, Lod, NpcArchetype, ParahumanBundle, PortraitAnimController,
-    PortraitMood,
+    build_character_glb, fit_rest, generate_npc, AssembleOptions, BodySurface, BoneProfile,
+    CharacterGlbOptions, CharacterRecipe, Gender, Lod, NpcArchetype, ParahumanBundle,
+    PortraitAnimController, PortraitMood, TargetJoint,
 };
 use serde_json::json;
 
@@ -19,12 +19,23 @@ fn usage() {
         "parahuman — rusty-parahuman runtime verification & NPC benchmark CLI\n\n\
          Commands:\n  \
            parahuman verify <bundle-dir>                                         Verify manifest SHA-256s and load all packs\n  \
-           parahuman inspect <bundle-dir> [recipe.json] [--headless] [--json]    Assemble a character and print mesh/skinning stats\n  \
-           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--expressions] [--clip-pack <glb>] [--overlay <dir>]\n  \
+           parahuman inspect <bundle-dir> [recipe.json] [--headless] [--profile standard|first-person] [--eye-clearance <m>] [--json]\n  \
+           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--profile standard|first-person] [--eye-clearance <m>] [--expressions] [--clip-pack <glb>] [--overlay <dir>]\n  \
            parahuman gen-npc <bundle-dir> <seed> [role]                          Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
            parahuman bench <bundle-dir> [count]                                  Benchmark Low & Medium runtime character assembly\n  \
            parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2] [--clip-pack <glb>] [--headless]"
     );
+}
+
+fn parse_bone_profile(s: &str) -> BoneProfile {
+    match s.to_lowercase().as_str() {
+        "standard" | "mixamo" | "mixamo-22" => BoneProfile::Standard,
+        "first-person" | "first_person" | "fps" | "mpfb-57-fps" => BoneProfile::FirstPerson,
+        other => {
+            eprintln!("unknown --profile `{other}` (expected `standard` or `first-person`)");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn parse_archetype(s: &str) -> NpcArchetype {
@@ -90,17 +101,40 @@ fn main() {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
             let mut recipe_path: Option<PathBuf> = None;
             let mut headless = false;
+            let mut bone_profile = BoneProfile::Standard;
+            let mut eye_clearance_m: Option<f32> = None;
             let mut as_json = false;
-            for arg in args.iter().skip(2) {
-                match arg.as_str() {
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--headless" => headless = true,
                     "--json" => as_json = true,
+                    "--profile" => {
+                        i += 1;
+                        let val = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--profile takes standard|first-person");
+                            std::process::exit(2);
+                        });
+                        bone_profile = parse_bone_profile(val);
+                    }
+                    "--eye-clearance" => {
+                        i += 1;
+                        let val = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--eye-clearance takes metres (e.g. 0.18)");
+                            std::process::exit(2);
+                        });
+                        eye_clearance_m = Some(val.parse::<f32>().unwrap_or_else(|e| {
+                            eprintln!("invalid --eye-clearance `{val}`: {e}");
+                            std::process::exit(2);
+                        }));
+                    }
                     other if other.starts_with("--") => {
                         eprintln!("unknown inspect flag: {other}");
                         std::process::exit(2);
                     }
                     path => recipe_path = Some(PathBuf::from(path)),
                 }
+                i += 1;
             }
             let bundle = ParahumanBundle::open_dir(&dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
@@ -127,6 +161,8 @@ fn main() {
                     &recipe,
                     AssembleOptions {
                         headless,
+                        bone_profile,
+                        eye_clearance_m,
                         ..AssembleOptions::default()
                     },
                 )
@@ -143,11 +179,14 @@ fn main() {
                     "recipeHash": format!("{:016x}", assembled.recipe_hash),
                     "assembleMs": ms,
                     "lod": format!("{:?}", assembled.body.lod),
+                    "boneProfile": bone_profile,
                     "headless": headless,
+                    "eyeClearanceM": eye_clearance_m,
                     "verts": assembled.body.positions.len() / 3,
                     "tris": assembled.body.indices.len() / 3,
                     "heightM": height_m,
                     "eyeAnchorRest": eye_anchor,
+                    "firstPersonAnchors": assembled.first_person_anchors(),
                     "joints": assembled.skinning.joint_ids.len(),
                     "morphTargets": assembled.expressions.as_ref().map(|e| e.targets.len()).unwrap_or(0),
                     "eyeballScleraVerts": assembled.eyes.sclera.vertex_count(),
@@ -166,7 +205,7 @@ fn main() {
 
                 println!(
                     "Assembled character (hash {:016x}) in {:.2} ms:\n  \
-                     LOD: {:?} | headless: {} | verts: {} | tris: {} | height: {:.3} m\n  \
+                     LOD: {:?} | profile: {:?} | headless: {} | verts: {} | tris: {} | height: {:.3} m\n  \
                      eye_anchor_rest: [{:.4}, {:.4}, {:.4}]\n  \
                      skinning: {} joints (4 weights/vert) | morph targets: {}\n  \
                      eyeballs: {} sclera / {} iris verts | iris tex: {}\n  \
@@ -175,6 +214,7 @@ fn main() {
                     assembled.recipe_hash,
                     ms,
                     assembled.body.lod,
+                    bone_profile,
                     headless,
                     assembled.body.positions.len() / 3,
                     assembled.body.indices.len() / 3,
@@ -224,6 +264,8 @@ fn main() {
             }));
             let mut lod = Lod::Medium;
             let mut headless = false;
+            let mut bone_profile = BoneProfile::Standard;
+            let mut eye_clearance_m: Option<f32> = None;
             let mut build_expressions = false;
             let mut clip_pack: Option<PathBuf> = None;
             let mut overlays: Vec<PathBuf> = Vec::new();
@@ -232,6 +274,25 @@ fn main() {
                 match args[i].as_str() {
                     "--headless" => headless = true,
                     "--expressions" => build_expressions = true,
+                    "--profile" => {
+                        i += 1;
+                        let val = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--profile takes standard|first-person");
+                            std::process::exit(2);
+                        });
+                        bone_profile = parse_bone_profile(val);
+                    }
+                    "--eye-clearance" => {
+                        i += 1;
+                        let val = args.get(i).unwrap_or_else(|| {
+                            eprintln!("--eye-clearance takes metres (e.g. 0.18)");
+                            std::process::exit(2);
+                        });
+                        eye_clearance_m = Some(val.parse::<f32>().unwrap_or_else(|e| {
+                            eprintln!("invalid --eye-clearance `{val}`: {e}");
+                            std::process::exit(2);
+                        }));
+                    }
                     "--lod" => {
                         i += 1;
                         let val = args.get(i).unwrap_or_else(|| {
@@ -279,10 +340,6 @@ fn main() {
                 eprintln!("recipe error: {e}");
                 std::process::exit(1);
             });
-            let target = match &clip_pack {
-                Some(cp) => visual_cast::target_joints_from_clip_glb(cp),
-                None => t_pose(),
-            };
             let mut ch = bundle
                 .assemble(
                     &recipe,
@@ -291,12 +348,29 @@ fn main() {
                         build_expressions,
                         compose_skin_size: Some(512),
                         headless,
+                        bone_profile,
+                        eye_clearance_m,
                     },
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("assemble error: {e}");
                     std::process::exit(1);
                 });
+            let target = match &clip_pack {
+                Some(cp) => visual_cast::target_joints_from_clip_glb(cp),
+                None if bone_profile == BoneProfile::FirstPerson => ch
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .zip(&ch.skinning.joint_rest_positions)
+                    .map(|(name, &translation)| TargetJoint {
+                        name: name.clone(),
+                        translation,
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                    })
+                    .collect(),
+                None => t_pose(),
+            };
             let rig = fit_rest(&mut ch.body, &ch.skinning, &target).unwrap_or_else(|e| {
                 eprintln!("fit_rest error: {e}");
                 std::process::exit(1);
@@ -304,6 +378,7 @@ fn main() {
             rig.repose_worn(&mut ch.wardrobe);
             rig.repose_garments(&mut ch.garments);
             rig.repose_eyeballs(&mut ch.eyes);
+            let anchors = rig.repose_first_person_anchors(&ch.first_person_anchors());
             let face = ch.expressions.take().map(|expr| {
                 rig.fit_face(expr, &ch.skinning).unwrap_or_else(|e| {
                     eprintln!("fit_face error: {e}");
@@ -358,8 +433,12 @@ fn main() {
                 "out": out_path.display().to_string(),
                 "bytes": built.bytes.len(),
                 "lod": format!("{:?}", lod),
+                "boneProfile": bone_profile,
                 "headless": headless,
-                "eyeAnchorRest": ch.eye_anchor_rest(),
+                "eyeClearanceM": eye_clearance_m,
+                "joints": rig.joint_ids.len(),
+                "eyeAnchorRest": anchors.eye_rest,
+                "firstPersonAnchors": anchors,
                 "verts": ch.body.positions.len() / 3,
                 "tris": ch.body.indices.len() / 3,
                 "boundsMin": built.bounds_min,
@@ -413,7 +492,7 @@ fn main() {
                             lod: Lod::Low,
                             build_expressions: false,
                             compose_skin_size: None,
-                            headless: false,
+                            ..AssembleOptions::default()
                         },
                     )
                     .unwrap();
@@ -438,7 +517,7 @@ fn main() {
                             lod: Lod::Medium,
                             build_expressions: true,
                             compose_skin_size: None,
-                            headless: false,
+                            ..AssembleOptions::default()
                         },
                     )
                     .unwrap();
@@ -474,7 +553,7 @@ fn main() {
                             lod: Lod::Medium,
                             build_expressions: true,
                             compose_skin_size: Some(512),
-                            headless: false,
+                            ..AssembleOptions::default()
                         },
                     )
                     .unwrap();

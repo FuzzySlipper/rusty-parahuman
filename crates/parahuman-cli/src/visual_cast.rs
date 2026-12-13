@@ -661,6 +661,7 @@ pub fn run(
                     build_expressions: false,
                     compose_skin_size: Some(512),
                     headless,
+                    ..AssembleOptions::default()
                 },
             )
             .unwrap_or_else(|e| {

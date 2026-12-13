@@ -163,11 +163,7 @@ pub fn build_eyeballs(
 }
 
 fn joint_index(skinning: &QuantizedSkinning, name: &str) -> Option<u16> {
-    skinning
-        .joint_ids
-        .iter()
-        .position(|id| id == name)
-        .and_then(|i| u16::try_from(i).ok())
+    crate::bone_map::find_joint(&skinning.joint_ids, name)
 }
 
 fn append_eye(

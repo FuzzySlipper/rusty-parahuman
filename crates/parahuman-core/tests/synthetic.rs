@@ -24,6 +24,7 @@ fn options() -> AssembleOptions {
         build_expressions: false,
         compose_skin_size: None,
         headless: false,
+        ..AssembleOptions::default()
     }
 }
 
@@ -268,6 +269,7 @@ fn beard_fits_head_carries_tint_and_transfers_jaw_morph_deltas() {
                 build_expressions: true,
                 compose_skin_size: None,
                 headless: false,
+                ..AssembleOptions::default()
             },
         )
         .unwrap();
@@ -701,6 +703,7 @@ fn eyeballs_skin_to_optional_eye_joints_and_fit_22_joint_t_pose() {
                 build_expressions: false,
                 compose_skin_size: Some(64),
                 headless: false,
+                ..AssembleOptions::default()
             },
         )
         .unwrap();
@@ -865,6 +868,7 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
                 build_expressions: false,
                 compose_skin_size: None,
                 headless: false,
+                ..AssembleOptions::default()
             },
         )
         .unwrap();
@@ -920,6 +924,7 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
                 build_expressions: false,
                 compose_skin_size: None,
                 headless: false,
+                ..AssembleOptions::default()
             },
         )
         .unwrap();
@@ -3031,6 +3036,7 @@ fn headless_fps_mode_culls_head_and_neck_hides_head_slots_and_exports_valid_glb(
                     build_expressions: true,
                     compose_skin_size: Some(64),
                     headless: false,
+                    ..AssembleOptions::default()
                 },
             )
             .unwrap();
@@ -3042,6 +3048,7 @@ fn headless_fps_mode_culls_head_and_neck_hides_head_slots_and_exports_valid_glb(
                     build_expressions: true,
                     compose_skin_size: Some(64),
                     headless: true,
+                    ..AssembleOptions::default()
                 },
             )
             .unwrap();
@@ -4812,4 +4819,536 @@ fn coat_shoulder_shelf_settles_while_preserving_inner_clearance() {
             "{lod:?} repose_garments must recompute outward coat normals matching face winding (dot={dot:.4})"
         );
     }
+}
+
+#[test]
+fn first_person_profile_builds_57_joint_mpfb_rig_transfers_garment_twist_weights_and_fits_rest() {
+    use parahuman_core::catalogs::WardrobeIndexEntry;
+    use parahuman_core::wardrobe::{PieceMaterial, WardrobePiece};
+    use parahuman_core::{BoneProfile, HandGripFrame, TargetJoint};
+
+    let mut bundle = load();
+
+    // Add a synthetic bracer piece with an exaggerated proximal elbow flare so we
+    // verify both forearm-twist weight blending and proximal cuff snugging.
+    let mut b_pos: Vec<[f32; 3]> = Vec::new();
+    let mut b_uv: Vec<[f32; 2]> = Vec::new();
+    let mut b_idx: Vec<u32> = Vec::new();
+    let segs = 12usize;
+    let rings: [(f32, f32); 5] = [
+        (-0.50, 0.25), // distal wrist cuff
+        (-0.20, 0.27),
+        (0.05, 0.30),
+        (0.30, 0.42), // flared proximal cuff
+        (0.50, 0.55), // exaggerated elbow flare
+    ];
+    for (r_i, &(y, rad)) in rings.iter().enumerate() {
+        for s in 0..segs {
+            let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+            let (sa, ca) = a.sin_cos();
+            b_pos.push([rad * ca, y, rad * sa]);
+            b_uv.push([s as f32 / segs as f32, r_i as f32 / 4.0]);
+        }
+    }
+    for r_i in 0..(rings.len() - 1) {
+        for s in 0..segs {
+            let n = (s + 1) % segs;
+            let a = (r_i * segs + s) as u32;
+            let b = (r_i * segs + n) as u32;
+            let c = ((r_i + 1) * segs + s) as u32;
+            let d = ((r_i + 1) * segs + n) as u32;
+            b_idx.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    }
+    bundle.wardrobe.pieces.push(WardrobeIndexEntry {
+        id: "synth-bracers".to_owned(),
+        slot: "bracers".to_owned(),
+        label: "Synthetic Bracers".to_owned(),
+        file: "bracers/synth-bracers.glb".to_owned(),
+        meta: None,
+        mirror: true,
+        tags: Vec::new(),
+        tris: b_idx.len() / 3,
+        fit: None,
+        attach: None,
+        tintable: false,
+        default_tint: None,
+    });
+    bundle.wardrobe_pieces.push(WardrobePiece {
+        id: "synth-bracers".to_owned(),
+        slot: "bracers".to_owned(),
+        mirror: true,
+        fit: Default::default(),
+        attach: None,
+        tintable: false,
+        default_tint: None,
+        positions: b_pos,
+        uvs: b_uv,
+        indices: b_idx,
+        material: PieceMaterial {
+            base_color: [0.6, 0.5, 0.4, 1.0],
+            metallic: 0.4,
+            roughness: 0.5,
+            double_sided: true,
+            texture: None,
+        },
+    });
+
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("outfit.top".to_owned(), "tunic".into());
+    recipe
+        .garment_textures
+        .insert("top".to_owned(), "synth-tunic".to_owned());
+    recipe
+        .wardrobe
+        .insert("bracers".to_owned(), "synth-bracers".to_owned());
+
+    let mut ch = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+                headless: true,
+                bone_profile: BoneProfile::FirstPerson,
+                eye_clearance_m: None,
+            },
+        )
+        .unwrap();
+
+    // 1. 57-joint canonical MPFB2 FPS skeleton, parent-before-child ordering.
+    assert_eq!(ch.skinning.joint_ids.len(), 57);
+    assert_eq!(ch.skinning.joint_ids[0], "pelvis");
+    for (j, parent) in ch.skinning.joint_parents.iter().enumerate() {
+        if let Some(p) = *parent {
+            assert!(
+                usize::from(p) < j,
+                "parent {} ({}) must precede child {} ({})",
+                p,
+                ch.skinning.joint_ids[usize::from(p)],
+                j,
+                ch.skinning.joint_ids[j]
+            );
+        } else {
+            assert_eq!(j, 0);
+        }
+    }
+    let jidx = |name: &str| -> u16 {
+        ch.skinning
+            .joint_ids
+            .iter()
+            .position(|id| id == name)
+            .unwrap_or_else(|| panic!("missing joint {name}")) as u16
+    };
+    let lower_l = jidx("lowerarm_l");
+    let twist1_l = jidx("lowerarm_twist_01_l");
+    let twist2_l = jidx("lowerarm_twist_02_l");
+    let hand_l = jidx("hand_l");
+    let mid1_l = jidx("middle_01_l");
+    let thumb1_r = jidx("thumb_01_r");
+    assert_eq!(
+        ch.skinning.joint_parents[usize::from(twist1_l)],
+        Some(lower_l)
+    );
+    assert_eq!(
+        ch.skinning.joint_parents[usize::from(twist2_l)],
+        Some(lower_l)
+    );
+    assert_eq!(
+        ch.skinning.joint_parents[usize::from(hand_l)],
+        Some(lower_l)
+    );
+    assert_eq!(ch.skinning.joint_parents[usize::from(mid1_l)], Some(hand_l));
+
+    // 2. Body skin carries non-zero weights on twist & finger joints.
+    let body_weight_on = |target_j: u16| -> f32 {
+        ch.skinning
+            .joints_4
+            .iter()
+            .zip(&ch.skinning.weights_4)
+            .map(|(js, ws)| {
+                (0..4)
+                    .filter(|&k| js[k] == target_j)
+                    .map(|k| ws[k])
+                    .sum::<f32>()
+            })
+            .fold(0.0f32, f32::max)
+    };
+    assert!(body_weight_on(twist1_l) > 0.5, "body twist_01_l weight");
+    assert!(body_weight_on(twist2_l) > 0.5, "body twist_02_l weight");
+    assert!(body_weight_on(mid1_l) > 0.5, "body middle_01_l weight");
+    assert!(body_weight_on(thumb1_r) > 0.5, "body thumb_01_r weight");
+
+    // 3. Garment (`tunic`) sleeve vertex transferred its skin-cage weight onto `lowerarm_twist_02_l`.
+    let tunic = ch
+        .garments
+        .rigid
+        .iter()
+        .find(|g| g.garment == "tunic")
+        .expect("tunic");
+    let sleeve_twist2_w: f32 = (0..4)
+        .filter(|&k| tunic.joints_4[1][k] == twist2_l)
+        .map(|k| tunic.weights_4[1][k])
+        .sum();
+    assert!(
+        sleeve_twist2_w > 0.9,
+        "tunic sleeve vertex must inherit lowerarm_twist_02_l weight (got {sleeve_twist2_w:.3})"
+    );
+
+    // 4. Bracer piece blends across lowerarm + lowerarm_twist_01/02 on both sides.
+    let bracer_parts: Vec<_> = ch
+        .wardrobe
+        .parts
+        .iter()
+        .filter(|p| bundle.wardrobe_pieces[p.piece].slot == "bracers")
+        .collect();
+    assert_eq!(bracer_parts.len(), 2, "mirrored left + right bracers");
+    let mut saw_lower = false;
+    let mut saw_t1 = false;
+    let mut saw_t2 = false;
+    for part in &bracer_parts {
+        for (js, ws) in part.joints_4.iter().zip(&part.weights_4) {
+            for k in 0..4 {
+                if ws[k] > 0.05 {
+                    if js[k] == lower_l {
+                        saw_lower = true;
+                    } else if js[k] == twist1_l {
+                        saw_t1 = true;
+                    } else if js[k] == twist2_l {
+                        saw_t2 = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        saw_lower && saw_t1 && saw_t2,
+        "bracer must blend across lowerarm ({saw_lower}), twist_01 ({saw_t1}), twist_02 ({saw_t2})"
+    );
+
+    // 5. FirstPersonAnchors: orthonormal right-handed palm frames.
+    let check_frame = |name: &str, f: &HandGripFrame| {
+        let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        assert!((len(f.right) - 1.0).abs() < 1e-4, "{name} right unit");
+        assert!((len(f.up) - 1.0).abs() < 1e-4, "{name} up unit");
+        assert!((len(f.forward) - 1.0).abs() < 1e-4, "{name} forward unit");
+        assert!(dot(f.right, f.up).abs() < 1e-4, "{name} right⊥up");
+        assert!(dot(f.right, f.forward).abs() < 1e-4, "{name} right⊥forward");
+        assert!(dot(f.up, f.forward).abs() < 1e-4, "{name} up⊥forward");
+        let det = dot(cross(f.right, f.up), f.forward);
+        assert!(
+            (det - 1.0).abs() < 1e-4,
+            "{name} must be right-handed (det={det:.5})"
+        );
+    };
+    let anchors = ch.first_person_anchors();
+    check_frame("rest palm_l", &anchors.palm_l);
+    check_frame("rest palm_r", &anchors.palm_r);
+    let upper_l_pos = ch.skinning.joint_rest_positions[usize::from(jidx("upperarm_l"))];
+    assert_eq!(anchors.shoulder_l_rest, upper_l_pos);
+
+    // 6. `fit_rest` on a T-posed, 1.1x-scaled 57-joint target rig aligns
+    //    `lowerarm -> hand` (not twist) and `hand -> middle_01` (not thumb),
+    //    reposes FirstPersonAnchors, and writes a valid 57-joint GLB.
+    let arm_l_p = ch.skinning.joint_rest_positions[usize::from(jidx("upperarm_l"))];
+    let arm_r_p = ch.skinning.joint_rest_positions[usize::from(jidx("upperarm_r"))];
+    let target: Vec<TargetJoint> = ch
+        .skinning
+        .joint_ids
+        .iter()
+        .zip(&ch.skinning.joint_rest_positions)
+        .map(|(name, &p)| {
+            let mut t = [p[0] * 1.1, p[1] * 1.1, p[2] * 1.1];
+            // Raise left/right arms from A-pose to T-pose along ±X.
+            if name.ends_with("_l")
+                && (name.starts_with("lowerarm")
+                    || name.starts_with("hand_")
+                    || name.starts_with("middle_")
+                    || name.starts_with("index_")
+                    || name.starts_with("ring_")
+                    || name.starts_with("pinky_")
+                    || name.starts_with("thumb_"))
+            {
+                let dx = ((p[0] - arm_l_p[0]).hypot(p[1] - arm_l_p[1])) * 1.1;
+                t = [arm_l_p[0] * 1.1 + dx, arm_l_p[1] * 1.1, p[2] * 1.1];
+            } else if name.ends_with("_r")
+                && (name.starts_with("lowerarm")
+                    || name.starts_with("hand_")
+                    || name.starts_with("middle_")
+                    || name.starts_with("index_")
+                    || name.starts_with("ring_")
+                    || name.starts_with("pinky_")
+                    || name.starts_with("thumb_"))
+            {
+                let dx = ((p[0] - arm_r_p[0]).hypot(p[1] - arm_r_p[1])) * 1.1;
+                t = [arm_r_p[0] * 1.1 - dx, arm_r_p[1] * 1.1, p[2] * 1.1];
+            }
+            TargetJoint {
+                name: name.clone(),
+                translation: t,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }
+        })
+        .collect();
+    let rig = fit_rest(&mut ch.body, &ch.skinning, &target).expect("57-joint fit_rest");
+    rig.repose_worn(&mut ch.wardrobe);
+    rig.repose_garments(&mut ch.garments);
+    let reposed_anchors = rig.repose_first_person_anchors(&anchors);
+    check_frame("reposed palm_l", &reposed_anchors.palm_l);
+    check_frame("reposed palm_r", &reposed_anchors.palm_r);
+    let hl_w = rig.world_translations[usize::from(hand_l)];
+    let ll_w = rig.world_translations[usize::from(lower_l)];
+    let ml_w = rig.world_translations[usize::from(mid1_l)];
+    // Forearm -> hand aligns along +X (not diverted by twist bones).
+    assert!(
+        hl_w[0] > ll_w[0] && (hl_w[1] - ll_w[1]).abs() < 1e-3,
+        "lowerarm_l->hand_l must align along +X: {ll_w:?} -> {hl_w:?}"
+    );
+    // Hand -> middle_01 aligns along +X (not diverted by thumb_01).
+    assert!(
+        ml_w[0] > hl_w[0] && (ml_w[1] - hl_w[1]).abs() < 1e-3,
+        "hand_l->middle_01_l must align along +X: {hl_w:?} -> {ml_w:?}"
+    );
+    for (&w, &expected) in reposed_anchors.palm_l.wrist.iter().zip(&hl_w) {
+        assert!(
+            (w - expected).abs() < 1e-4,
+            "reposed palm_l wrist must match fitted hand_l translation"
+        );
+    }
+
+    let built = parahuman_core::build_character_glb(parahuman_core::CharacterGlbOptions {
+        body: &ch.body,
+        skinning: &ch.skinning,
+        rig: &rig,
+        surface: BodySurface::Color([0.8, 0.7, 0.6, 1.0]),
+        worn: &ch.wardrobe,
+        pieces: &bundle.wardrobe_pieces,
+        piece_textures: false,
+        face: None,
+        eyes: Some(&ch.eyes),
+        iris_png: None,
+        iris_nearest: false,
+        garments: Some(&ch.garments),
+        garment_textures: None,
+    });
+    assert_eq!(built.joint_ids.len(), 57);
+    let jlen = u32::from_le_bytes(built.bytes[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&built.bytes[20..20 + jlen]).unwrap();
+    assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 57);
+    for mesh in doc["meshes"].as_array().unwrap() {
+        for prim in mesh["primitives"].as_array().unwrap() {
+            assert!(
+                prim["attributes"].get("JOINTS_1").is_none(),
+                "FPS GLB must use only JOINTS_0/WEIGHTS_0"
+            );
+        }
+    }
+}
+
+#[test]
+fn headless_eye_clearance_suppresses_neck_pieces_and_culls_near_eye_garment_triangles() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack};
+    use parahuman_core::catalogs::WardrobeIndexEntry;
+    use parahuman_core::garments::FLAG_OUTER_SHELL;
+    use parahuman_core::wardrobe::{PieceMaterial, WardrobePiece};
+    use parahuman_core::BoneProfile;
+
+    let mut bundle = load();
+
+    // Add a neck-slot scarf/choker piece.
+    bundle.wardrobe.pieces.push(WardrobeIndexEntry {
+        id: "synth-scarf".to_owned(),
+        slot: "neck".to_owned(),
+        label: "Synthetic Scarf".to_owned(),
+        file: "neck/synth-scarf.glb".to_owned(),
+        meta: None,
+        mirror: false,
+        tags: Vec::new(),
+        tris: 1,
+        fit: None,
+        attach: None,
+        tintable: false,
+        default_tint: None,
+    });
+    bundle.wardrobe_pieces.push(WardrobePiece {
+        id: "synth-scarf".to_owned(),
+        slot: "neck".to_owned(),
+        mirror: false,
+        fit: Default::default(),
+        attach: None,
+        tintable: false,
+        default_tint: None,
+        positions: vec![
+            [-0.06, -0.04, -0.06],
+            [0.06, -0.04, -0.06],
+            [0.0, 0.04, 0.06],
+        ],
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+        indices: vec![0, 1, 2],
+        material: PieceMaterial {
+            base_color: [0.7, 0.2, 0.2, 1.0],
+            metallic: 0.0,
+            roughness: 0.9,
+            double_sided: true,
+            texture: None,
+        },
+    });
+
+    // Replace garments_pack with a coat that has 1 high-collar triangle near the
+    // eye (bound to head vertex 5) and 1 lower torso triangle far from the eye (bound to hips 0).
+    let make_lod = || GarmentLodMesh {
+        verts: 6,
+        triangles: 2,
+        outer_verts: 6,
+        uv: vec![0.0; 12],
+        uv_v1: None,
+        tri: vec![0, 1, 2, 3, 4, 5],
+        src_v: vec![5, 5, 5, 0, 0, 0],
+        src_w: vec![1.0; 6],
+        offset: vec![
+            // Collar triangle right beside head/eye (~0.04m from eye_anchor_rest)
+            -0.04, 0.02, 0.02, 0.04, 0.02, 0.02, 0.0, 0.05, 0.03,
+            // Torso triangle near hips (~0.65m below eye_anchor_rest)
+            -0.12, 0.0, 0.05, 0.12, 0.0, 0.05, 0.0, -0.15, 0.05,
+        ],
+        joints: vec![
+            5, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        weights: vec![
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ],
+        flags: vec![FLAG_OUTER_SHELL; 6],
+        pin_weights: None,
+        pin_joints: None,
+    };
+    let mut garments_map = std::collections::BTreeMap::new();
+    garments_map.insert(
+        "tunic".to_owned(),
+        GarmentTemplate {
+            id: "tunic".to_owned(),
+            garment: "tunic".to_owned(),
+            slot: "top".to_owned(),
+            variant: "folded".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: "default".to_owned(),
+            uv_layout: "v1".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: make_lod(),
+            medium: make_lod(),
+        },
+    );
+    bundle.garments_pack = Some(GarmentsPack {
+        bind_k: 1,
+        garments: garments_map,
+    });
+
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("outfit.top".to_owned(), "tunic".into());
+    recipe
+        .wardrobe
+        .insert("neck".to_owned(), "synth-scarf".to_owned());
+
+    // 1. Headless without clearance: neck scarf and collar triangle survive.
+    let no_clear = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+                headless: true,
+                bone_profile: BoneProfile::FirstPerson,
+                eye_clearance_m: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        no_clear
+            .wardrobe
+            .parts
+            .iter()
+            .any(|p| bundle.wardrobe_pieces[p.piece].slot == "neck"),
+        "neck piece stays when eye_clearance_m is None"
+    );
+    assert_eq!(no_clear.garments.rigid[0].indices.len() / 3, 2);
+
+    // 2. Headless with eye_clearance_m = 0.18: neck scarf dropped, near-eye collar tri culled,
+    //    lower torso tri kept.
+    let cleared = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+                headless: true,
+                bone_profile: BoneProfile::FirstPerson,
+                eye_clearance_m: Some(0.18),
+            },
+        )
+        .unwrap();
+    assert!(
+        !cleared
+            .wardrobe
+            .parts
+            .iter()
+            .any(|p| bundle.wardrobe_pieces[p.piece].slot == "neck"),
+        "neck piece must be suppressed when headless + eye_clearance_m is set"
+    );
+    assert_eq!(
+        cleared.garments.rigid[0].indices.len() / 3,
+        1,
+        "only the far torso triangle should survive eye clearance culling"
+    );
+    let eye = cleared.eye_anchor_rest();
+    for &idx in &cleared.garments.rigid[0].indices {
+        let v = (idx as usize) * 3;
+        let p = &cleared.garments.rigid[0].positions[v..v + 3];
+        let d =
+            ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt();
+        assert!(
+            d >= 0.18,
+            "surviving vertex must be >= 0.18m from eye (got {d:.3}m)"
+        );
+    }
+
+    // 3. Non-headless with eye_clearance_m = 0.18: clearance is a no-op for third-person!
+    let third_person = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+                headless: false,
+                bone_profile: BoneProfile::FirstPerson,
+                eye_clearance_m: Some(0.18),
+            },
+        )
+        .unwrap();
+    assert!(
+        third_person
+            .wardrobe
+            .parts
+            .iter()
+            .any(|p| bundle.wardrobe_pieces[p.piece].slot == "neck"),
+        "non-headless assembly must keep neck pieces even if eye_clearance_m is set"
+    );
+    assert_eq!(third_person.garments.rigid[0].indices.len() / 3, 2);
 }

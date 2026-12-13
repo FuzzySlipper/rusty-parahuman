@@ -255,8 +255,8 @@ pub struct BodyRest<'a> {
 
 impl BodyRest<'_> {
     fn joint(&self, name: &str) -> Option<(u16, [f32; 3])> {
-        let j = self.joint_ids.iter().position(|id| id == name)?;
-        Some((j as u16, self.joint_rest[j]))
+        let j = crate::bone_map::find_joint(self.joint_ids, name)?;
+        Some((j, self.joint_rest[usize::from(j)]))
     }
 
     fn skin_points(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
@@ -573,43 +573,88 @@ fn resolve_attach_joint<'a>(
     body: &'a BodyRest<'_>,
     bone: &str,
 ) -> Option<(u16, [f32; 3], &'a str)> {
-    if let Some((j, pos)) = body.joint(bone) {
-        return Some((j, pos, body.joint_ids[usize::from(j)].as_str()));
-    }
-    let mixamo = match bone {
-        "head" => "mixamorig:Head",
-        "neck" | "neck_01" => "mixamorig:Neck",
-        "chest" | "spine2" | "spine_03" | "spine_04" => "mixamorig:Spine2",
-        "spine1" | "spine_02" => "mixamorig:Spine1",
-        "spine" | "spine_01" => "mixamorig:Spine",
-        "hips" | "pelvis" => "mixamorig:Hips",
-        "shoulder.L" | "clavicle_l" => "mixamorig:LeftShoulder",
-        "shoulder.R" | "clavicle_r" => "mixamorig:RightShoulder",
-        "upperarm.L" | "upperarm_l" => "mixamorig:LeftArm",
-        "upperarm.R" | "upperarm_r" => "mixamorig:RightArm",
-        "forearm.L" | "lowerarm_l" => "mixamorig:LeftForeArm",
-        "forearm.R" | "lowerarm_r" => "mixamorig:RightForeArm",
-        "hand.L" | "hand_l" => "mixamorig:LeftHand",
-        "hand.R" | "hand_r" => "mixamorig:RightHand",
-        "thigh.L" | "thigh_l" => "mixamorig:LeftUpLeg",
-        "thigh.R" | "thigh_r" => "mixamorig:RightUpLeg",
-        "shin.L" | "calf_l" => "mixamorig:LeftLeg",
-        "shin.R" | "calf_r" => "mixamorig:RightLeg",
-        "foot.L" | "foot_l" => "mixamorig:LeftFoot",
-        "foot.R" | "foot_r" => "mixamorig:RightFoot",
-        _ => return None,
-    };
-    let (j, pos) = body.joint(mixamo)?;
+    let (j, pos) = body.joint(bone)?;
     Some((j, pos, body.joint_ids[usize::from(j)].as_str()))
 }
 
 fn mirror_mixamo_joint(joint_id: &str) -> Option<String> {
-    if let Some(rest) = joint_id.strip_prefix("mixamorig:Left") {
-        Some(format!("mixamorig:Right{rest}"))
-    } else {
-        joint_id
-            .strip_prefix("mixamorig:Right")
-            .map(|rest| format!("mixamorig:Left{rest}"))
+    crate::bone_map::mirror_joint_id(joint_id)
+}
+
+/// Returns `true` if `piece` mounts onto the neck joint (`neck` slot or custom
+/// open slot whose resolved attach bone is `neck` / `neck_01` / `mixamorig:Neck`)
+/// so near-camera headless clearance can suppress scarves/hoods/collars.
+pub fn is_neck_mounted_piece(piece: &WardrobePiece) -> bool {
+    if piece.slot == "neck" {
+        return true;
+    }
+    if matches!(
+        piece.slot.as_str(),
+        "hair"
+            | "beard"
+            | "helmet"
+            | "hat"
+            | "eyewear"
+            | "boots"
+            | "bracers"
+            | "pauldrons"
+            | "belt"
+    ) {
+        return false;
+    }
+    let preset = default_slot_attach_preset(&piece.slot);
+    let bone = piece
+        .attach
+        .as_ref()
+        .and_then(|a| a.bone.as_deref())
+        .or_else(|| preset.as_ref().and_then(|p| p.bone.as_deref()))
+        .unwrap_or("chest");
+    bone.eq_ignore_ascii_case("neck")
+        || bone.eq_ignore_ascii_case("neck_01")
+        || bone.eq_ignore_ascii_case("mixamorig:Neck")
+}
+
+/// Culls wardrobe triangles encroaching within `radius` metres of `eye` so tall
+/// pauldron rims or neck collars cannot slice the first-person near plane.
+pub(crate) fn cull_worn_near_eye(worn: &mut Worn, eye: [f32; 3], radius: f32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let r2 = radius * radius;
+    for part in &mut worn.parts {
+        let pos_c = part.positions.as_chunks::<3>().0;
+        let mut kept = Vec::with_capacity(part.indices.len());
+        for tri in part.indices.as_chunks::<3>().0 {
+            let mut inside = false;
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            let mut cz = 0.0f32;
+            for &vi in tri {
+                let Some(&p) = pos_c.get(vi as usize) else {
+                    inside = true;
+                    break;
+                };
+                let dx = p[0] - eye[0];
+                let dy = p[1] - eye[1];
+                let dz = p[2] - eye[2];
+                if dx * dx + dy * dy + dz * dz < r2 {
+                    inside = true;
+                    break;
+                }
+                cx += p[0];
+                cy += p[1];
+                cz += p[2];
+            }
+            if !inside {
+                let cdx = cx / 3.0 - eye[0];
+                let cdy = cy / 3.0 - eye[1];
+                let cdz = cz / 3.0 - eye[2];
+                if cdx * cdx + cdy * cdy + cdz * cdz >= r2 {
+                    kept.extend_from_slice(tri);
+                }
+            }
+        }
+        part.indices = kept;
     }
 }
 
@@ -782,19 +827,56 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                 }
             }
             "bracers" => {
-                let (Some(elbow), Some(wrist), Some(right)) = (
+                let (Some(elbow), Some(wrist), Some(right_elbow), Some(right_wrist)) = (
                     body.joint("mixamorig:LeftForeArm"),
                     body.joint("mixamorig:LeftHand"),
                     body.joint("mixamorig:RightForeArm"),
+                    body.joint("mixamorig:RightHand"),
                 ) else {
                     continue;
                 };
                 let (left, info) = fit_bracer(piece, body, hs, elbow.1, wrist.1);
                 let mirrored = left.mirrored();
                 worn.bracer_fit = Some(info);
-                worn.parts.push(make_part(Some(Side::Left), left, elbow.0));
-                worn.parts
-                    .push(make_part(Some(Side::Right), mirrored, right.0));
+                let twist1_l = body.joint("lowerarm_twist_01_l").map(|(j, _)| j);
+                let twist2_l = body.joint("lowerarm_twist_02_l").map(|(j, _)| j);
+                let twist1_r = body.joint("lowerarm_twist_01_r").map(|(j, _)| j);
+                let twist2_r = body.joint("lowerarm_twist_02_r").map(|(j, _)| j);
+                for (side, geometry, fore, hand_p, t1, t2) in [
+                    (Side::Left, left, elbow, wrist.1, twist1_l, twist2_l),
+                    (
+                        Side::Right,
+                        mirrored,
+                        right_elbow,
+                        right_wrist.1,
+                        twist1_r,
+                        twist2_r,
+                    ),
+                ] {
+                    let mut part = make_part(Some(side), geometry, fore.0);
+                    // On FirstPerson rigs with forearm twist bones, blend bracer
+                    // vertices smoothly from `lowerarm` -> `lowerarm_twist_01` ->
+                    // `lowerarm_twist_02` along elbow->wrist so 70-90 deg wrist
+                    // roll turns the distal bracer cleanly with the arm.
+                    if let (Some(j_t1), Some(j_t2)) = (t1, t2) {
+                        let axis = sub(hand_p, fore.1);
+                        let len = length3(axis).max(1e-4);
+                        let dir = scale3(axis, 1.0 / len);
+                        for (v, p) in part.positions.as_chunks::<3>().0.iter().enumerate() {
+                            let s = (dot(sub(*p, fore.1), dir) / len).clamp(0.0, 1.0);
+                            if s <= 0.45 {
+                                let w = smoothstep(0.05, 0.45, s);
+                                part.joints_4[v] = [fore.0, j_t1, 0, 0];
+                                part.weights_4[v] = [1.0 - w, w, 0.0, 0.0];
+                            } else {
+                                let w = smoothstep(0.45, 0.90, s);
+                                part.joints_4[v] = [j_t1, j_t2, 0, 0];
+                                part.weights_4[v] = [1.0 - w, w, 0.0, 0.0];
+                            }
+                        }
+                    }
+                    worn.parts.push(part);
+                }
             }
             "pauldrons" => {
                 let (Some(arm), Some(right)) = (
@@ -922,7 +1004,8 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                     .and_then(|a| a.box_max_m)
                     .or_else(|| preset.as_ref().and_then(|p| p.box_max_m))
                     .unwrap_or([0.14, 0.14, 0.14]);
-                let (box_origin, box_scale) = if joint_id == "mixamorig:Head" {
+                let (box_origin, box_scale) = if joint_id == "mixamorig:Head" || joint_id == "head"
+                {
                     let sk = skull_for(anchor_pos);
                     (sk.skull_origin, sk.skull_scale)
                 } else {
@@ -1395,15 +1478,27 @@ fn fit_bracer(
         .max((forearm.distal_radius + clearance) / bracer_distal.max(1e-4));
     let centre = scale3(add(forearm.proximal, forearm.distal), 0.5);
     let offset = scale3(fit.offset_m.unwrap_or([0.0; 3]), hs);
+    let prox_cuff_cap = forearm.proximal_radius + clearance * 0.65;
     let mut fin_prox = Vec::new();
     let mut fin_dist = Vec::new();
     for p in &mut bracer.positions {
-        let (x, y, z) = (
+        let (mut x, y, mut z) = (
             p[0] * radial * scale_mult[0],
             p[1] * long * scale_mult[1],
             p[2] * radial * scale_mult[2],
         );
-        let r = x.hypot(z);
+        let mut r = x.hypot(z);
+        // Gently snug excessive proximal elbow-cuff flare toward the forearm
+        // envelope so close-up first-person views aiming forward do not peek
+        // inside a wide hollow rigid cuff while keeping positive skin clearance.
+        if y > 0.18 * long && r > prox_cuff_cap && r > 1e-5 {
+            let t_rim = smoothstep(0.18 * long, 0.50 * long, y);
+            let target_r = r + (prox_cuff_cap - r) * (0.65 * t_rim);
+            let s = target_r / r;
+            x *= s;
+            z *= s;
+            r = target_r;
+        }
         if (0.06 * long..=0.30 * long).contains(&y) {
             fin_prox.push(r);
         } else if (-0.44 * long..=-0.14 * long).contains(&y) {
