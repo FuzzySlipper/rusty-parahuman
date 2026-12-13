@@ -1070,6 +1070,136 @@ fn bundle_end_to_end_when_present() {
                 tight >= 80 && torn <= 6,
                 "{lod:?} coat armhole seams must stay welded: tight(<2mm)={tight}, torn(>=5mm)={torn}"
             );
+
+            // 4. Coat shoulder shelf, rear upper-back yoke, and deltoid cap
+            //    must settle smoothly toward the inner shirt slope while
+            //    preserving positive inner-layer clearance (R11659-2).
+            let find_joint = |name: &str| -> usize {
+                assembled
+                    .skinning
+                    .joint_ids
+                    .iter()
+                    .position(|id| id == name)
+                    .unwrap()
+            };
+            let spine2 = assembled.skinning.joint_rest_positions[find_joint("mixamorig:Spine2")];
+            let neck = assembled.skinning.joint_rest_positions[find_joint("mixamorig:Neck")];
+            let l_arm = assembled.skinning.joint_rest_positions[find_joint("mixamorig:LeftArm")];
+            let l_fore =
+                assembled.skinning.joint_rest_positions[find_joint("mixamorig:LeftForeArm")];
+            let up_raw = [
+                neck[0] - spine2[0],
+                neck[1] - spine2[1],
+                neck[2] - spine2[2],
+            ];
+            let up_len = (up_raw[0].powi(2) + up_raw[1].powi(2) + up_raw[2].powi(2)).sqrt();
+            let up = [up_raw[0] / up_len, up_raw[1] / up_len, up_raw[2] / up_len];
+            let rx_dot = up[0];
+            let r_raw = [1.0 - rx_dot * up[0], -rx_dot * up[1], -rx_dot * up[2]];
+            let r_len = (r_raw[0].powi(2) + r_raw[1].powi(2) + r_raw[2].powi(2)).sqrt();
+            let right = [r_raw[0] / r_len, r_raw[1] / r_len, r_raw[2] / r_len];
+            let back = [
+                -(right[1] * up[2] - right[2] * up[1]),
+                -(right[2] * up[0] - right[0] * up[2]),
+                -(right[0] * up[1] - right[1] * up[0]),
+            ];
+            let to_torso = |p: [f32; 3]| -> (f32, f32, f32) {
+                let d = [p[0] - spine2[0], p[1] - spine2[1], p[2] - spine2[2]];
+                (
+                    d[0] * right[0] + d[1] * right[1] + d[2] * right[2],
+                    d[0] * up[0] + d[1] * up[1] + d[2] * up[2],
+                    d[0] * back[0] + d[1] * back[1] + d[2] * back[2],
+                )
+            };
+            let (_, neck_u, _) = to_torso(neck);
+            let (_, arm_u, _) = to_torso(l_arm);
+
+            let max_u_in = |pts: &[[f32; 3]], ax_lo: f32, ax_hi: f32| -> f32 {
+                pts.iter()
+                    .filter_map(|&p| {
+                        let (lat, u, _) = to_torso(p);
+                        let ax = lat.abs();
+                        (ax >= ax_lo && ax <= ax_hi && u >= arm_u - 0.06).then_some(u)
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+            let max_b_in = |pts: &[[f32; 3]], ax_lo: f32, ax_hi: f32| -> f32 {
+                pts.iter()
+                    .filter_map(|&p| {
+                        let (lat, u, b) = to_torso(p);
+                        let ax = lat.abs();
+                        (ax >= ax_lo && ax <= ax_hi && u >= arm_u - 0.02 && u <= neck_u + 0.09)
+                            .then_some(b)
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+
+            let sh_u_loft = max_u_in(c_pts, 0.09, 0.22) - max_u_in(sh_pts, 0.09, 0.22);
+            assert!(
+                (0.005..=0.022).contains(&sh_u_loft),
+                "{lod:?} coat shoulder loft over shirt must settle to 5..22mm, got {:.1}mm",
+                sh_u_loft * 1000.0
+            );
+
+            let back_loft = max_b_in(c_pts, 0.06, 0.16) - max_b_in(sh_pts, 0.06, 0.16);
+            assert!(
+                (0.006..=0.025).contains(&back_loft),
+                "{lod:?} coat upper-back protrusion behind shirt must settle to 6..25mm, got {:.1}mm",
+                back_loft * 1000.0
+            );
+
+            // Upper-arm deltoid cap radial clearance & tailoring along LeftArm -> LeftForeArm.
+            let l_arm_j = find_joint("mixamorig:LeftArm") as u16;
+            let l_fore_j = find_joint("mixamorig:LeftForeArm") as u16;
+            let ua = [
+                l_fore[0] - l_arm[0],
+                l_fore[1] - l_arm[1],
+                l_fore[2] - l_arm[2],
+            ];
+            let l1 = (ua[0].powi(2) + ua[1].powi(2) + ua[2].powi(2)).sqrt();
+            let uax = [ua[0] / l1, ua[1] / l1, ua[2] / l1];
+            let arm_top_max_r = |g: &parahuman_core::FittedGarment| -> f32 {
+                g.positions
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(v, &p)| {
+                        let aw: f32 = (0..4)
+                            .filter(|&k| {
+                                g.joints_4[v][k] == l_arm_j || g.joints_4[v][k] == l_fore_j
+                            })
+                            .map(|k| g.weights_4[v][k])
+                            .sum();
+                        if aw < 0.40 || p[0] < l_arm[0] - 0.02 {
+                            return None;
+                        }
+                        let v_off = [p[0] - l_arm[0], p[1] - l_arm[1], p[2] - l_arm[2]];
+                        let s = v_off[0] * uax[0] + v_off[1] * uax[1] + v_off[2] * uax[2];
+                        if !(0.04..=0.14).contains(&s) {
+                            return None;
+                        }
+                        let c = [
+                            l_arm[0] + s * uax[0],
+                            l_arm[1] + s * uax[1],
+                            l_arm[2] + s * uax[2],
+                        ];
+                        let rv = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+                        let rv_up = rv[0] * up[0] + rv[1] * up[1] + rv[2] * up[2];
+                        if rv_up <= 0.01 {
+                            return None;
+                        }
+                        let r = (rv[0].powi(2) + rv[1].powi(2) + rv[2].powi(2)).sqrt();
+                        (r <= 0.14).then_some(r)
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+            let arm_r_gap = arm_top_max_r(coat) - arm_top_max_r(shirt);
+            assert!(
+                (0.004..=0.022).contains(&arm_r_gap),
+                "{lod:?} coat upper-arm deltoid radial loft over shirt must settle to 4..22mm, got {:.1}mm",
+                arm_r_gap * 1000.0
+            );
         }
     }
 }

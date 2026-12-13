@@ -4427,3 +4427,324 @@ fn coat_seam_welding_shirt_in_skirt_tuck_and_long_skirt_flare() {
         "tunic over skirt:long must keep its full untucked lower hem"
     );
 }
+
+#[test]
+fn coat_shoulder_shelf_settles_while_preserving_inner_clearance() {
+    use parahuman_core::aspack::{GarmentLodMesh, GarmentTemplate};
+    use parahuman_core::garments::{FLAG_OUTER_SHELL, FLAG_SLEEVE_L};
+
+    let mut bundle = load();
+    let probe = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    let find_j = |name: &str| -> u8 {
+        probe
+            .skinning
+            .joint_ids
+            .iter()
+            .position(|id| id == name)
+            .unwrap() as u8
+    };
+    let find_pos = |name: &str| -> [f32; 3] {
+        let i = usize::from(find_j(name));
+        probe.skinning.joint_rest_positions[i]
+    };
+
+    let j_spine2 = find_j("mixamorig:Spine2");
+    let j_lsh = find_j("mixamorig:LeftShoulder");
+    let j_larm = find_j("mixamorig:LeftArm");
+    let spine2 = find_pos("mixamorig:Spine2");
+    let neck = find_pos("mixamorig:Neck");
+    let l_arm = find_pos("mixamorig:LeftArm");
+    let l_fore = find_pos("mixamorig:LeftForeArm");
+
+    let u_arm = [
+        l_fore[0] - l_arm[0],
+        l_fore[1] - l_arm[1],
+        l_fore[2] - l_arm[2],
+    ];
+    let l1 = (u_arm[0] * u_arm[0] + u_arm[1] * u_arm[1] + u_arm[2] * u_arm[2]).sqrt();
+    let ax = [u_arm[0] / l1, u_arm[1] / l1, u_arm[2] / l1];
+    // Orthonormal vectors perpendicular to upper-arm axis (e_up points roughly +Y, e_z points +Z).
+    let e_z = [0.0f32, 0.0, 1.0];
+    let e_up = [
+        e_z[1] * ax[2] - e_z[2] * ax[1],
+        e_z[2] * ax[0] - e_z[0] * ax[2],
+        e_z[0] * ax[1] - e_z[1] * ax[0],
+    ];
+    let e_up_len = (e_up[0] * e_up[0] + e_up[1] * e_up[1] + e_up[2] * e_up[2]).sqrt();
+    let e_up = [e_up[0] / e_up_len, e_up[1] / e_up_len, e_up[2] / e_up_len];
+    let e_up = if e_up[1] < 0.0 {
+        [-e_up[0], -e_up[1], -e_up[2]]
+    } else {
+        e_up
+    };
+
+    let anchor_v = 0u16;
+    let anchor_p = [
+        probe.body.positions[0],
+        probe.body.positions[1],
+        probe.body.positions[2],
+    ];
+    let make_lod = |pts: &[[f32; 3]],
+                    tri: Vec<u16>,
+                    joints_4: Vec<[u8; 4]>,
+                    weights_4: Vec<[f32; 4]>,
+                    flags: Vec<u8>|
+     -> GarmentLodMesh {
+        let nv = pts.len();
+        let mut offset = Vec::with_capacity(nv * 3);
+        let mut uv = Vec::with_capacity(nv * 2);
+        let mut joints = Vec::with_capacity(nv * 4);
+        let mut weights = Vec::with_capacity(nv * 4);
+        for (i, p) in pts.iter().enumerate() {
+            offset.extend_from_slice(&[p[0] - anchor_p[0], p[1] - anchor_p[1], p[2] - anchor_p[2]]);
+            uv.extend_from_slice(&[0.5, 0.5]);
+            joints.extend_from_slice(&joints_4[i]);
+            weights.extend_from_slice(&weights_4[i]);
+        }
+        GarmentLodMesh {
+            verts: nv,
+            triangles: tri.len() / 3,
+            outer_verts: nv,
+            uv,
+            uv_v1: None,
+            tri,
+            src_v: vec![anchor_v; nv],
+            src_w: vec![1.0; nv],
+            offset,
+            joints,
+            weights,
+            flags,
+            pin_weights: None,
+            pin_joints: None,
+        }
+    };
+
+    let sh_y = neck[1] + 0.012;
+    let back_z = spine2[2] - 0.095;
+    let arm_pt = |s: f32, r: f32, ang: f32| -> [f32; 3] {
+        let c = [
+            l_arm[0] + s * ax[0],
+            l_arm[1] + s * ax[1],
+            l_arm[2] + s * ax[2],
+        ];
+        [
+            c[0] + r * (ang.cos() * e_up[0] + ang.sin() * e_z[0]),
+            c[1] + r * (ang.cos() * e_up[1] + ang.sin() * e_z[1]),
+            c[2] + r * (ang.cos() * e_up[2] + ang.sin() * e_z[2]),
+        ]
+    };
+
+    // Inner `shirt`: snug shoulder crest, upper-back panel, and cylindrical upper-arm sleeve (r = 0.056m).
+    let mut shirt_pts = vec![
+        // Shoulder top quad (0..4)
+        [0.09, sh_y, spine2[2] + 0.02],
+        [0.18, sh_y, spine2[2] + 0.02],
+        [0.18, sh_y, spine2[2] - 0.04],
+        [0.09, sh_y, spine2[2] - 0.04],
+        // Upper-back quad (4..8)
+        [0.04, sh_y - 0.01, back_z],
+        [0.14, sh_y - 0.01, back_z],
+        [0.14, spine2[1] + 0.02, back_z],
+        [0.04, spine2[1] + 0.02, back_z],
+    ];
+    let mut shirt_j = vec![[j_lsh, j_spine2, 0, 0]; 8];
+    let mut shirt_w = vec![[0.5, 0.5, 0.0, 0.0]; 8];
+    let mut shirt_flags = vec![FLAG_OUTER_SHELL; 8];
+    let mut shirt_tri: Vec<u16> = vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
+    let shirt_sl_base = shirt_pts.len() as u16;
+    for s in [0.02f32, 0.08, 0.14] {
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            shirt_pts.push(arm_pt(s, 0.056, ang));
+            shirt_j.push([j_larm, 0, 0, 0]);
+            shirt_w.push([1.0, 0.0, 0.0, 0.0]);
+            shirt_flags.push(FLAG_OUTER_SHELL | FLAG_SLEEVE_L);
+        }
+    }
+    for ring in 0..2u16 {
+        let r0 = shirt_sl_base + ring * 8;
+        let r1 = shirt_sl_base + (ring + 1) * 8;
+        for k in 0..8u16 {
+            let kn = (k + 1) % 8;
+            shirt_tri.extend_from_slice(&[r0 + k, r0 + kn, r1 + k, r0 + kn, r1 + kn, r1 + k]);
+        }
+    }
+    let shirt_lod = make_lod(&shirt_pts, shirt_tri, shirt_j, shirt_w, shirt_flags);
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "shirt".to_owned(),
+        GarmentTemplate {
+            id: "shirt".to_owned(),
+            garment: "shirt".to_owned(),
+            slot: "top".to_owned(),
+            variant: "default".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: shirt_lod.clone(),
+            medium: shirt_lod,
+        },
+    );
+
+    // Outer `cloak:coat`: explicitly authored with a +42mm raised shoulder shelf,
+    // a -42mm protruding rear upper-back ledge, and an oversized r = 0.095m deltoid sleeve cap.
+    let raw_y_shelf = sh_y + 0.042;
+    let raw_z_shelf = back_z - 0.042;
+    let raw_arm_r = 0.095f32;
+    let mut coat_pts = vec![
+        // Raised shoulder shelf quad (0..4)
+        [0.09, raw_y_shelf, spine2[2] + 0.02],
+        [0.18, raw_y_shelf, spine2[2] + 0.02],
+        [0.18, raw_y_shelf, spine2[2] - 0.04],
+        [0.09, raw_y_shelf, spine2[2] - 0.04],
+        // Protruding rear upper-back ledge quad (4..8)
+        [0.04, sh_y - 0.01, raw_z_shelf],
+        [0.14, sh_y - 0.01, raw_z_shelf],
+        [0.14, spine2[1] + 0.02, raw_z_shelf],
+        [0.04, spine2[1] + 0.02, raw_z_shelf],
+    ];
+    let mut coat_j = vec![[j_lsh, j_spine2, 0, 0]; 8];
+    let mut coat_w = vec![[0.5, 0.5, 0.0, 0.0]; 8];
+    let mut coat_flags = vec![FLAG_OUTER_SHELL; 8];
+    let mut coat_tri: Vec<u16> = vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
+    let coat_sl_base = coat_pts.len() as u16;
+    for s in [0.02f32, 0.08, 0.14] {
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            coat_pts.push(arm_pt(s, raw_arm_r, ang));
+            coat_j.push([j_larm, 0, 0, 0]);
+            coat_w.push([1.0, 0.0, 0.0, 0.0]);
+            coat_flags.push(FLAG_OUTER_SHELL | FLAG_SLEEVE_L);
+        }
+    }
+    for ring in 0..2u16 {
+        let r0 = coat_sl_base + ring * 8;
+        let r1 = coat_sl_base + (ring + 1) * 8;
+        for k in 0..8u16 {
+            let kn = (k + 1) % 8;
+            coat_tri.extend_from_slice(&[r0 + k, r0 + kn, r1 + k, r0 + kn, r1 + kn, r1 + k]);
+        }
+    }
+    let coat_lod = make_lod(&coat_pts, coat_tri, coat_j, coat_w, coat_flags);
+    bundle.garments_pack.as_mut().unwrap().garments.insert(
+        "cloak:coat".to_owned(),
+        GarmentTemplate {
+            id: "cloak:coat".to_owned(),
+            garment: "coat".to_owned(),
+            slot: "cloak".to_owned(),
+            variant: "coat".to_owned(),
+            sleeve: "long".to_owned(),
+            hem: String::new(),
+            uv_layout: "v2".to_owned(),
+            skin_clearance: false,
+            solidified: false,
+            soft_capable: false,
+            low: coat_lod.clone(),
+            medium: coat_lod,
+        },
+    );
+
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("outfit.top".to_owned(), serde_json::json!("shirt"));
+    recipe
+        .params
+        .insert("outfit.cloak".to_owned(), serde_json::json!("coat"));
+
+    for lod in [Lod::Low, Lod::Medium] {
+        let ch = bundle
+            .assemble(&recipe, AssembleOptions { lod, ..options() })
+            .unwrap();
+        let shirt = ch
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "shirt")
+            .unwrap();
+        let coat = ch
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "coat")
+            .unwrap();
+        let s_pts = shirt.positions.as_chunks::<3>().0;
+        let c_pts = coat.positions.as_chunks::<3>().0;
+
+        // 1. Vertical shoulder shelf (verts 0..4) settles substantially from +42mm
+        //    while staying strictly above the inner shirt shoulder.
+        let inner_sh_y = s_pts[0..4]
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let coat_sh_y = c_pts[0..4]
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y_loft = coat_sh_y - inner_sh_y;
+        assert!(
+            y_loft < 0.022,
+            "{lod:?} coat shoulder shelf must settle well below raw +42mm loft, got +{:.1}mm",
+            y_loft * 1000.0
+        );
+        assert!(
+            y_loft >= 0.006,
+            "{lod:?} settled coat shoulder must preserve >=6mm vertical clearance over shirt, got +{:.1}mm",
+            y_loft * 1000.0
+        );
+
+        // 2. Protruding rear upper-back ledge (verts 4..6) pulls forward from -42mm
+        //    while preserving positive clearance behind the inner shirt back.
+        let inner_back_z = s_pts[4..6]
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        let coat_back_z = c_pts[4..6]
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::INFINITY, f32::min);
+        let back_loft = inner_back_z - coat_back_z;
+        assert!(
+            back_loft < 0.024,
+            "{lod:?} coat rear upper-back shelf must settle well below raw +42mm protrusion, got +{:.1}mm",
+            back_loft * 1000.0
+        );
+        assert!(
+            back_loft >= 0.007,
+            "{lod:?} settled coat upper-back must preserve >=7mm clearance behind shirt, got +{:.1}mm",
+            back_loft * 1000.0
+        );
+
+        // 3. Oversized deltoid/upper-arm cap (ring at s = 0.08, k = 0 top sector)
+        //    tailors inward from 95mm while keeping positive radial clearance outside shirt.
+        let top_idx = (coat_sl_base + 8) as usize;
+        let arm_radius = |p: [f32; 3]| -> f32 {
+            let v = [p[0] - l_arm[0], p[1] - l_arm[1], p[2] - l_arm[2]];
+            let s = (v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2]).clamp(0.0, l1);
+            let c = [
+                l_arm[0] + s * ax[0],
+                l_arm[1] + s * ax[1],
+                l_arm[2] + s * ax[2],
+            ];
+            ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt()
+        };
+        let coat_arm_r = arm_radius(c_pts[top_idx]);
+        let shirt_arm_r = arm_radius(s_pts[(shirt_sl_base + 8) as usize]);
+        let radial_gap = coat_arm_r - shirt_arm_r;
+        assert!(
+            coat_arm_r < raw_arm_r - 0.015,
+            "{lod:?} oversized 95mm coat deltoid cap must tailor inward >=15mm, got {:.1}mm",
+            coat_arm_r * 1000.0
+        );
+        assert!(
+            radial_gap >= 0.005,
+            "{lod:?} tailored coat sleeve must keep >=5mm radial clearance over shirt (coat={:.1}mm, shirt={:.1}mm)",
+            coat_arm_r * 1000.0,
+            shirt_arm_r * 1000.0
+        );
+    }
+}
