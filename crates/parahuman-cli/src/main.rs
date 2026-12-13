@@ -20,7 +20,7 @@ fn usage() {
          Commands:\n  \
            parahuman verify <bundle-dir>                                         Verify manifest SHA-256s and load all packs\n  \
            parahuman inspect <bundle-dir> [recipe.json] [--headless] [--json]    Assemble a character and print mesh/skinning stats\n  \
-           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--expressions] [--clip-pack <glb>]\n  \
+           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--expressions] [--clip-pack <glb>] [--overlay <dir>]\n  \
            parahuman gen-npc <bundle-dir> <seed> [role]                          Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
            parahuman bench <bundle-dir> [count]                                  Benchmark Low & Medium runtime character assembly\n  \
            parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2] [--clip-pack <glb>] [--headless]"
@@ -226,6 +226,7 @@ fn main() {
             let mut headless = false;
             let mut build_expressions = false;
             let mut clip_pack: Option<PathBuf> = None;
+            let mut overlays: Vec<PathBuf> = Vec::new();
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -250,6 +251,13 @@ fn main() {
                             std::process::exit(2);
                         })));
                     }
+                    "--overlay" => {
+                        i += 1;
+                        overlays.push(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                            eprintln!("--overlay takes a directory path");
+                            std::process::exit(2);
+                        })));
+                    }
                     other => {
                         eprintln!("unknown export flag: {other}");
                         std::process::exit(2);
@@ -257,10 +265,16 @@ fn main() {
                 }
                 i += 1;
             }
-            let bundle = ParahumanBundle::open_dir(&bundle_dir).unwrap_or_else(|e| {
+            let mut bundle = ParahumanBundle::open_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("load error: {e}");
                 std::process::exit(1);
             });
+            for ov in &overlays {
+                bundle.extend_from_dir(ov).unwrap_or_else(|e| {
+                    eprintln!("overlay {} error: {e}", ov.display());
+                    std::process::exit(1);
+                });
+            }
             let recipe = CharacterRecipe::from_file(&recipe_path).unwrap_or_else(|e| {
                 eprintln!("recipe error: {e}");
                 std::process::exit(1);
