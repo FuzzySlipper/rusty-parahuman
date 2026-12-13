@@ -80,11 +80,20 @@ impl FittedRig {
     }
 
     /// Re-poses fitted garments (both rigid-baked and opted-in soft-body
-    /// meshes) into this rest, updating each soft attachment's `joint_offset`
-    /// into its anchor joint's rotated local frame.
+    /// meshes) into this rest, recomputing smooth normals on `cloak:coat` from
+    /// the re-posed geometry so A-pose armpit/shoulder creases that unfold into
+    /// T-pose do not retain inverted normals, and updating each soft
+    /// attachment's `joint_offset` into its anchor joint's rotated local frame.
     pub fn repose_garments(&self, garments: &mut crate::garments::FittedGarments) {
         for g in &mut garments.rigid {
             self.repose(&mut g.positions, &mut g.normals, &g.joints_4, &g.weights_4);
+            if g.slot == "cloak" && g.garment == "coat" && !g.indices.is_empty() {
+                g.normals = crate::garments::compute_welded_smooth_normals(
+                    &g.positions,
+                    &g.indices,
+                    0.0025,
+                );
+            }
         }
         for soft in &mut garments.soft {
             let n = soft.positions.len() / 3;

@@ -1200,6 +1200,51 @@ fn bundle_end_to_end_when_present() {
                 "{lod:?} coat upper-arm deltoid radial loft over shirt must settle to 4..22mm, got {:.1}mm",
                 arm_r_gap * 1000.0
             );
+
+            // 5. Coat underarm gusset folds must relax into a continuous lower
+            //    sleeve without hanging 95-115mm pockets beneath LeftArm (R11659-3).
+            let arm_under_max_r = |g: &parahuman_core::FittedGarment| -> f32 {
+                g.positions
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(v, &p)| {
+                        let aw: f32 = (0..4)
+                            .filter(|&k| {
+                                g.joints_4[v][k] == l_arm_j || g.joints_4[v][k] == l_fore_j
+                            })
+                            .map(|k| g.weights_4[v][k])
+                            .sum();
+                        if aw < 0.55 || p[0] < l_arm[0] {
+                            return None;
+                        }
+                        let v_off = [p[0] - l_arm[0], p[1] - l_arm[1], p[2] - l_arm[2]];
+                        let s = v_off[0] * uax[0] + v_off[1] * uax[1] + v_off[2] * uax[2];
+                        if !(0.06..=0.16).contains(&s) {
+                            return None;
+                        }
+                        let c = [
+                            l_arm[0] + s * uax[0],
+                            l_arm[1] + s * uax[1],
+                            l_arm[2] + s * uax[2],
+                        ];
+                        let rv = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+                        let rv_up = rv[0] * up[0] + rv[1] * up[1] + rv[2] * up[2];
+                        if rv_up >= -0.02 {
+                            return None;
+                        }
+                        let r = (rv[0].powi(2) + rv[1].powi(2) + rv[2].powi(2)).sqrt();
+                        (r <= 0.16).then_some(r)
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+            let under_gap = arm_under_max_r(coat) - arm_under_max_r(shirt);
+            assert!(
+                (0.005..=0.032).contains(&under_gap),
+                "{lod:?} coat underarm pocket radial loft over shirt must relax to 5..32mm, got {:.1}mm",
+                under_gap * 1000.0
+            );
         }
     }
 }

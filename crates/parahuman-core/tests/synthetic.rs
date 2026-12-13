@@ -4746,5 +4746,70 @@ fn coat_shoulder_shelf_settles_while_preserving_inner_clearance() {
             coat_arm_r * 1000.0,
             shirt_arm_r * 1000.0
         );
+
+        // 4. Hanging underarm sleeve fold (ring at s = 0.08, k = 4 bottom sector)
+        //    relaxes inward from 95mm while keeping positive clearance outside shirt (R11659-3).
+        let under_idx = (coat_sl_base + 8 + 4) as usize;
+        let coat_under_r = arm_radius(c_pts[under_idx]);
+        let shirt_under_r = arm_radius(s_pts[(shirt_sl_base + 8 + 4) as usize]);
+        assert!(
+            coat_under_r < raw_arm_r - 0.012,
+            "{lod:?} hanging 95mm coat underarm fold must relax inward >=12mm, got {:.1}mm",
+            coat_under_r * 1000.0
+        );
+        assert!(
+            coat_under_r - shirt_under_r >= 0.005,
+            "{lod:?} relaxed coat underarm must keep >=5mm radial clearance over shirt (coat={:.1}mm, shirt={:.1}mm)",
+            coat_under_r * 1000.0,
+            shirt_under_r * 1000.0
+        );
+
+        // 5. Re-posing the coat via `FittedRig::repose_garments` recomputes smooth
+        //    welded normals from the re-posed geometry even if pre-repose normals
+        //    were inverted (preventing dark/gray inverted-normal strips in T-pose).
+        let mut ch_repose = ch;
+        let target: Vec<parahuman_core::TargetJoint> = ch_repose
+            .skinning
+            .joint_ids
+            .iter()
+            .zip(ch_repose.skinning.joint_rest_positions.iter())
+            .map(|(name, &translation)| parahuman_core::TargetJoint {
+                name: name.clone(),
+                translation,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            })
+            .collect();
+        let rig = fit_rest(&mut ch_repose.body, &ch_repose.skinning, &target).unwrap();
+        let coat_mut = ch_repose
+            .garments
+            .rigid
+            .iter_mut()
+            .find(|g| g.garment == "coat")
+            .unwrap();
+        for n in &mut coat_mut.normals {
+            *n = -*n;
+        }
+        rig.repose_garments(&mut ch_repose.garments);
+        let coat_after = ch_repose
+            .garments
+            .rigid
+            .iter()
+            .find(|g| g.garment == "coat")
+            .unwrap();
+        let ca_pts = coat_after.positions.as_chunks::<3>().0;
+        let ca_nrm = coat_after.normals.as_chunks::<3>().0;
+        let p0 = ca_pts[0];
+        let p1 = ca_pts[1];
+        let p2 = ca_pts[2];
+        let fn_v = [
+            (p1[1] - p0[1]) * (p2[2] - p0[2]) - (p1[2] - p0[2]) * (p2[1] - p0[1]),
+            (p1[2] - p0[2]) * (p2[0] - p0[0]) - (p1[0] - p0[0]) * (p2[2] - p0[2]),
+            (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]),
+        ];
+        let dot = fn_v[0] * ca_nrm[0][0] + fn_v[1] * ca_nrm[0][1] + fn_v[2] * ca_nrm[0][2];
+        assert!(
+            dot > 0.0,
+            "{lod:?} repose_garments must recompute outward coat normals matching face winding (dot={dot:.4})"
+        );
     }
 }
