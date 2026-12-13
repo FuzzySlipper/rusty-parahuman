@@ -25,6 +25,7 @@ pub mod recipe;
 pub mod rest;
 #[cfg(feature = "synthetic")]
 pub mod synthetic;
+pub mod tint;
 pub mod wardrobe;
 
 pub use aspack::GarmentsPack;
@@ -60,6 +61,7 @@ pub use morph::{
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
+pub use tint::{dye_tint_png, dye_tint_rgb01, dye_tint_rgba};
 pub use wardrobe::{
     apply_hat_crown_tuck, is_head_mounted_piece, measure_eyewear_landmarks, measure_skull_bounds,
     BeltFitInfo, BracerFitInfo, EyewearLandmarks, Side, SkullBounds, WardrobePiece, Worn, WornPart,

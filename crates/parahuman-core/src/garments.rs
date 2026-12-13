@@ -14,7 +14,7 @@
 use crate::aspack::{GarmentLodMesh, GarmentTemplate, GarmentsPack, MeshPack};
 use crate::bone_map::QuantizedSkinning;
 use crate::catalogs::{GarmentTextureEntry, GarmentUvBounds, GarmentsIndex};
-use crate::face_compose::parse_hex_rgb;
+use crate::face_compose::{parse_hex_rgb, parse_hex_rgb_opt};
 use crate::morph::compute_smooth_normals;
 use crate::recipe::{CharacterRecipe, Lod};
 use crate::wardrobe::{cut_below, tuck_inside_bracers, BeltFitInfo, BracerFitInfo};
@@ -46,6 +46,9 @@ pub struct FittedGarment {
     pub nearest: bool,
     /// sRGB fallback color when untextured (white `[255, 255, 255]` when textured).
     pub color_srgb: [u8; 3],
+    /// Optional shadow-preserving sRGB dye tint applied to `"tintable": true`
+    /// garment textures (`garmentTints[slot]` -> `outfit.<slot>Color` -> `defaultTint`).
+    pub tint_srgb: Option<[u8; 3]>,
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub uvs: Vec<f32>,
@@ -84,6 +87,9 @@ pub struct SoftGarmentMesh {
     pub texture_file: Option<String>,
     pub nearest: bool,
     pub color_srgb: [u8; 3],
+    /// Optional shadow-preserving sRGB dye tint applied to `"tintable": true`
+    /// garment textures (`garmentTints[slot]` -> `outfit.<slot>Color` -> `defaultTint`).
+    pub tint_srgb: Option<[u8; 3]>,
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub uvs: Vec<f32>,
@@ -235,6 +241,12 @@ pub fn fit_garments(
             } else {
                 color_srgb
             };
+            // Resolve runtime shadow-preserving dye tint for `"tintable": true`
+            // garment textures, matching Asset Studio `parahuman-editor.ts`:
+            // `garmentTints[slot]` -> `outfit.<slot>Color` -> `entry.defaultTint`.
+            let tint_srgb = tex_entry
+                .filter(|e| e.tintable)
+                .and_then(|entry| resolve_garment_tint(recipe, slot, entry));
 
             let wants_soft = template.soft_capable
                 && soft_slots.iter().any(|s| {
@@ -302,6 +314,7 @@ pub fn fit_garments(
                     texture_file,
                     nearest,
                     color_srgb: eff_color,
+                    tint_srgb,
                     positions,
                     normals,
                     uvs,
@@ -351,6 +364,7 @@ pub fn fit_garments(
                     texture_file,
                     nearest,
                     color_srgb: eff_color,
+                    tint_srgb,
                     positions,
                     normals,
                     uvs,
@@ -593,6 +607,38 @@ pub fn cut_trousers_under_boots(garments: &mut FittedGarments, cut_y: f32) {
             cut_below(&mut garment.indices, &garment.positions, trim_y);
         }
     }
+}
+
+/// Resolves the sRGB dye swatch for a `"tintable": true` garment texture in
+/// Asset Studio's precedence order (`garmentTints[slot]` -> `outfit.<slot>Color`
+/// -> `entry.default_tint`), treating `#ffffff` as an explicit no-op.
+fn resolve_garment_tint(
+    recipe: &CharacterRecipe,
+    slot: &str,
+    entry: &GarmentTextureEntry,
+) -> Option<[u8; 3]> {
+    let color_key = match slot {
+        "top" => "outfit.topColor",
+        "bottom" => "outfit.bottomColor",
+        "armor" => "outfit.armorColor",
+        "cloak" => "outfit.cloakColor",
+        _ => "",
+    };
+    let candidates = [
+        recipe.garment_tints.get(slot).map(String::as_str),
+        (!color_key.is_empty()).then(|| recipe.param_str(color_key, "")),
+        entry.default_tint.as_deref(),
+    ];
+    for hex in candidates.into_iter().flatten() {
+        let trimmed = hex.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rgb) = parse_hex_rgb_opt(trimmed) {
+            return (rgb != [255, 255, 255]).then_some(rgb);
+        }
+    }
+    None
 }
 
 fn resolve_slot_garment<'a>(

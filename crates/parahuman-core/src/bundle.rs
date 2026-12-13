@@ -615,6 +615,8 @@ impl ParahumanBundle {
                 landmarks: Some(&morph.landmarks),
                 hair_color_hex: recipe.hair_color_hex(),
                 beard_color_hex: recipe.beard_color_hex(),
+                wardrobe_tints: (!recipe.wardrobe_tints.is_empty())
+                    .then_some(&recipe.wardrobe_tints),
                 build_expressions,
                 waist_surface: (!garments.waist_surface.is_empty())
                     .then_some(&garments.waist_surface),

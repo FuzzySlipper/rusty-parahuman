@@ -438,6 +438,8 @@ fn wardrobe_glb_reader_applies_node_world_transforms_and_u8_indices() {
         tris: 1,
         fit: None,
         attach: None,
+        tintable: false,
+        default_tint: None,
     };
     let piece = WardrobePiece::read(&entry, &glb).unwrap();
     assert_eq!(piece.indices, vec![0, 1, 2]);
@@ -474,6 +476,8 @@ fn belt_fitting_measures_actual_waist_band() {
         fit: Default::default(),
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: vec![
             [-0.5, -0.1, -0.5],
             [0.5, -0.1, -0.5],
@@ -510,6 +514,7 @@ fn belt_fitting_measures_actual_waist_band() {
                 landmarks: None,
                 hair_color_hex: None,
                 beard_color_hex: None,
+                wardrobe_tints: None,
                 build_expressions: false,
                 waist_surface: None,
                 waist_center_y: None,
@@ -1035,6 +1040,8 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
         },
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: belt_pos,
         uvs: belt_uv,
         indices: vec![0, 1, 2],
@@ -1051,6 +1058,7 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
             landmarks: Some(&assembled.landmarks),
             hair_color_hex: None,
             beard_color_hex: None,
+            wardrobe_tints: None,
             build_expressions: false,
             waist_surface: None,
             waist_center_y: None,
@@ -1090,6 +1098,7 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
             texture_file: None,
             nearest: false,
             color_srgb: [255, 255, 255],
+            tint_srgb: None,
             positions,
             normals: vec![0.0; nv * 3],
             uvs: vec![0.0; nv * 2],
@@ -1696,6 +1705,8 @@ fn skull_measured_hair_stays_seated_across_small_and_large_heads() {
         },
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: vec![
             [-0.5, -0.5, -0.5],
             [0.5, -0.5, -0.5],
@@ -1729,6 +1740,7 @@ fn skull_measured_hair_stays_seated_across_small_and_large_heads() {
             landmarks: None,
             hair_color_hex: None,
             beard_color_hex: None,
+            wardrobe_tints: None,
             build_expressions: false,
             waist_surface: None,
             waist_center_y: None,
@@ -1777,6 +1789,7 @@ fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
         landmarks: None,
         hair_color_hex: None,
         beard_color_hex: None,
+        wardrobe_tints: None,
         build_expressions: false,
         waist_surface: None,
         waist_center_y: None,
@@ -1816,6 +1829,8 @@ fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
         },
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: hair_pos.clone(),
         uvs: vec![[0.0, 0.0]; hair_pos.len()],
         indices: hair_idx.clone(),
@@ -1827,6 +1842,8 @@ fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
         fit: Default::default(),
         mirror: false,
         attach: None, // Uses built-in `hat` preset (`hair_policy: TuckCrown`)
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -1841,6 +1858,8 @@ fn hat_tuck_crown_keeps_hair_and_compresses_crown_only() {
             hair_policy: Some(HairPolicy::Keep),
             ..Default::default()
         }),
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -1906,6 +1925,7 @@ fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
         landmarks: Some(&assembled.landmarks),
         hair_color_hex: None,
         beard_color_hex: None,
+        wardrobe_tints: None,
         build_expressions: false,
         waist_surface: None,
         waist_center_y: None,
@@ -1931,6 +1951,8 @@ fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
             hides_slots: vec!["satchel".to_owned()],
             ..Default::default()
         }),
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -1942,6 +1964,8 @@ fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
         fit: Default::default(),
         mirror: false,
         attach: None, // Uses built-in `satchel` preset
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -1958,6 +1982,8 @@ fn custom_product_slot_mounts_and_skins_via_declarative_attach() {
             box_max_m: Some([0.06, 0.05, 0.06]),
             ..Default::default()
         }),
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.0, 0.5, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -2087,6 +2113,8 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
             sleeve: None,
             uv_layout: None,
             uv_bounds: None,
+            tintable: false,
+            default_tint: None,
         }],
     };
 
@@ -2315,6 +2343,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
                 sleeve: None,
                 uv_layout: None,
                 uv_bounds: None,
+                tintable: false,
+                default_tint: None,
             },
             GarmentTextureEntry {
                 id: "wizard-robe".to_owned(),
@@ -2331,6 +2361,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
                     v_min: 0.015,
                     v_max: 0.36,
                 }),
+                tintable: false,
+                default_tint: None,
             },
             GarmentTextureEntry {
                 id: "steel-cuirass".to_owned(),
@@ -2344,6 +2376,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
                 sleeve: None,
                 uv_layout: None,
                 uv_bounds: None,
+                tintable: false,
+                default_tint: None,
             },
             GarmentTextureEntry {
                 id: "frontier-tunic-v2".to_owned(),
@@ -2357,6 +2391,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
                 sleeve: Some("long".to_owned()),
                 uv_layout: Some("v2".to_owned()),
                 uv_bounds: None,
+                tintable: false,
+                default_tint: None,
             },
         ],
     };
@@ -2517,6 +2553,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         },
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.1, -0.1, -0.1], [0.1, -0.1, -0.1], [0.0, 0.1, 0.1]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -2531,6 +2569,8 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         },
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: vec![[-0.5, -0.1, -0.5], [0.5, -0.1, -0.5], [0.0, 0.1, 0.5]],
         uvs: vec![[0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
@@ -2545,6 +2585,7 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
         landmarks: Some(&assembled.landmarks),
         hair_color_hex: Some("#8a502b"),
         beard_color_hex: None,
+        wardrobe_tints: None,
         build_expressions: false,
         waist_surface: None,
         waist_center_y: Some(waist_y),
@@ -2581,6 +2622,7 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
             texture_file: None,
             nearest: false,
             color_srgb: [255, 255, 255],
+            tint_srgb: None,
             positions: sleeve_pos.clone(),
             normals: vec![0.0; 9],
             uvs: vec![0.0; 6],
@@ -2773,6 +2815,7 @@ fn amiga_pixel_iris_quantization_sclera_and_waist_skin_clearance() {
             texture_file: None,
             nearest: false,
             color_srgb: [255, 255, 255],
+            tint_srgb: None,
             // Vertex 0 is inside bare skin at angle 0 (r = 0.132 < skin 0.14).
             positions: vec![0.132, 1.05, 0.0, 0.0, 1.05, 0.13, -0.16, 1.05, 0.0],
             normals: vec![0.0; 9],
@@ -2931,6 +2974,8 @@ fn headless_fps_mode_culls_head_and_neck_hides_head_slots_and_exports_valid_glb(
             tris: 0,
             fit: None,
             attach: p.attach.clone(),
+            tintable: false,
+            default_tint: None,
         });
         bundle.wardrobe_pieces.push(p);
     };
@@ -3175,6 +3220,8 @@ fn face_landmark_eyewear_fitter_centers_lenses_on_eyes_and_preserves_aspect_rati
         fit: WardrobeFitSpec::default(),
         mirror: false,
         attach: None,
+        tintable: false,
+        default_tint: None,
         positions: raw_positions,
         uvs: vec![[0.0, 0.0]; 8],
         indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
@@ -3197,6 +3244,8 @@ fn face_landmark_eyewear_fitter_centers_lenses_on_eyes_and_preserves_aspect_rati
         tris: 4,
         fit: None,
         attach: None,
+        tintable: false,
+        default_tint: None,
     });
     bundle.wardrobe_pieces.push(spectacles);
 
@@ -3293,5 +3342,249 @@ fn face_landmark_eyewear_fitter_centers_lenses_on_eyes_and_preserves_aspect_rati
                 .any(|p| bundle.wardrobe_pieces[p.piece].slot == "eyewear"),
             "{label}: headless mode must omit eyewear"
         );
+    }
+}
+
+#[test]
+fn shadow_preserving_dye_tinting_and_iris_px_match_asset_studio() {
+    use parahuman_core::face_compose::{
+        compose_iris_texture, decode_png_rgba, encode_png_rgba, iris_texture_key,
+    };
+    use parahuman_core::glb::{build_character_glb, CharacterGlbOptions, GlbMaterialKind};
+    use parahuman_core::synthetic::overlay_files;
+    use parahuman_core::{dye_tint_png, dye_tint_rgb01, dye_tint_rgba};
+
+    // 1. dye_tint_rgb01 math: neutral pivot (0.58) hits exact target dye, deep
+    //    creases keep cool-umber warmth instead of crushing to black, and
+    //    high-saturation brass hardware is protected from dye washout.
+    let target = [
+        0x87u8 as f32 / 255.0,
+        0x4bu8 as f32 / 255.0,
+        0x1eu8 as f32 / 255.0,
+    ];
+    let pivot = dye_tint_rgb01(0.58, 0.58, 0.58, target[0], target[1], target[2]);
+    for ch in 0..3 {
+        assert!(
+            (pivot[ch] - target[ch]).abs() < 1e-3,
+            "neutral pivot 0.58 must map to target dye ({pivot:?} vs {target:?})"
+        );
+    }
+    // Deep crease on a dark navy dye keeps cool-umber lift (non-zero, warmer than flat multiply).
+    let crease = dye_tint_rgb01(0.18, 0.18, 0.18, 0.10, 0.14, 0.24);
+    assert!(
+        crease[0] > 0.04 && crease[1] > 0.035 && crease[2] > 0.04,
+        "deep crease must retain cool-umber lift rather than crushing to black: {crease:?}"
+    );
+    // High-saturation brass button (#d4a238 -> sat ~0.73 > 0.68) stays untouched under navy dye.
+    let brass = [212.0 / 255.0, 162.0 / 255.0, 56.0 / 255.0];
+    let brass_tinted = dye_tint_rgb01(brass[0], brass[1], brass[2], 0.10, 0.16, 0.28);
+    for ch in 0..3 {
+        assert!(
+            (brass_tinted[ch] - brass[ch]).abs() < 1e-3,
+            "high-saturation brass hardware must stay protected ({brass_tinted:?} vs {brass:?})"
+        );
+    }
+    // Transparent pixels and pure white target are no-ops.
+    let mut px = vec![148, 148, 148, 0, 148, 148, 148, 255];
+    dye_tint_rgba(&mut px, [255, 255, 255]);
+    assert_eq!(px, vec![148, 148, 148, 0, 148, 148, 148, 255]);
+    dye_tint_rgba(&mut px, [0x87, 0x4b, 0x1e]);
+    assert_eq!(&px[0..4], &[148, 148, 148, 0]);
+    assert!((i16::from(px[4]) - 0x87).abs() <= 2);
+    assert!((i16::from(px[5]) - 0x4b).abs() <= 2);
+    assert!((i16::from(px[6]) - 0x1e).abs() <= 2);
+
+    let png = encode_png_rgba(2, 1, &[148, 148, 148, 255, 212, 162, 56, 255]);
+    let tinted_png = dye_tint_png("test.png", &png, [0x87, 0x4b, 0x1e]).unwrap();
+    let (w, h, dec) = decode_png_rgba("test.png", &tinted_png).unwrap();
+    assert_eq!((w, h), (2, 1));
+    assert!((i16::from(dec[0]) - 0x87).abs() <= 2);
+    assert_eq!(&dec[4..7], &[212, 162, 56]);
+
+    // 2. Garment & wardrobe tint precedence (`garmentTints` -> `outfit.*Color` ->
+    //    `defaultTint`; `wardrobeTints` -> `hairColor`/`beardColor` -> `defaultTint`)
+    //    and GLB embedded PNG dye tinting.
+    let mut bundle = load();
+    let overlay = overlay_files();
+    bundle
+        .extend_with_overlay(|path| overlay.get(path).cloned())
+        .unwrap();
+
+    // Mark overlay's `synth-tunic` tintable with defaultTint `#2f4752`, and
+    // overlay's `hat/synth-hat` tintable with defaultTint `#4b4336`.
+    if let Some(t) = bundle
+        .garments
+        .textures
+        .iter_mut()
+        .find(|t| t.id == "synth-tunic")
+    {
+        t.tintable = true;
+        t.default_tint = Some("#2f4752".to_owned());
+    }
+    if let Some(hat) = bundle
+        .wardrobe_pieces
+        .iter_mut()
+        .find(|p| p.slot == "hat" && p.id == "synth-hat")
+    {
+        hat.tintable = true;
+        hat.default_tint = Some("#4b4336".to_owned());
+    }
+
+    // 2a. Explicit garmentTints + wardrobeTints override defaults and outfit.*Color.
+    let mut r1 = CharacterRecipe::default();
+    r1.params.insert("outfit.top".to_owned(), "tunic".into());
+    r1.params
+        .insert("outfit.topColor".to_owned(), "#112233".into());
+    r1.params
+        .insert("outfit.bottom".to_owned(), "long-skirt".into());
+    r1.garment_textures
+        .insert("top".to_owned(), "synth-tunic".to_owned());
+    r1.garment_textures
+        .insert("bottom".to_owned(), "synth-skirt".to_owned());
+    r1.garment_tints
+        .insert("top".to_owned(), "#874b1e".to_owned());
+    r1.garment_tints
+        .insert("bottom".to_owned(), "#874b1e".to_owned()); // non-tintable -> ignored
+    r1.wardrobe.insert("hat".to_owned(), "synth-hat".to_owned());
+    r1.wardrobe_tints
+        .insert("hat".to_owned(), "#6c3620".to_owned());
+
+    let mut ch1 = bundle.assemble(&r1, options()).unwrap();
+    let tunic1 = ch1.garments.rigid.iter().find(|g| g.slot == "top").unwrap();
+    assert_eq!(tunic1.tint_srgb, Some([0x87, 0x4b, 0x1e]));
+    let skirt1 = ch1
+        .garments
+        .rigid
+        .iter()
+        .find(|g| g.slot == "bottom")
+        .unwrap();
+    assert_eq!(
+        skirt1.tint_srgb, None,
+        "non-tintable garment texture must remain untinted"
+    );
+    let hat1 = ch1
+        .wardrobe
+        .parts
+        .iter()
+        .find(|p| bundle.wardrobe_pieces[p.piece].slot == "hat")
+        .unwrap();
+    assert_eq!(hat1.tint_srgb, Some([0x6c, 0x36, 0x20]));
+
+    // 2b. Fallback: clearing garmentTints falls back to outfit.topColor, then defaultTint;
+    //     clearing wardrobeTints falls back to piece.default_tint.
+    let mut r2 = r1.clone();
+    r2.garment_tints.clear();
+    r2.wardrobe_tints.clear();
+    assert_ne!(
+        r1.cache_key(),
+        r2.cache_key(),
+        "garmentTints / wardrobeTints must affect recipe cache_key"
+    );
+    let ch2 = bundle.assemble(&r2, options()).unwrap();
+    assert_eq!(
+        ch2.garments
+            .rigid
+            .iter()
+            .find(|g| g.slot == "top")
+            .unwrap()
+            .tint_srgb,
+        Some([0x11, 0x22, 0x33])
+    );
+    assert_eq!(
+        ch2.wardrobe
+            .parts
+            .iter()
+            .find(|p| bundle.wardrobe_pieces[p.piece].slot == "hat")
+            .unwrap()
+            .tint_srgb,
+        Some([0x4b, 0x43, 0x36])
+    );
+
+    let mut r3 = r2.clone();
+    r3.params.remove("outfit.topColor");
+    let ch3 = bundle.assemble(&r3, options()).unwrap();
+    assert_eq!(
+        ch3.garments
+            .rigid
+            .iter()
+            .find(|g| g.slot == "top")
+            .unwrap()
+            .tint_srgb,
+        Some([0x2f, 0x47, 0x52])
+    );
+
+    // 2c. build_character_glb exposes tint_srgb on GlbMaterialKind::Garment and
+    //     embeds shadow-preserving tinted PNG bytes (neutral baseColorFactor).
+    let rig = fit_rest(&mut ch1.body, &ch1.skinning, &t_pose()).unwrap();
+    rig.repose_worn(&mut ch1.wardrobe);
+    rig.repose_garments(&mut ch1.garments);
+    let built = build_character_glb(CharacterGlbOptions {
+        body: &ch1.body,
+        skinning: &ch1.skinning,
+        rig: &rig,
+        surface: BodySurface::Color([0.8, 0.65, 0.55, 1.0]),
+        worn: &ch1.wardrobe,
+        pieces: &bundle.wardrobe_pieces,
+        piece_textures: true,
+        face: None,
+        eyes: None,
+        iris_png: None,
+        iris_nearest: true,
+        garments: Some(&ch1.garments),
+        garment_textures: Some(bundle.garment_textures()),
+    });
+    assert!(built.materials.iter().any(|m| matches!(
+        &m.kind,
+        GlbMaterialKind::Garment {
+            slot,
+            tint_srgb: Some([0x87, 0x4b, 0x1e]),
+            ..
+        } if slot == "top"
+    )));
+
+    // 3. faceLayers.irisPx override (e.g. irisPx=9 produces 9x9 quantized blocks
+    //    and a distinct iris_texture_key from default 18).
+    let mut r_iris9 = CharacterRecipe::default();
+    r_iris9.face_layers.skin_mode = "amiga-pixel".to_owned();
+    r_iris9.face_layers.iris_px = Some(9);
+    let mut r_iris18 = r_iris9.clone();
+    r_iris18.face_layers.iris_px = None;
+    assert_ne!(
+        iris_texture_key(&r_iris9, 128),
+        iris_texture_key(&r_iris18, 128)
+    );
+    let layers = BTreeMap::new();
+    let faces = FacesIndex::default();
+    let tex9 = compose_iris_texture(&layers, &faces, &r_iris9, 128, None).unwrap();
+    let tex18 = compose_iris_texture(&layers, &faces, &r_iris18, 128, None).unwrap();
+    assert!(tex9.nearest);
+    assert_ne!(tex9.rgba, tex18.rgba);
+    // Verify 9x9 block uniformity.
+    for sy in 0..9usize {
+        for sx in 0..9usize {
+            let mut first: Option<[u8; 4]> = None;
+            for y in 0..128usize {
+                if ((y * 9) / 128).min(8) != sy {
+                    continue;
+                }
+                for x in 0..128usize {
+                    if ((x * 9) / 128).min(8) != sx {
+                        continue;
+                    }
+                    let i = (y * 128 + x) * 4;
+                    let c = [
+                        tex9.rgba[i],
+                        tex9.rgba[i + 1],
+                        tex9.rgba[i + 2],
+                        tex9.rgba[i + 3],
+                    ];
+                    if let Some(exp) = first {
+                        assert_eq!(c, exp, "irisPx=9 block ({sx},{sy}) must be uniform");
+                    } else {
+                        first = Some(c);
+                    }
+                }
+            }
+        }
     }
 }

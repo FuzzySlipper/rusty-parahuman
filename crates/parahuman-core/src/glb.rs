@@ -9,6 +9,7 @@ use crate::eyes::Eyeballs;
 use crate::garments::FittedGarments;
 use crate::morph::BodyMeshData;
 use crate::rest::{Face, FittedRig};
+use crate::tint::dye_tint_png;
 use crate::wardrobe::{WardrobePiece, Worn};
 
 const ARRAY_BUFFER: u32 = 34962;
@@ -83,6 +84,7 @@ pub enum GlbMaterialKind {
         texture_file: Option<String>,
         nearest: bool,
         color_srgb: [u8; 3],
+        tint_srgb: Option<[u8; 3]>,
     },
 }
 
@@ -453,15 +455,30 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
     for entry in &material_entries {
         let piece = &pieces[entry.piece];
         let surface = &piece.material;
-        // Matches Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`
-        // (`mat.color.set(tintHex)`): runtime beard tint replaces the material's
-        // baseColorFactor RGB (preserving alpha) rather than multiplying it.
-        let base_color = match entry.tint_srgb {
-            Some(rgb) => {
-                let lin = srgb_to_linear_rgb(rgb);
-                [lin[0], lin[1], lin[2], surface.base_color[3]]
+        let name = format!("{}/{}", piece.slot, piece.id);
+        let tinted_png = match (
+            surface.texture.as_ref().filter(|_| piece_textures),
+            entry.tint_srgb,
+        ) {
+            (Some(image), Some(rgb)) if image.mime_type == "image/png" => {
+                dye_tint_png(&name, &image.bytes, rgb)
             }
-            None => surface.base_color,
+            _ => None,
+        };
+        // Matches Asset Studio `packages/editors/src/parahuman-wardrobe.ts::mountWardrobeOnHuman`:
+        // textured tintable pieces apply shadow-preserving `dyeTintRgb01` to the
+        // PNG (keeping baseColorFactor neutral white); untextured or non-PNG
+        // pieces replace baseColorFactor RGB directly.
+        let base_color = if tinted_png.is_some() {
+            [1.0, 1.0, 1.0, surface.base_color[3]]
+        } else {
+            match entry.tint_srgb {
+                Some(rgb) => {
+                    let lin = srgb_to_linear_rgb(rgb);
+                    [lin[0], lin[1], lin[2], surface.base_color[3]]
+                }
+                None => surface.base_color,
+            }
         };
         let mut pbr = json!({
             "baseColorFactor": base_color,
@@ -470,15 +487,15 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         });
         if let Some(image) = surface.texture.as_ref().filter(|_| piece_textures) {
             let filter = if image.nearest { NEAREST } else { LINEAR };
+            let bytes = tinted_png.as_deref().unwrap_or(&image.bytes);
             let index = texture(
                 &mut bin,
-                &image.bytes,
+                bytes,
                 &image.mime_type,
                 json!({ "magFilter": filter, "minFilter": filter }),
             );
             pbr["baseColorTexture"] = json!({ "index": index });
         }
-        let name = format!("{}/{}", piece.slot, piece.id);
         material_table.push(GlbMaterialSlot {
             slot: materials.len() as u32,
             name: name.clone(),
@@ -570,10 +587,12 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             });
             if let (Some(file), Some(tex_map)) = (&g.texture_file, garment_textures) {
                 if let Some(bytes) = tex_map.get(file) {
+                    let tinted = g.tint_srgb.and_then(|rgb| dye_tint_png(file, bytes, rgb));
+                    let active_bytes = tinted.as_deref().unwrap_or(bytes);
                     let filter = if g.nearest { NEAREST } else { LINEAR };
                     let index = texture(
                         &mut bin,
-                        bytes,
+                        active_bytes,
                         "image/png",
                         json!({
                             "magFilter": filter,
@@ -595,6 +614,7 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
                     texture_file: g.texture_file.clone(),
                     nearest: g.nearest,
                     color_srgb: g.color_srgb,
+                    tint_srgb: g.tint_srgb,
                 },
             });
             materials.push(json!({

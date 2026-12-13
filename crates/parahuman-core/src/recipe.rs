@@ -54,6 +54,10 @@ pub struct FaceLayerSelection {
     pub facial_hair_color: String,
     #[serde(default = "default_true")]
     pub nearest: bool,
+    /// Optional quantized iris grid resolution in `amiga-pixel` mode (default `18`,
+    /// clamped `4..=64`; e.g. `9` for 256px pixel registers).
+    #[serde(rename = "irisPx", default)]
+    pub iris_px: Option<u32>,
 }
 
 fn default_skin_mode() -> String {
@@ -79,6 +83,7 @@ impl Default for FaceLayerSelection {
             complexion_color: String::new(),
             facial_hair_color: String::new(),
             nearest: true,
+            iris_px: None,
         }
     }
 }
@@ -106,8 +111,16 @@ pub struct CharacterRecipe {
     pub face_layers: FaceLayerSelection,
     #[serde(rename = "garmentTextures", default)]
     pub garment_textures: BTreeMap<String, String>,
+    /// Optional per-slot hex dye tints (`"top"`, `"bottom"`, `"armor"`, `"cloak"`)
+    /// applied via shadow-preserving dye tinting on `"tintable": true` garment textures.
+    #[serde(rename = "garmentTints", default)]
+    pub garment_tints: BTreeMap<String, String>,
     #[serde(default)]
     pub wardrobe: BTreeMap<String, String>,
+    /// Optional per-slot hex dye tints (`"hat"`, `"neck"`, `"hair"`, `"beard"`, etc.)
+    /// applied via shadow-preserving dye tinting on `"tintable": true` wardrobe pieces.
+    #[serde(rename = "wardrobeTints", default)]
+    pub wardrobe_tints: BTreeMap<String, String>,
     /// Optional cloth-capable slots (`"cloak"`, `"skirt"`, `"robe"`, `"tunic"`)
     /// opted into soft-body simulation instead of rigid Mixamo baking.
     /// Empty by default (every slot bakes rigidly with full Mixamo-22 skinning).
@@ -141,7 +154,9 @@ impl Default for CharacterRecipe {
             params: BTreeMap::new(),
             face_layers: FaceLayerSelection::default(),
             garment_textures: BTreeMap::new(),
+            garment_tints: BTreeMap::new(),
             wardrobe: BTreeMap::new(),
+            wardrobe_tints: BTreeMap::new(),
             soft_slots: Vec::new(),
         }
     }
@@ -420,7 +435,9 @@ pub fn generate_npc(
         params,
         face_layers,
         garment_textures,
+        garment_tints: BTreeMap::new(),
         wardrobe: eq_wardrobe,
+        wardrobe_tints: BTreeMap::new(),
         soft_slots: Vec::new(),
     }
 }

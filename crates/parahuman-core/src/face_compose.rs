@@ -249,6 +249,7 @@ pub fn iris_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
         "irises": recipe.face_layers.irises,
         "skinMode": recipe.face_layers.skin_mode,
         "nearest": recipe.face_layers.nearest,
+        "irisPx": recipe.face_layers.iris_px,
     });
     crate::recipe::fnv1a(inputs.to_string().as_bytes())
 }
@@ -270,12 +271,14 @@ fn quantize_bayer_amiga(rgba: &mut [u8], size: u32, levels: u32) {
     }
 }
 
-/// Downsamples a `size × size` RGBA iris buffer to `AMIGA_IRIS_QUANT_SIZE²` via
-/// box averaging, applies Bayer-16 quantization, and nearest-upsamples back to
-/// `size × size`, matching Asset Studio `packages/editors/src/parahuman-faces.ts::applyFaceLayersLive`
-/// and `workers/py/vdtm_math/face_layers.py::compose`.
-fn pixelate_iris_amiga(rgba: &mut [u8], size: u32) {
-    let q_size = AMIGA_IRIS_QUANT_SIZE;
+/// Downsamples a `size × size` RGBA iris buffer to `q_size²` (default
+/// `AMIGA_IRIS_QUANT_SIZE = 18`, overrideable via `faceLayers.irisPx` clamped
+/// `4..=64`) via box averaging, applies Bayer-16 quantization, and
+/// nearest-upsamples back to `size × size`, matching Asset Studio
+/// `packages/editors/src/parahuman-faces.ts::applyFaceLayersLive` and
+/// `workers/py/vdtm_math/face_layers.py::compose`.
+fn pixelate_iris_amiga(rgba: &mut [u8], size: u32, q_size: u32) {
+    let q_size = q_size.clamp(4, 64);
     let mut small = vec![255u8; (q_size * q_size * 4) as usize];
     for sy in 0..q_size {
         let y0 = (sy * size) / q_size;
@@ -337,6 +340,11 @@ pub fn compose_iris_texture(
         [77, 120, 176],
     );
     let amiga_pixel = recipe.face_layers.skin_mode == "amiga-pixel";
+    let iris_q_size = recipe
+        .face_layers
+        .iris_px
+        .unwrap_or(AMIGA_IRIS_QUANT_SIZE)
+        .clamp(4, 64);
     let nearest = recipe.face_layers.nearest || amiga_pixel;
 
     let mut rgba = vec![255u8; (size * size * 4) as usize];
@@ -373,7 +381,7 @@ pub fn compose_iris_texture(
                 }
             }
             if amiga_pixel {
-                pixelate_iris_amiga(&mut rgba, size);
+                pixelate_iris_amiga(&mut rgba, size, iris_q_size);
             }
             return Ok(RgbaTexture {
                 width: size,
@@ -431,7 +439,7 @@ pub fn compose_iris_texture(
     }
 
     if amiga_pixel {
-        pixelate_iris_amiga(&mut rgba, size);
+        pixelate_iris_amiga(&mut rgba, size, iris_q_size);
     }
 
     Ok(RgbaTexture {

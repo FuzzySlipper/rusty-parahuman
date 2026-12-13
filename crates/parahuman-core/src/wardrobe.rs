@@ -8,7 +8,7 @@
 //! rides its joint rigidly. Boots blend smoothly from the foot to the shin over
 //! the ankle so the toe follows the foot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -59,6 +59,12 @@ pub struct WardrobePiece {
     pub fit: WardrobeFitSpec,
     pub mirror: bool,
     pub attach: Option<WardrobeAttachSpec>,
+    /// Whether this piece accepts runtime shadow-preserving dye tinting
+    /// (`entry.tintable || entry.fit.tintable`).
+    pub tintable: bool,
+    /// Optional default hex dye swatch when `tintable` is true and no explicit
+    /// recipe tint is supplied.
+    pub default_tint: Option<String>,
     pub positions: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
@@ -137,10 +143,13 @@ impl WardrobePiece {
         if indices.is_empty() || indices.iter().any(|&i| i as usize >= positions.len()) {
             return Err(fail("no triangles"));
         }
+        let fit = entry.fit.clone().unwrap_or_default();
         Ok(Self {
             slot: entry.slot.clone(),
             id: entry.id.clone(),
-            fit: entry.fit.clone().unwrap_or_default(),
+            tintable: entry.tintable || fit.tintable,
+            default_tint: entry.default_tint.clone(),
+            fit,
             mirror: entry.mirror,
             attach: entry.attach.clone(),
             positions,
@@ -231,6 +240,9 @@ pub struct BodyRest<'a> {
     pub hair_color_hex: Option<&'a str>,
     /// Optional hex color for tintable beard pieces (`facialHairColor` / `style.hairColor`).
     pub beard_color_hex: Option<&'a str>,
+    /// Optional per-slot hex dye tints (`recipe.wardrobe_tints`) applied to
+    /// `"tintable": true` wardrobe pieces (hats, cravats, wigs, beards, etc.).
+    pub wardrobe_tints: Option<&'a BTreeMap<String, String>>,
     /// Whether to generate facial morph target deltas for fitted 3D beards.
     pub build_expressions: bool,
     /// Optional outer torso/garment vertices (`verts * 3`) so belts measure
@@ -624,6 +636,31 @@ pub fn is_head_mounted_piece(piece: &WardrobePiece) -> bool {
     }
 }
 
+/// Resolves the runtime sRGB dye swatch for a tintable wardrobe piece,
+/// matching Asset Studio `packages/editors/src/parahuman-wardrobe.ts::resolveSlotTint`:
+/// `wardrobeTints[slot]` -> `hairColor`/`beardColor` (for `hair`/`beard`) ->
+/// `piece.default_tint`. Pure white `#ffffff` is treated as an explicit no-op.
+fn resolve_slot_tint(piece: &WardrobePiece, body: &BodyRest<'_>) -> Option<[u8; 3]> {
+    if !(piece.tintable || piece.fit.tintable) {
+        return None;
+    }
+    let explicit = body
+        .wardrobe_tints
+        .and_then(|m| m.get(&piece.slot))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hex = explicit
+        .or(match piece.slot.as_str() {
+            "hair" => body.hair_color_hex,
+            "beard" => body.beard_color_hex,
+            _ => None,
+        })
+        .or(piece.default_tint.as_deref())?;
+    let rgb = parse_hex_rgb_opt(hex)?;
+    (rgb != [255, 255, 255]).then_some(rgb)
+}
+
 /// Fits `equipped` pieces (indices into `pieces`) to `body`.
 ///
 /// Supports specialized fitters for `boots`, `bracers`, `pauldrons`, `belt`,
@@ -700,6 +737,7 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
         if suppressed_slots.contains(&piece.slot) {
             continue;
         }
+        let slot_tint = resolve_slot_tint(piece, body);
         let make_part = |side, mut geometry: Geometry, joint: u16| {
             geometry.finish();
             let count = geometry.positions.len();
@@ -712,7 +750,7 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                 indices: geometry.indices,
                 joints_4: vec![[joint, 0, 0, 0]; count],
                 weights_4: vec![[1.0, 0.0, 0.0, 0.0]; count],
-                tint_srgb: None,
+                tint_srgb: slot_tint,
                 morph_targets: Vec::new(),
             }
         };
@@ -832,11 +870,7 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                         active_tuck_scale,
                     );
                 }
-                let mut part = make_part(None, fitted, head.0);
-                if piece.fit.tintable {
-                    part.tint_srgb = body.hair_color_hex.and_then(parse_hex_rgb_opt);
-                }
-                worn.parts.push(part);
+                worn.parts.push(make_part(None, fitted, head.0));
             }
             "beard" => {
                 let Some(head) = body.joint("mixamorig:Head") else {
@@ -844,9 +878,6 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
                 };
                 let (target, anchors) = measure_beard_target_box(body, head.1, hs);
                 let mut part = make_part(None, fit_box(piece, target, hs), head.0);
-                if piece.fit.tintable {
-                    part.tint_srgb = body.beard_color_hex.and_then(parse_hex_rgb_opt);
-                }
                 if body.build_expressions {
                     if let Some(anchors) = anchors {
                         part.morph_targets =

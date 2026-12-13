@@ -89,6 +89,14 @@ pub struct GarmentTextureEntry {
     /// Optional vertical UV span for remapping legacy `"v1"` textures onto canonical shells.
     #[serde(rename = "uvBounds", default)]
     pub uv_bounds: Option<GarmentUvBounds>,
+    /// When `true`, neutral-silver / desaturated garment sheets accept runtime
+    /// shadow-preserving dye tinting (`garmentTints[slot]` -> `outfit.<slot>Color` -> `defaultTint`).
+    #[serde(default)]
+    pub tintable: bool,
+    /// Optional default hex dye swatch when `tintable` is `true` and the recipe
+    /// provides neither `garmentTints[slot]` nor `outfit.<slot>Color`.
+    #[serde(rename = "defaultTint", default)]
+    pub default_tint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -267,6 +275,13 @@ pub struct WardrobeIndexEntry {
     pub fit: Option<WardrobeFitSpec>,
     #[serde(default)]
     pub attach: Option<WardrobeAttachSpec>,
+    /// When `true`, this piece accepts runtime shadow-preserving dye tinting
+    /// (`wardrobeTints[slot]` -> hair/beard color -> `defaultTint`).
+    #[serde(default)]
+    pub tintable: bool,
+    /// Optional default hex dye swatch for `tintable` wardrobe pieces (e.g. felt hats, cravats).
+    #[serde(rename = "defaultTint", default)]
+    pub default_tint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -296,20 +311,26 @@ impl WardrobeIndex {
     ) -> Result<Self> {
         let mut idx: Self = serde_json::from_slice(raw)?;
         for p in &mut idx.pieces {
-            if p.fit.is_none() || p.attach.is_none() {
-                if let Some(meta_bytes) = p.meta.as_deref().and_then(&mut meta) {
-                    #[derive(Deserialize)]
-                    struct PieceMeta {
-                        fit: Option<WardrobeFitSpec>,
-                        attach: Option<WardrobeAttachSpec>,
+            if let Some(meta_bytes) = p.meta.as_deref().and_then(&mut meta) {
+                #[derive(Deserialize)]
+                struct PieceMeta {
+                    fit: Option<WardrobeFitSpec>,
+                    attach: Option<WardrobeAttachSpec>,
+                    #[serde(default)]
+                    tintable: bool,
+                    #[serde(rename = "defaultTint", default)]
+                    default_tint: Option<String>,
+                }
+                if let Ok(pm) = serde_json::from_slice::<PieceMeta>(meta_bytes.as_ref()) {
+                    if p.fit.is_none() {
+                        p.fit = pm.fit;
                     }
-                    if let Ok(pm) = serde_json::from_slice::<PieceMeta>(meta_bytes.as_ref()) {
-                        if p.fit.is_none() {
-                            p.fit = pm.fit;
-                        }
-                        if p.attach.is_none() {
-                            p.attach = pm.attach;
-                        }
+                    if p.attach.is_none() {
+                        p.attach = pm.attach;
+                    }
+                    p.tintable |= pm.tintable;
+                    if p.default_tint.is_none() {
+                        p.default_tint = pm.default_tint;
                     }
                 }
             }
