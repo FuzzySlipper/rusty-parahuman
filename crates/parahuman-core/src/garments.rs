@@ -430,10 +430,14 @@ pub(crate) fn fit_garments_with_skin_cage(
                 // `cloak:tabard`, `cloak:apron`) must never skin to arm/shoulder/leg
                 // joints: lifting arms from A-pose to T-pose (or swinging them in walk
                 // clips) otherwise drags the sides outward like wings. Fitted coats
-                // (`cloak:coat`) and waistcoats (`cloak:waistcoat`) keep their packed
-                // rolled-up shoulder/arm/upper-leg weights so coat sleeves follow the
-                // arms and waistcoat shoulder straps lift with inner shirts in T-pose.
-                if slot == "cloak" && template.garment != "coat" && template.garment != "waistcoat"
+                // (`cloak:coat`), waistcoats (`cloak:waistcoat`), and shoulder-draping
+                // ponchos (`cloak:poncho`) keep their packed upper-body/deltoid weights
+                // so coat sleeves, waistcoat shoulder straps, and poncho shoulder caps
+                // follow the upper arms cleanly in T-pose and walk cycles.
+                if slot == "cloak"
+                    && template.garment != "coat"
+                    && template.garment != "waistcoat"
+                    && template.garment != "poncho"
                 {
                     restrict_to_torso_joints(&mut joints_4, &mut weights_4, &skinning.joint_ids);
                 } else if slot == "cloak" && template.garment == "coat" {
@@ -850,7 +854,9 @@ fn resolve_slot_garment<'a>(
     let mut garment_kind = if has_explicit_param {
         match (slot, param_val) {
             ("armor", "plate") => "cuirass",
-            ("cloak", "long" | "short" | "tabard" | "coat" | "waistcoat" | "apron") => "cloak",
+            ("cloak", "long" | "short" | "tabard" | "poncho" | "coat" | "waistcoat" | "apron") => {
+                "cloak"
+            }
             ("bottom", "jeans") => "trousers",
             ("bottom", "long-skirt") => "skirt",
             _ => param_val,
@@ -858,7 +864,7 @@ fn resolve_slot_garment<'a>(
     } else {
         let entry = tex_entry?;
         match (slot, entry.garment.as_str()) {
-            ("cloak", "coat" | "waistcoat" | "apron") => "cloak",
+            ("cloak", "poncho" | "coat" | "waistcoat" | "apron") => "cloak",
             (_, g) => g,
         }
     };
@@ -907,10 +913,12 @@ fn resolve_slot_garment<'a>(
         "cloak" => match param_val {
             "short" => "short",
             "tabard" => "tabard",
+            "poncho" => "poncho",
             "coat" => "coat",
             "waistcoat" => "waistcoat",
             "apron" => "apron",
             _ => match tex_entry.map(|e| e.garment.as_str()) {
+                Some("poncho") => "poncho",
                 Some("coat") => "coat",
                 Some("waistcoat") => "waistcoat",
                 Some("apron") => "apron",

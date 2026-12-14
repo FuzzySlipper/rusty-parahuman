@@ -2094,6 +2094,7 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
     for (id, g, s, v, j) in [
         ("tunic:folded", "tunic", "top", "folded", spine2_j),
         ("shirt:folded", "shirt", "top", "folded", spine2_j),
+        ("cloak:poncho", "poncho", "cloak", "poncho", larm_j),
         ("cloak:coat", "coat", "cloak", "coat", larm_j),
         ("cloak:waistcoat", "waistcoat", "cloak", "waistcoat", larm_j),
         ("cloak:apron", "apron", "cloak", "apron", larm_j),
@@ -2106,24 +2107,42 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
     };
     let catalog = GarmentsIndex {
         schema: "parahuman-garments-index/1".to_owned(),
-        textures: vec![GarmentTextureEntry {
-            id: "frock-coat-wool".to_owned(),
-            garment: "coat".to_owned(),
-            slot: "cloak".to_owned(),
-            label: None,
-            file: "coat/frock.png".to_owned(),
-            pixelated: false,
-            tags: vec![],
-            shell: None,
-            sleeve: None,
-            uv_layout: None,
-            uv_bounds: None,
-            tintable: false,
-            default_tint: None,
-        }],
+        textures: vec![
+            GarmentTextureEntry {
+                id: "frock-coat-wool".to_owned(),
+                garment: "coat".to_owned(),
+                slot: "cloak".to_owned(),
+                label: None,
+                file: "coat/frock.png".to_owned(),
+                pixelated: false,
+                tags: vec![],
+                shell: None,
+                sleeve: None,
+                uv_layout: None,
+                uv_bounds: None,
+                tintable: false,
+                default_tint: None,
+            },
+            GarmentTextureEntry {
+                id: "frontier-serape-poncho".to_owned(),
+                garment: "poncho".to_owned(),
+                slot: "cloak".to_owned(),
+                label: None,
+                file: "poncho/serape.png".to_owned(),
+                pixelated: false,
+                tags: vec![],
+                shell: None,
+                sleeve: None,
+                uv_layout: None,
+                uv_bounds: None,
+                tintable: false,
+                default_tint: None,
+            },
+        ],
     };
 
     for (top, cloak_style, expect_top_id, expect_cloak_id, keeps_arm) in [
+        ("shirt", "poncho", "shirt:folded", "cloak:poncho", true),
         ("shirt", "coat", "shirt:folded", "cloak:coat", true),
         (
             "tunic",
@@ -2191,22 +2210,36 @@ fn folded_collar_and_coat_waistcoat_apron_garments_resolve_and_refit() {
         }
     }
 
-    // Texture-only cloak recipe with garment="coat" also resolves cloak:coat.
-    let mut tex_only = CharacterRecipe::default();
-    tex_only
-        .garment_textures
-        .insert("cloak".to_owned(), "frock-coat-wool".to_owned());
-    let fitted = fit_garments(
-        &pack,
-        &catalog,
-        &bundle.mesh,
-        &assembled.body.positions,
-        &assembled.skinning,
-        &tex_only,
-        Lod::Medium,
-        &[],
-    );
-    assert!(fitted.rigid.iter().any(|g| g.id == "cloak:coat"));
+    // Texture-only cloak recipes with garment="coat" or "poncho" resolve their shells
+    // and preserve upper-body/deltoid weights.
+    for (tex_id, expect_id) in [
+        ("frock-coat-wool", "cloak:coat"),
+        ("frontier-serape-poncho", "cloak:poncho"),
+    ] {
+        let mut tex_only = CharacterRecipe::default();
+        tex_only
+            .garment_textures
+            .insert("cloak".to_owned(), tex_id.to_owned());
+        let fitted = fit_garments(
+            &pack,
+            &catalog,
+            &bundle.mesh,
+            &assembled.body.positions,
+            &assembled.skinning,
+            &tex_only,
+            Lod::Medium,
+            &[],
+        );
+        let cloak = fitted
+            .rigid
+            .iter()
+            .find(|g| g.id == expect_id)
+            .unwrap_or_else(|| panic!("{tex_id} should resolve {expect_id}"));
+        assert!(
+            cloak.joints_4.iter().any(|js| js[0] == u16::from(larm_j)),
+            "{expect_id} must keep packed upper-body/deltoid shoulder weights"
+        );
+    }
 }
 
 #[test]
