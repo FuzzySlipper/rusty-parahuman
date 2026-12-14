@@ -78,11 +78,10 @@ for all Engine and product runtime content applies here.
   `docs/CONTRACT.md`, and check the Engine against the new commit with a real
   bundle before its pin moves: Engine CI only sees the synthetic bundle.
 - When moving the Engine's `parahuman-core` pin, run
-  `cargo +stable update -p parahuman-core` (not an older default toolchain) and
-  verify `git diff Cargo.lock` only touches `parahuman-core` — older Cargo
-  resolvers can silently downgrade `syn 3.0.9` on Windows-only DLSS crates
-  (`bindgen 0.73.2`) and break `rusty-windows-pairs.service` while Linux CI
-  stays green.
+  `cargo update -p parahuman-core` using the repo's pinned `rust-toolchain.toml`
+  and verify `git diff Cargo.lock` only touches `parahuman-core` (and run
+  `python3 scripts/dependency_boundary_check.py`) so Windows-only DLSS crates
+  (`bindgen 0.73.2`) never drift out of sync with `prettyplease`/`syn`.
 
 ## Character data
 
