@@ -578,6 +578,11 @@ pub fn evaluate_morph(
         "eyes.size.incr",
         recipe.param_f32("head.eyeSize", 0.0),
     );
+    // Bilateral fingertip claw/talon taper (`packages/parahuman/src/kernel/morph.ts`).
+    let hand_claws = clamp01(recipe.param_f32("body.handClaws", 0.0));
+    if hand_claws > 1e-4 {
+        detail.push(("hand.claws".to_owned(), hand_claws));
+    }
     for (id, w) in detail {
         apply_target(&mut pos, detail_bank, &id, w);
     }

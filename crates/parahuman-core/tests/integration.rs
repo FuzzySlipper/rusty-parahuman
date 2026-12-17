@@ -1488,4 +1488,77 @@ fn bundle_end_to_end_when_present() {
         assert_eq!(built.joint_ids.len(), 57);
         assert!(built.bytes.len() > 20_000);
     }
+
+    // Real-bundle check for `body.handClaws` -> `hand.claws` detail target (when present in `./data`).
+    if bundle.targets_detail.targets.contains_key("hand.claws") {
+        let mut r_base = parahuman_core::CharacterRecipe::default();
+        r_base
+            .params
+            .insert("body.handClaws".to_owned(), serde_json::json!(0.0));
+        let mut r_claw = r_base.clone();
+        r_claw
+            .params
+            .insert("body.handClaws".to_owned(), serde_json::json!(1.0));
+        let base_ch = bundle
+            .assemble(
+                &r_base,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: false,
+                    ..AssembleOptions::default()
+                },
+            )
+            .unwrap();
+        let claw_ch = bundle
+            .assemble(
+                &r_claw,
+                AssembleOptions {
+                    lod: Lod::Medium,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: false,
+                    ..AssembleOptions::default()
+                },
+            )
+            .unwrap();
+        let mut moved_l = 0usize;
+        let mut moved_r = 0usize;
+        let mut max_non_hand = 0.0f32;
+        for (v, (&reg, (p0, p1))) in base_ch
+            .body
+            .regions
+            .iter()
+            .zip(
+                base_ch
+                    .body
+                    .positions
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(claw_ch.body.positions.as_chunks::<3>().0.iter()),
+            )
+            .enumerate()
+        {
+            let _ = v;
+            let d = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
+                .sqrt();
+            if reg == 5 && d > 0.002 {
+                moved_l += 1;
+            } else if reg == 6 && d > 0.002 {
+                moved_r += 1;
+            } else if reg != 5 && reg != 6 {
+                max_non_hand = max_non_hand.max(d);
+            }
+        }
+        assert!(
+            moved_l > 50 && moved_r > 50,
+            "body.handClaws=1 must displace both hands (moved_l={moved_l}, moved_r={moved_r})"
+        );
+        assert!(
+            max_non_hand < 1e-4,
+            "body.handClaws must not displace non-hand regions (max={max_non_hand:.6})"
+        );
+    }
 }

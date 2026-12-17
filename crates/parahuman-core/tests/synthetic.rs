@@ -5385,3 +5385,165 @@ fn headless_eye_clearance_suppresses_neck_pieces_and_culls_near_eye_garment_tria
     );
     assert_eq!(third_person.garments.rigid[0].indices.len() / 3, 2);
 }
+
+#[test]
+fn hand_claws_morph_and_horns_wings_tail_presets_match_asset_studio() {
+    use parahuman_core::aspack::TargetSlice;
+    use parahuman_core::catalogs::{default_slot_attach_preset, HairPolicy, WardrobeIndexEntry};
+    use parahuman_core::wardrobe::{is_head_mounted_piece, PieceMaterial, WardrobePiece};
+
+    // 1. Verify default_slot_attach_preset entries for horns, wings, and tail.
+    let horns = default_slot_attach_preset("horns").expect("horns preset");
+    assert_eq!(horns.bone.as_deref(), Some("head"));
+    assert_eq!(horns.box_min_m, Some([-0.220, 0.085, -0.140]));
+    assert_eq!(horns.box_max_m, Some([0.220, 0.340, 0.140]));
+    assert_eq!(horns.hair_policy, Some(HairPolicy::Keep));
+
+    let wings = default_slot_attach_preset("wings").expect("wings preset");
+    assert_eq!(wings.bone.as_deref(), Some("chest"));
+    assert_eq!(wings.box_min_m, Some([-0.680, -0.340, -0.460]));
+    assert_eq!(wings.box_max_m, Some([0.680, 0.440, -0.080]));
+
+    let tail = default_slot_attach_preset("tail").expect("tail preset");
+    assert_eq!(tail.bone.as_deref(), Some("hips"));
+    assert_eq!(tail.box_min_m, Some([-0.140, -0.520, -0.620]));
+    assert_eq!(tail.box_max_m, Some([0.140, 0.080, -0.070]));
+
+    // 2. Equip horns + hair + wings + tail on the synthetic bundle (with no per-piece
+    //    attach override so each relies on default_slot_attach_preset), and inject a
+    //    synthetic `hand.claws` detail target on left/right hand vertices 9 & 13.
+    let mut bundle = load();
+    let offset = bundle.targets_detail.idx.len();
+    bundle.targets_detail.idx.extend_from_slice(&[9, 13]);
+    // +20 mm along ±X on left/right hand vertices at unit = 0.001 m.
+    bundle
+        .targets_detail
+        .deltas
+        .extend_from_slice(&[20, 0, 0, -20, 0, 0]);
+    bundle
+        .targets_detail
+        .targets
+        .insert("hand.claws".to_owned(), TargetSlice { offset, count: 2 });
+
+    let make_piece = |slot: &str, id: &str| {
+        let piece = WardrobePiece {
+            id: id.to_owned(),
+            slot: slot.to_owned(),
+            mirror: false,
+            fit: Default::default(),
+            attach: None,
+            tintable: false,
+            default_tint: None,
+            positions: vec![
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: PieceMaterial {
+                base_color: [0.3, 0.2, 0.2, 1.0],
+                metallic: 0.0,
+                roughness: 0.8,
+                double_sided: true,
+                texture: None,
+            },
+        };
+        let entry = WardrobeIndexEntry {
+            id: id.to_owned(),
+            slot: slot.to_owned(),
+            label: id.to_owned(),
+            file: format!("{slot}/{id}.glb"),
+            meta: None,
+            mirror: false,
+            tags: Vec::new(),
+            tris: 2,
+            fit: None,
+            attach: None,
+            tintable: false,
+            default_tint: None,
+        };
+        (entry, piece)
+    };
+    for (slot, id) in [
+        ("horns", "curved-horns"),
+        ("wings", "bat-wings"),
+        ("tail", "devil-tail"),
+    ] {
+        let (entry, piece) = make_piece(slot, id);
+        assert_eq!(
+            is_head_mounted_piece(&piece),
+            slot == "horns",
+            "only horns should be classified head-mounted"
+        );
+        bundle.wardrobe.pieces.push(entry);
+        bundle.wardrobe_pieces.push(piece);
+    }
+
+    let mut recipe = CharacterRecipe::default();
+    recipe.wardrobe.insert("hair".to_owned(), "box".to_owned());
+    recipe
+        .wardrobe
+        .insert("horns".to_owned(), "curved-horns".to_owned());
+    recipe
+        .wardrobe
+        .insert("wings".to_owned(), "bat-wings".to_owned());
+    recipe
+        .wardrobe
+        .insert("tail".to_owned(), "devil-tail".to_owned());
+
+    let base = bundle.assemble(&recipe, options()).unwrap();
+    recipe
+        .params
+        .insert("body.handClaws".to_owned(), serde_json::json!(1.0));
+    let clawed = bundle.assemble(&recipe, options()).unwrap();
+
+    // `body.handClaws = 1.0` displaces left & right hand vertices outward along ±X
+    // while leaving head/torso vertices untouched.
+    let dx_l = clawed.body.positions[9 * 3] - base.body.positions[9 * 3];
+    let dx_r = clawed.body.positions[13 * 3] - base.body.positions[13 * 3];
+    assert!(dx_l > 0.015, "left hand should extend +X: dx_l={dx_l:.4}");
+    assert!(dx_r < -0.015, "right hand should extend -X: dx_r={dx_r:.4}");
+    assert!((clawed.body.positions[5 * 3] - base.body.positions[5 * 3]).abs() < 1e-5);
+
+    // Horns keep hair and mount to Head; wings mount to Spine2; tail mounts to Hips.
+    let part_joint = |ch: &parahuman_core::AssembledCharacter, slot: &str| -> Option<String> {
+        let part = ch
+            .wardrobe
+            .parts
+            .iter()
+            .find(|p| bundle.wardrobe_pieces[p.piece].slot == slot)?;
+        Some(ch.skinning.joint_ids[usize::from(part.joints_4[0][0])].clone())
+    };
+    assert_eq!(
+        part_joint(&clawed, "hair").as_deref(),
+        Some("mixamorig:Head")
+    );
+    assert_eq!(
+        part_joint(&clawed, "horns").as_deref(),
+        Some("mixamorig:Head")
+    );
+    assert_eq!(
+        part_joint(&clawed, "wings").as_deref(),
+        Some("mixamorig:Spine2")
+    );
+    assert_eq!(
+        part_joint(&clawed, "tail").as_deref(),
+        Some("mixamorig:Hips")
+    );
+
+    // Headless FPS mode hides horns (head-mounted) while keeping wings and tail.
+    let headless = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                headless: true,
+                ..options()
+            },
+        )
+        .unwrap();
+    assert!(part_joint(&headless, "horns").is_none());
+    assert!(part_joint(&headless, "wings").is_some());
+    assert!(part_joint(&headless, "tail").is_some());
+}

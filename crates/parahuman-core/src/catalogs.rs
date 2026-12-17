@@ -222,6 +222,28 @@ pub fn default_slot_attach_preset(slot: &str) -> Option<WardrobeAttachSpec> {
             box_max_m: Some([0.078, 0.114, 0.110]),
             ..Default::default()
         },
+        "horns" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("head".to_owned()),
+            box_min_m: Some([-0.220, 0.085, -0.140]),
+            box_max_m: Some([0.220, 0.340, 0.140]),
+            hair_policy: Some(HairPolicy::Keep),
+            ..Default::default()
+        },
+        "wings" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("chest".to_owned()),
+            box_min_m: Some([-0.680, -0.340, -0.460]),
+            box_max_m: Some([0.680, 0.440, -0.080]),
+            ..Default::default()
+        },
+        "tail" => WardrobeAttachSpec {
+            mode: Some("bone-box".to_owned()),
+            bone: Some("hips".to_owned()),
+            box_min_m: Some([-0.140, -0.520, -0.620]),
+            box_max_m: Some([0.140, 0.080, -0.070]),
+            ..Default::default()
+        },
         _ => return None,
     };
     Some(spec)

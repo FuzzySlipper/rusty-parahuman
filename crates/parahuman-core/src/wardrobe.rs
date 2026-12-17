@@ -979,8 +979,8 @@ pub fn fit_wardrobe(body: &BodyRest<'_>, pieces: &[WardrobePiece], equipped: &[u
             }
             _ => {
                 // Generic data-driven bone-box fitter for open slots (`hat`,
-                // `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, or any
-                // product-defined custom slot).
+                // `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, `horns`,
+                // `wings`, `tail`, or any product-defined custom slot).
                 let preset = default_slot_attach_preset(&piece.slot);
                 let bone_name = piece
                     .attach
