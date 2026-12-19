@@ -681,3 +681,84 @@ fn unpack_garment_lod(
         pin_joints,
     })
 }
+
+/// Default neutral byte value in `packs/skin-lines.aspack` (Asset Studio
+/// `packages/parahuman/src/skin/lines.ts::LINE_NEUTRAL`).
+pub const SKIN_LINE_NEUTRAL: u8 = 128;
+
+/// Drawn anatomical body line/highlight layer (`packs/skin-lines.aspack`) in
+/// canonical MPFB2 skin UVs (`neutral` = leave skin alone, darker draws a line,
+/// lighter draws a highlight).
+///
+/// Ported from Asset Studio `packages/parahuman/src/skin/lines.ts::decodeLineSet`.
+#[derive(Debug, Clone)]
+pub struct SkinLinesPack {
+    pub name: String,
+    pub size: u32,
+    pub neutral: u8,
+    /// RGB8 texels (`size * size * 3`), top-to-bottom in canonical MPFB2 UV space.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SkinLinesMeta {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    size: u32,
+    #[serde(default = "default_skin_line_neutral")]
+    neutral: u8,
+}
+
+fn default_skin_line_neutral() -> u8 {
+    SKIN_LINE_NEUTRAL
+}
+
+impl SkinLinesPack {
+    #[cfg(feature = "fs")]
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut ignored = Vec::new();
+        Self::from_bytes_with_warnings(bytes, &mut ignored)
+    }
+
+    /// Reads `packs/skin-lines.aspack`, recording non-fatal metadata mismatches
+    /// on `warnings` instead of refusing trusted content.
+    pub fn from_bytes_with_warnings(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Self> {
+        let pack = ParsedAspack::from_bytes(bytes)?;
+        let meta: SkinLinesMeta = serde_json::from_value(pack.meta.clone())?;
+        if meta.kind.as_deref() != Some("skin-lines") {
+            warnings.push(format!(
+                "packs/skin-lines.aspack: unexpected meta.kind {:?} (expected \"skin-lines\")",
+                meta.kind
+            ));
+        }
+        let data = pack.read_u8("lines")?;
+        let needed = (meta.size as usize)
+            .checked_mul(meta.size as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::InvalidAspack("skin-lines size overflow".to_owned()))?;
+        if meta.size == 0 || data.len() < needed {
+            return Err(Error::InvalidAspack(format!(
+                "packs/skin-lines.aspack: need {needed} bytes for {}x{} RGB, have {}",
+                meta.size,
+                meta.size,
+                data.len()
+            )));
+        }
+        Ok(Self {
+            name: meta.name.unwrap_or_else(|| "skin-lines".to_owned()),
+            size: meta.size,
+            neutral: meta.neutral.max(1),
+            data,
+        })
+    }
+}

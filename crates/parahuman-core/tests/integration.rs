@@ -1561,4 +1561,127 @@ fn bundle_end_to_end_when_present() {
             "body.handClaws must not displace non-hand regions (max={max_non_hand:.6})"
         );
     }
+
+    // Den #11976: real-bundle check for `packs/skin-lines.aspack` and body anatomy shading
+    // across `styled` and `amiga-pixel` modes on non-human skin tones.
+    let skin_lines = bundle
+        .skin_lines
+        .as_ref()
+        .expect("fresh export should include packs/skin-lines.aspack");
+    assert_eq!(skin_lines.size, 2048);
+    assert_eq!(skin_lines.neutral, 128);
+    {
+        let mut r_flat = CharacterRecipe::default();
+        r_flat
+            .params
+            .insert("style.skinTone".to_owned(), serde_json::json!("#a82824"));
+        r_flat
+            .params
+            .insert("body.muscle".to_owned(), serde_json::json!(0.95));
+        r_flat
+            .params
+            .insert("body.heroicMuscle".to_owned(), serde_json::json!(0.80));
+        r_flat
+            .params
+            .insert("body.fat".to_owned(), serde_json::json!(0.15));
+        r_flat.face_layers.skin_mode = "flat".to_owned();
+        let tex_flat = bundle.compose_skin(&r_flat, 256).unwrap();
+
+        let mut r_styled = r_flat.clone();
+        r_styled.face_layers.skin_mode = "styled".to_owned();
+        let tex_styled = bundle.compose_skin(&r_styled, 256).unwrap();
+
+        let mut r_amiga = r_flat.clone();
+        r_amiga.face_layers.skin_mode = "amiga-pixel".to_owned();
+        let tex_amiga = bundle.compose_skin(&r_amiga, 256).unwrap();
+
+        let lum_spread = |rgba: &[u8]| -> (f32, f32, f32) {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for px in rgba.as_chunks::<4>().0 {
+                let y =
+                    0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+                lo = lo.min(y);
+                hi = hi.max(y);
+                sum += f64::from(y);
+                count += 1;
+            }
+            (lo, hi, (sum / count as f64) as f32)
+        };
+        let (f_lo, f_hi, _) = lum_spread(&tex_flat.rgba);
+        let (s_lo, s_hi, _) = lum_spread(&tex_styled.rgba);
+        let (a_lo, a_hi, _) = lum_spread(&tex_amiga.rgba);
+        assert!(
+            (f_hi - f_lo) < 1e-3,
+            "flat mode should have zero luminance spread"
+        );
+        assert!(
+            (s_hi - s_lo) > 35.0,
+            "styled anatomical body shading should show crisp tonal range (got {:.1})",
+            s_hi - s_lo
+        );
+        assert!(
+            (a_hi - a_lo) > 35.0,
+            "amiga-pixel anatomical body shading should show crisp tonal range (got {:.1})",
+            a_hi - a_lo
+        );
+
+        // Verify non-human crimson, olive, and slate hues stay faithful across shaded body texels.
+        for (hex, label) in [
+            ("#a82824", "crimson"),
+            ("#5a7a42", "olive"),
+            ("#6c7078", "slate"),
+        ] {
+            let mut r = r_styled.clone();
+            r.params
+                .insert("style.skinTone".to_owned(), serde_json::json!(hex));
+            let tex = bundle.compose_skin(&r, 128).unwrap();
+            let mut bad = 0usize;
+            for px in tex.rgba.as_chunks::<4>().0 {
+                let ok = match label {
+                    "crimson" => {
+                        px[0] >= px[1].saturating_mul(2) && px[0] >= px[2].saturating_mul(2)
+                    }
+                    "olive" => px[1] > px[0] && px[1] > px[2],
+                    "slate" => {
+                        let hi = px[0].max(px[1]).max(px[2]);
+                        let lo = px[0].min(px[1]).min(px[2]);
+                        px[2] >= px[0] && f32::from(hi - lo) / f32::from(hi.max(1)) <= 0.18
+                    }
+                    _ => true,
+                };
+                if !ok {
+                    bad += 1;
+                }
+            }
+            assert_eq!(
+                bad, 0,
+                "{label} ({hex}) body shading shifted hue on {bad} texels"
+            );
+        }
+
+        // Verify muscle & age sliders change the composited output.
+        let mut r_soft = r_styled.clone();
+        r_soft
+            .params
+            .insert("body.muscle".to_owned(), serde_json::json!(0.25));
+        r_soft
+            .params
+            .insert("body.heroicMuscle".to_owned(), serde_json::json!(0.0));
+        r_soft
+            .params
+            .insert("body.fat".to_owned(), serde_json::json!(0.80));
+        let tex_soft = bundle.compose_skin(&r_soft, 128).unwrap();
+        let tex_ripped_128 = bundle.compose_skin(&r_styled, 128).unwrap();
+        assert_ne!(tex_soft.rgba, tex_ripped_128.rgba);
+
+        let mut r_old = r_styled.clone();
+        r_old
+            .params
+            .insert("body.age".to_owned(), serde_json::json!(0.95));
+        let tex_old = bundle.compose_skin(&r_old, 128).unwrap();
+        assert_ne!(tex_old.rgba, tex_ripped_128.rgba);
+    }
 }

@@ -21,22 +21,28 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 - `packs/skeleton.aspack`: 123-bone MPFB2 rest hierarchy (`121` MeshTailor game bones + `eye.L` / `eye.R` parented to `head` facing `+Z`) and 8-weight skinning buffers.
 - `packs/targets-macro.aspack` & `packs/targets-detail.aspack`: sparse quantized (`i16 * unit`) morph target delta banks (including `hand.claws`, driven by `body.handClaws ∈ [0, 1]`).
 - `packs/garments.aspack` (`schema: "parahuman-garments-pack/1"`): canonical garment shell templates (`tunic*`, `shirt*`, `robe*`, `jerkin`, `trousers`, `breeches`, `skirt`, `skirt:long`, `cuirass`, `greaves`, `cloak`, `cloak:short`, `cloak:tabard`, `cloak:poncho`, `cloak:coat`, `cloak:waistcoat`, `cloak:apron` — including `:long` sleeve and `scoop` variants with optional `sleeve`, `hem`, `uvLayout`, and `hasUvV1` metadata) at both `low` and `medium` LODs, with primary `uv` (decoupled semantic UV Atlas `v2` on pattern shells), optional legacy `uv_v1` on the same vertex buffer for backwards-compatible `"v1"` textures (selected on CPU to emit one `TEXCOORD_0` in the GLB), `K = 4` skin-cage refit bindings, full Mixamo-22 top-4 skin weights, region flags (`SLEEVE_L`, `SLEEVE_R`, `WAIST_BAND`, `OUTER_SHELL`), and optional `softCapable` pin weights & anchor joints.
-- `faces/index.json` + PNGs: canonical-UV modular face layers (`complexion`, `facial_hair`, `nose`, `eyes`, `brows`, `lips`, `irises`).
+- `packs/skin-lines.aspack` (optional, loaded automatically from `packsDir` or `manifest.skinLinesPack`): `2048×2048` RGB8 anatomical body line/highlight overlay in canonical MPFB2 skin UVs (`neutral = 128`, darker draws muscle/clavicle/rib/joint lines, lighter draws bony/muscle highlights).
+- `faces/index.json` + PNGs: canonical-UV full-body skin detail (`body_skin` / `bodySkin` / `skinDetail`) and modular face layers (`complexion`, `facial_hair`, `nose`, `eyes`, `brows`, `lips`, `irises`).
 - `garments/index.json` + PNGs: canonical garment textures (`top`, `bottom`, `armor`, `cloak`, with optional `shell`, `sleeve`, `uvLayout`, and `uvBounds: { vMin, vMax }` metadata for legacy `v1` vertical UV alignment).
 - `wardrobe/index.json` + GLB/JSONs: fitted equipment, sculpted hair wigs, 3D beards, and open-slot product accessories (`boots`, `pauldrons`, `bracers`, `belt`, `helmet`, `hair`, `beard`, `hat`, `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, `horns`, `wings`, `tail`, or any custom lowercase slug carrying declarative `attach` metadata).
 - **Product overlays (`manifest.json` with `schema: "parahuman-overlay/1"`):** Optional self-contained product overlay packs that omit `bone-map.json` and base `.aspack` packs and include only whichever of `wardrobe/`, `garments/`, and `faces/` the product ships. Merging is deterministic with later-overlay-wins replacement on matching `(slot, id)`.
 
-## Face Compositor (`face_compose`)
+## Skin & Face Compositor (`face_compose`, `skin_anatomy`)
 
-6-slot canonical-UV composite order:
-1. `complexion` (`faceLayers.complexionColor`)
-2. `facial_hair` (`faceLayers.facialHairColor`, defaulting to `brow_tint`)
-3. `nose`
-4. `eyes`
-5. `brows` (`faceLayers.browColor`, defaulting to `style.hairColor`)
-6. `lips` (`faceLayers.lipColor`)
+Base body shading (active whenever `faceLayers.skinMode != "flat"`, i.e. both `"styled"`/`"procedural"` and `"amiga-pixel"`, with Bayer-4×4 ordered dithering applied in `"amiga-pixel"` mode):
+- Lazily precomputes canonical MPFB2 vertex anatomy fields (`ao`, `light`, `cut`, `mlight`, `mao`, `crease`, `blush`, `nipple`, `face` fade) once per `ParahumanBundle` and caches per-size UV-baked atlases with pre-warped `packs/skin-lines.aspack` achromatic luminance ratios (ported from Asset Studio `packages/parahuman/src/skin/{fields,atlas,paint,style,lines,noise}.ts`, with a hue-preserving luminance curve normalized to `1.0` at midtone so human and non-human `style.skinTone` hues — crimson, olive, slate, bone — stay true, `underwear` omitted, and front-face shading smoothly transitioned to neutral `style.skinTone`).
+- Modulated per character by `body.muscle` (or `body.muscular`), `body.heroicMuscle`, `body.fat` (or `body.weight`), and `body.age`.
 
-`skin_texture_key(recipe, size)` hashes all compositor inputs (including `facialHair` and `facialHairColor`) so engines can share composited skin textures across crowds.
+7-slot canonical-UV composite order:
+1. `body_skin` (`faceLayers.bodySkin` / `skinDetail`, tinted by `faceLayers.bodySkinColor` / `skinDetailColor`; supports `shade-ratio`, `tint-alpha`, and `replace` / `overlay-rgba`, independent of face `complexion`, accepting `bodySkin` / `body_skin` / `skinDetail` / `skin_detail` in `faces/index.json`)
+2. `complexion` (`faceLayers.complexionColor`)
+3. `facial_hair` (`faceLayers.facialHairColor`, defaulting to `brow_tint`)
+4. `nose`
+5. `eyes`
+6. `brows` (`faceLayers.browColor`, defaulting to `style.hairColor`)
+7. `lips` (`faceLayers.lipColor`)
+
+`skin_texture_key(recipe, size)` hashes all compositor inputs (including `body.muscle`, `body.heroicMuscle`, `body.fat`/`body.weight`, `body.age`, `bodySkin`, `bodySkinColor`, `facialHair`, and `facialHairColor`) so engines can share composited skin textures across crowds.
 
 ## Joint Refitting & Target Rest Fitting (`bone_map`, `rest`)
 

@@ -281,7 +281,7 @@ fn apply_head_size_scale(pos: &mut [f64], mesh: &MeshPack, head_scale: f64) {
     }
 }
 
-fn apply_target(pos: &mut [f64], bank: &TargetBank, id: &str, weight: f32) {
+pub(crate) fn apply_target(pos: &mut [f64], bank: &TargetBank, id: &str, weight: f32) {
     if weight.abs() < 1e-6 {
         return;
     }
@@ -323,7 +323,7 @@ fn front_on_midline(positions: &[f32], low: f32, high: f32) -> Option<[f32; 3]> 
         .copied()
 }
 
-fn centroid_of(pos: &[f32], indices: &[usize]) -> [f32; 3] {
+pub(crate) fn centroid_of(pos: &[f32], indices: &[usize]) -> [f32; 3] {
     if indices.is_empty() {
         return [0.0; 3];
     }

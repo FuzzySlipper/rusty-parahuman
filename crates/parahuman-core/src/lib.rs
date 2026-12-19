@@ -23,20 +23,21 @@ pub mod morph;
 pub mod portrait;
 pub mod recipe;
 pub mod rest;
+pub mod skin_anatomy;
 #[cfg(feature = "synthetic")]
 pub mod synthetic;
 pub mod tint;
 pub mod wardrobe;
 
-pub use aspack::GarmentsPack;
+pub use aspack::{GarmentsPack, SkinLinesPack, SKIN_LINE_NEUTRAL};
 pub use bone_map::{BoneMap, BoneProfile, EyeLookLimitsDeg, JointRegions, QuantizedSkinning};
 pub use bundle::{
     AssembleOptions, AssembledCharacter, BundleManifest, FirstPersonAnchors, HandGripFrame,
     ParahumanBundle,
 };
 pub use catalogs::{
-    default_slot_attach_preset, FacesIndex, GarmentUvBounds, GarmentsIndex, HairPolicy,
-    WardrobeAttachSpec, WardrobeFitSpec, WardrobeIndex,
+    canonical_face_slot, default_slot_attach_preset, FacesIndex, GarmentUvBounds, GarmentsIndex,
+    HairPolicy, WardrobeAttachSpec, WardrobeFitSpec, WardrobeIndex,
 };
 pub use error::{Error, Result};
 pub use expressions::{
@@ -45,7 +46,8 @@ pub use expressions::{
 };
 pub use eyes::{build_eyeballs, EyeballMesh, Eyeballs, LEFT_EYE_JOINT, RIGHT_EYE_JOINT};
 pub use face_compose::{
-    compose_iris_texture, compose_skin_texture, iris_texture_key, skin_texture_key, RgbaTexture,
+    compose_iris_texture, compose_skin_texture, compose_skin_texture_with_body, iris_texture_key,
+    skin_texture_key, RgbaTexture,
 };
 pub use garments::{
     cut_trousers_under_boots, fit_garments, tuck_garment_sleeves, tuck_garment_waist_under_belt,
@@ -64,6 +66,7 @@ pub use morph::{
 pub use portrait::{PortraitAnimController, PortraitFrame, PortraitMood};
 pub use recipe::{generate_npc, CharacterRecipe, FaceLayerSelection, Gender, Lod, NpcArchetype};
 pub use rest::{fit_rest, EyeGaze, Face, FacePart, FittedRig, TargetJoint};
+pub use skin_anatomy::{body_shade_params, BodyShadeParams, SkinAnatomyCache};
 pub use tint::{dye_tint_png, dye_tint_rgb01, dye_tint_rgba};
 pub use wardrobe::{
     apply_hat_crown_tuck, is_head_mounted_piece, is_neck_mounted_piece, measure_eyewear_landmarks,

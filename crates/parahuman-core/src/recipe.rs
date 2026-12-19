@@ -44,6 +44,16 @@ pub struct FaceLayerSelection {
     pub facial_hair: String,
     #[serde(default)]
     pub irises: String,
+    /// Optional full-body canonical-UV skin detail layer (scales, stone-troll
+    /// crags, scars, tattoos, body hair), independent of face `complexion`.
+    #[serde(
+        rename = "bodySkin",
+        alias = "skinDetail",
+        alias = "body_skin",
+        alias = "skin_detail",
+        default
+    )]
+    pub body_skin: String,
     #[serde(rename = "browColor", default)]
     pub brow_color: String,
     #[serde(rename = "lipColor", default)]
@@ -52,6 +62,15 @@ pub struct FaceLayerSelection {
     pub complexion_color: String,
     #[serde(rename = "facialHairColor", default)]
     pub facial_hair_color: String,
+    /// Optional hex tint for `bodySkin` (`tint-alpha` layers).
+    #[serde(
+        rename = "bodySkinColor",
+        alias = "skinDetailColor",
+        alias = "body_skin_color",
+        alias = "skin_detail_color",
+        default
+    )]
+    pub body_skin_color: String,
     #[serde(default = "default_true")]
     pub nearest: bool,
     /// Optional quantized iris grid resolution in `amiga-pixel` mode (default `18`,
@@ -78,10 +97,12 @@ impl Default for FaceLayerSelection {
             complexion: String::new(),
             facial_hair: String::new(),
             irises: String::new(),
+            body_skin: String::new(),
             brow_color: String::new(),
             lip_color: String::new(),
             complexion_color: String::new(),
             facial_hair_color: String::new(),
+            body_skin_color: String::new(),
             nearest: true,
             iris_px: None,
         }

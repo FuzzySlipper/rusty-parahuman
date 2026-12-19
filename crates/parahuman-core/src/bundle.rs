@@ -7,14 +7,16 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::aspack::{GarmentsPack, LowProxyPack, MeshPack, SkeletonPack, TargetBank};
+use crate::aspack::{
+    GarmentsPack, LowProxyPack, MeshPack, SkeletonPack, SkinLinesPack, TargetBank,
+};
 use crate::bone_map::{find_joint, BoneMap, BoneProfile, JointRegions, QuantizedSkinning};
-use crate::catalogs::{FacesIndex, GarmentsIndex, WardrobeIndex};
+use crate::catalogs::{canonical_face_slot, FacesIndex, GarmentsIndex, WardrobeIndex};
 use crate::error::{Error, Result};
 use crate::expressions::{build_expression_rig, ExpressionRigData};
 use crate::eyes::{build_eyeballs, Eyeballs};
 use crate::face_compose::{
-    compose_iris_texture, compose_skin_texture, FaceLayerCache, RgbaTexture,
+    compose_iris_texture, compose_skin_texture_with_body, FaceLayerCache, RgbaTexture,
 };
 use crate::garments::{
     cut_trousers_under_boots, fit_garments_with_skin_cage, tuck_garment_sleeves,
@@ -24,6 +26,7 @@ use crate::morph::{
     build_body_mesh, evaluate_morph, measure_natural_waist_y, BodyMeshData, FaceLandmarks,
 };
 use crate::recipe::{generate_npc, CharacterRecipe, Gender, Lod, NpcArchetype};
+use crate::skin_anatomy::SkinAnatomyCache;
 use crate::wardrobe::{
     cut_below, fit_wardrobe, is_head_mounted_piece, is_neck_mounted_piece, BodyRest, WardrobePiece,
     Worn,
@@ -48,6 +51,8 @@ pub struct BundleManifest {
     pub packs_dir: String,
     #[serde(rename = "garmentsPack", default)]
     pub garments_pack: Option<String>,
+    #[serde(rename = "skinLinesPack", default)]
+    pub skin_lines_pack: Option<String>,
     #[serde(rename = "facesIndex", default)]
     pub faces_index: Option<String>,
     #[serde(rename = "garmentsIndex", default)]
@@ -204,6 +209,8 @@ pub struct ParahumanBundle {
     pub targets_detail: TargetBank,
     /// Canonical garment shell templates (`packs/garments.aspack`), when present.
     pub garments_pack: Option<GarmentsPack>,
+    /// Drawn anatomical body line/highlight overlay (`packs/skin-lines.aspack`), when present.
+    pub skin_lines: Option<SkinLinesPack>,
     pub faces: FacesIndex,
     pub garments: GarmentsIndex,
     pub wardrobe: WardrobeIndex,
@@ -213,6 +220,9 @@ pub struct ParahumanBundle {
     /// Lazily built 57-joint MPFB2 first-person bone map, joint regions, and
     /// skin-cage weight tables for [`BoneProfile::FirstPerson`].
     first_person_cache: OnceLock<FirstPersonRigCache>,
+    /// Lazily built canonical MPFB2 body anatomy fields & per-size UV-baked
+    /// shading cache (`packs/skin-lines.aspack` + muscle/clavicle/cavity shading).
+    skin_anatomy: OnceLock<Option<SkinAnatomyCache>>,
     /// Face layer PNGs by their faces-index `file`.
     face_layers: BTreeMap<String, Vec<u8>>,
     /// Garment texture PNGs by their garments-index `file`.
@@ -371,12 +381,10 @@ impl ParahumanBundle {
                             ));
                         }
                     }
-                    if let Some(pos) = self
-                        .faces
-                        .layers
-                        .iter()
-                        .position(|l| l.slot == layer.slot && l.id == layer.id)
-                    {
+                    if let Some(pos) = self.faces.layers.iter().position(|l| {
+                        canonical_face_slot(&l.slot) == canonical_face_slot(&layer.slot)
+                            && l.id == layer.id
+                    }) {
                         self.faces.layers[pos] = layer;
                     } else {
                         self.faces.layers.push(layer);
@@ -427,6 +435,27 @@ impl ParahumanBundle {
             },
             None => match file(&pack("garments.aspack")) {
                 Ok(bytes) => Some(GarmentsPack::from_bytes_with_warnings(
+                    bytes.as_ref(),
+                    &mut warnings,
+                )?),
+                Err(_) => None,
+            },
+        };
+        let skin_lines = match &manifest.skin_lines_pack {
+            Some(path) => match file(path) {
+                Ok(bytes) => Some(SkinLinesPack::from_bytes_with_warnings(
+                    bytes.as_ref(),
+                    &mut warnings,
+                )?),
+                Err(_) => {
+                    warnings.push(format!(
+                        "manifest.json names skinLinesPack {path:?}, but the file is missing from the bundle"
+                    ));
+                    None
+                }
+            },
+            None => match file(&pack("skin-lines.aspack")) {
+                Ok(bytes) => Some(SkinLinesPack::from_bytes_with_warnings(
                     bytes.as_ref(),
                     &mut warnings,
                 )?),
@@ -508,12 +537,14 @@ impl ParahumanBundle {
             targets_macro,
             targets_detail,
             garments_pack,
+            skin_lines,
             faces,
             garments,
             wardrobe,
             wardrobe_pieces,
             joint_regions,
             first_person_cache: OnceLock::new(),
+            skin_anatomy: OnceLock::new(),
             face_layers,
             garment_textures,
             face_layer_cache: FaceLayerCache::default(),
@@ -563,12 +594,24 @@ impl ParahumanBundle {
 
     /// The composited skin and face texture of `recipe` at `size`.
     pub fn compose_skin(&self, recipe: &CharacterRecipe, size: u32) -> Result<RgbaTexture> {
-        compose_skin_texture(
+        let anatomy = if recipe.face_layers.skin_mode == "flat" {
+            None
+        } else {
+            self.skin_anatomy
+                .get_or_init(|| {
+                    SkinAnatomyCache::build(&self.mesh, &self.targets_macro, &self.targets_detail)
+                })
+                .as_ref()
+        };
+        compose_skin_texture_with_body(
             &self.face_layers,
             &self.faces,
             recipe,
             size,
             Some(&self.face_layer_cache),
+            Some(&self.mesh),
+            anatomy,
+            self.skin_lines.as_ref(),
         )
     }
 

@@ -5547,3 +5547,312 @@ fn hand_claws_morph_and_horns_wings_tail_presets_match_asset_studio() {
     assert!(part_joint(&headless, "wings").is_some());
     assert!(part_joint(&headless, "tail").is_some());
 }
+
+fn synthetic_skin_lines_aspack(size: u32, rgb: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let header = serde_json::to_vec(&serde_json::json!({
+        "schema": "aspack/1",
+        "rawBytes": rgb.len(),
+        "chunks": { "lines": { "offset": 0, "length": rgb.len() } },
+        "meta": {
+            "kind": "skin-lines",
+            "name": "synth-lines",
+            "size": size,
+            "channels": 3,
+            "neutral": 128
+        }
+    }))
+    .unwrap();
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(rgb).unwrap();
+    let payload = enc.finish().unwrap();
+    let mut out = b"ASPK".to_vec();
+    out.extend_from_slice(&[1, 0, 0, 0]);
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
+    out
+}
+
+#[test]
+fn skin_lines_pack_loads_and_modulates_by_muscle_fat_age_without_hue_shift() {
+    let mut files = parahuman_core::synthetic::bundle_files();
+    // 4×4 RGB skin-lines pack: pixel (0,0) = dark line (80), (1,0) = highlight (166), rest = neutral (128).
+    let mut lines_rgb = vec![128u8; 4 * 4 * 3];
+    lines_rgb[0..3].copy_from_slice(&[80, 80, 80]);
+    lines_rgb[3..6].copy_from_slice(&[166, 166, 166]);
+    files.insert(
+        "packs/skin-lines.aspack".to_owned(),
+        synthetic_skin_lines_aspack(4, &lines_rgb),
+    );
+    let bundle = ParahumanBundle::load(|rel| files.get(rel)).expect("load bundle with skin-lines");
+    let pack = bundle
+        .skin_lines
+        .as_ref()
+        .expect("skin-lines.aspack loaded");
+    assert_eq!(pack.size, 4);
+    assert_eq!(pack.neutral, 128);
+
+    // Flat mode skips skin-lines; styled & amiga-pixel apply them modulated by muscle/fat/age.
+    let mut r_flat = CharacterRecipe::default();
+    r_flat
+        .params
+        .insert("style.skinTone".to_owned(), serde_json::json!("#a82824"));
+    r_flat
+        .params
+        .insert("body.muscle".to_owned(), serde_json::json!(0.95));
+    r_flat
+        .params
+        .insert("body.heroicMuscle".to_owned(), serde_json::json!(0.80));
+    r_flat
+        .params
+        .insert("body.fat".to_owned(), serde_json::json!(0.15));
+    r_flat.face_layers.skin_mode = "flat".to_owned();
+    let tex_flat = bundle.compose_skin(&r_flat, 4).unwrap();
+    assert_eq!(&tex_flat.rgba[0..3], &[0xa8, 0x28, 0x24]);
+
+    let mut r_ripped = r_flat.clone();
+    r_ripped.face_layers.skin_mode = "styled".to_owned();
+    let tex_ripped = bundle.compose_skin(&r_ripped, 4).unwrap();
+    // Dark line pixel darkened, highlight brightened, neutral untouched, pure crimson hue preserved.
+    assert!(tex_ripped.rgba[0] < 0xa8 - 25);
+    assert!(tex_ripped.rgba[4] > 0xa8 + 15);
+    assert_eq!(&tex_ripped.rgba[8..11], &[0xa8, 0x28, 0x24]);
+    assert!(
+        tex_ripped.rgba[0] > tex_ripped.rgba[1] * 3 && tex_ripped.rgba[0] > tex_ripped.rgba[2] * 3,
+        "crimson hue must stay pure: {:?}",
+        &tex_ripped.rgba[0..3]
+    );
+
+    // Soft/heavy build has weaker anatomical line contrast than muscular lean build.
+    let mut r_soft = r_ripped.clone();
+    r_soft
+        .params
+        .insert("body.muscle".to_owned(), serde_json::json!(0.30));
+    r_soft
+        .params
+        .insert("body.heroicMuscle".to_owned(), serde_json::json!(0.0));
+    r_soft
+        .params
+        .insert("body.fat".to_owned(), serde_json::json!(0.80));
+    let tex_soft = bundle.compose_skin(&r_soft, 4).unwrap();
+    assert!(
+        tex_ripped.rgba[0] < tex_soft.rgba[0],
+        "ripped build ({}) must darken line more than soft build ({})",
+        tex_ripped.rgba[0],
+        tex_soft.rgba[0]
+    );
+
+    // Non-human olive & slate hues stay pure in amiga-pixel mode.
+    for (hex, check) in [
+        (
+            "#5a7a42",
+            Box::new(|px: &[u8]| px[1] > px[0] && px[1] > px[2]) as Box<dyn Fn(&[u8]) -> bool>,
+        ),
+        (
+            "#6c7078",
+            Box::new(|px: &[u8]| {
+                let hi = px[0].max(px[1]).max(px[2]);
+                let lo = px[0].min(px[1]).min(px[2]);
+                hi - lo <= 14
+            }),
+        ),
+    ] {
+        let mut r = r_ripped.clone();
+        r.params
+            .insert("style.skinTone".to_owned(), serde_json::json!(hex));
+        r.face_layers.skin_mode = "amiga-pixel".to_owned();
+        let tex = bundle.compose_skin(&r, 4).unwrap();
+        assert!(
+            check(&tex.rgba[0..3]),
+            "{hex} dark line shifted hue: {:?}",
+            &tex.rgba[0..3]
+        );
+    }
+
+    // skin_texture_key hashes muscle, heroicMuscle, fat, and age.
+    let mut r_aged = r_ripped.clone();
+    r_aged
+        .params
+        .insert("body.age".to_owned(), serde_json::json!(0.90));
+    assert_ne!(
+        skin_texture_key(&r_ripped, 64),
+        skin_texture_key(&r_soft, 64)
+    );
+    assert_ne!(
+        skin_texture_key(&r_ripped, 64),
+        skin_texture_key(&r_aged, 64)
+    );
+}
+
+#[test]
+fn body_skin_overlay_slot_supports_blend_modes_aliases_and_stays_independent_of_complexion() {
+    use std::collections::BTreeMap;
+
+    let mut bundle = load();
+
+    // 2×2 RGBA PNG helper where only pixel (0,0) is opaque and the rest are transparent.
+    let top_left_png = |rgba: [u8; 4]| -> Vec<u8> {
+        let mut px = vec![0u8; 16];
+        px[0..4].copy_from_slice(&rgba);
+        encode_png_rgba(2, 2, &px)
+    };
+
+    let mut ov: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    ov.insert(
+        "manifest.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-overlay/1",
+            "facesIndex": "faces/index.json"
+        }))
+        .unwrap(),
+    );
+    ov.insert(
+        "faces/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-faces-index/1",
+            "layers": [
+                {
+                    "id": "troll-crags",
+                    "slot": "bodySkin",
+                    "label": "Troll Crags",
+                    "file": "body_skin/troll-crags.png",
+                    "blendMode": "shade-ratio"
+                },
+                {
+                    "id": "woad-tattoos",
+                    "slot": "skinDetail",
+                    "label": "Woad Tattoos",
+                    "file": "body_skin/woad-tattoos.png",
+                    "blendMode": "tint-alpha",
+                    "defaultTint": "#2040a0"
+                },
+                {
+                    "id": "obsidian-hide",
+                    "slot": "body_skin",
+                    "label": "Obsidian Hide",
+                    "file": "body_skin/obsidian-hide.png",
+                    "blendMode": "replace"
+                },
+                {
+                    "id": "face-scar",
+                    "slot": "complexion",
+                    "label": "Face Scar",
+                    "file": "complexion/face-scar.png",
+                    "blendMode": "replace"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    // Full-body 2×2 PNGs for bodySkin layers; top-left-only PNG for face complexion.
+    ov.insert(
+        "faces/body_skin/troll-crags.png".to_owned(),
+        minimal_rgba_png([64, 64, 64, 255]),
+    );
+    ov.insert(
+        "faces/body_skin/woad-tattoos.png".to_owned(),
+        minimal_rgba_png([255, 255, 255, 255]),
+    );
+    ov.insert(
+        "faces/body_skin/obsidian-hide.png".to_owned(),
+        minimal_rgba_png([34, 38, 44, 255]),
+    );
+    ov.insert(
+        "faces/complexion/face-scar.png".to_owned(),
+        top_left_png([210, 40, 40, 255]),
+    );
+    bundle
+        .extend_with_overlay(|rel| ov.get(rel).cloned())
+        .expect("merge bodySkin overlay");
+
+    // Recipe JSON accepts both `bodySkin`/`bodySkinColor` and `skinDetail`/`skinDetailColor`.
+    let parsed_alias: CharacterRecipe = serde_json::from_value(serde_json::json!({
+        "schema": "parahuman/1",
+        "params": { "style.skinTone": "#808080" },
+        "faceLayers": {
+            "skinMode": "flat",
+            "skinDetail": "woad-tattoos",
+            "skinDetailColor": "#10c050",
+            "complexion": "face-scar"
+        }
+    }))
+    .unwrap();
+    assert_eq!(parsed_alias.face_layers.body_skin, "woad-tattoos");
+    assert_eq!(parsed_alias.face_layers.body_skin_color, "#10c050");
+
+    // 1) `shade-ratio` darkens base `#808080` (128) by 64/128 -> 64 on body pixels,
+    //    while `complexion` composites independently on top at pixel (0,0).
+    let mut r_shade = CharacterRecipe::default();
+    r_shade
+        .params
+        .insert("style.skinTone".to_owned(), serde_json::json!("#808080"));
+    r_shade.face_layers.skin_mode = "flat".to_owned();
+    r_shade.face_layers.body_skin = "troll-crags".to_owned();
+    r_shade.face_layers.complexion = "face-scar".to_owned();
+    let tex_shade = bundle.compose_skin(&r_shade, 2).unwrap();
+    assert_eq!(
+        &tex_shade.rgba[0..3],
+        &[210, 40, 40],
+        "face complexion sits cleanly over bodySkin"
+    );
+    assert_eq!(
+        &tex_shade.rgba[4..7],
+        &[64, 64, 64],
+        "bodySkin shade-ratio modulates body skin"
+    );
+
+    // 2) `tint-alpha` uses `bodySkinColor` (and falls back to `defaultTint`).
+    let tex_tint = bundle.compose_skin(&parsed_alias, 2).unwrap();
+    assert_eq!(&tex_tint.rgba[0..3], &[210, 40, 40]);
+    assert_eq!(&tex_tint.rgba[4..7], &[0x10, 0xc0, 0x50]);
+
+    // 3) `replace` writes exact RGB onto body pixels.
+    let mut r_replace = r_shade.clone();
+    r_replace.face_layers.body_skin = "obsidian-hide".to_owned();
+    let tex_replace = bundle.compose_skin(&r_replace, 2).unwrap();
+    assert_eq!(&tex_replace.rgba[0..3], &[210, 40, 40]);
+    assert_eq!(&tex_replace.rgba[4..7], &[34, 38, 44]);
+
+    // 4) `skin_texture_key` distinguishes `bodySkin` and `bodySkinColor`.
+    let mut r_no_body = r_shade.clone();
+    r_no_body.face_layers.body_skin.clear();
+    assert_ne!(
+        skin_texture_key(&r_no_body, 64),
+        skin_texture_key(&r_shade, 64)
+    );
+    let mut r_alt_tint = parsed_alias.clone();
+    r_alt_tint.face_layers.body_skin_color = "#e03090".to_owned();
+    assert_ne!(
+        skin_texture_key(&parsed_alias, 64),
+        skin_texture_key(&r_alt_tint, 64)
+    );
+
+    // 5) Later overlay overriding `troll-crags` under slot alias `"body_skin"`
+    //    replaces the earlier `"bodySkin"` entry and invalidates the cache.
+    let mut ov2: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    ov2.insert(
+        "faces/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-faces-index/1",
+            "layers": [{
+                "id": "troll-crags",
+                "slot": "body_skin",
+                "label": "Overridden Crags",
+                "file": "body_skin/troll-crags.png",
+                "blendMode": "replace"
+            }]
+        }))
+        .unwrap(),
+    );
+    ov2.insert(
+        "faces/body_skin/troll-crags.png".to_owned(),
+        minimal_rgba_png([12, 99, 144, 255]),
+    );
+    bundle
+        .extend_with_overlay(|rel| ov2.get(rel).cloned())
+        .expect("override bodySkin across slot aliases");
+    let tex_ov2 = bundle.compose_skin(&r_shade, 2).unwrap();
+    assert_eq!(&tex_ov2.rgba[4..7], &[12, 99, 144]);
+}

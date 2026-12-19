@@ -3,9 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
+use crate::aspack::{MeshPack, SkinLinesPack};
 use crate::catalogs::{FaceLayerEntry, FacesIndex};
 use crate::error::{Error, Result};
 use crate::recipe::CharacterRecipe;
+use crate::skin_anatomy::{
+    apply_skin_lines_only, body_fat_param, body_muscle_param, body_shade_params, SkinAnatomyCache,
+};
 
 /// A decoded layer's file, size and whether it was sampled nearest.
 type LayerKey = (String, u32, bool);
@@ -224,12 +228,18 @@ fn blend_layer(dst: &mut [u8], layer: &[u8], entry: &FaceLayerEntry, tint_hex: &
 }
 
 /// The compositor's inputs for `recipe` at `size`: two recipes with equal
-/// keys composite the same texture (including `facialHair` and `facialHairColor`).
+/// keys composite the same texture (including body-shading sliders
+/// `body.muscle`, `body.heroicMuscle`, `body.fat`/`body.weight`, `body.age`,
+/// `facialHair`, `facialHairColor`, `bodySkin`, and `bodySkinColor`).
 pub fn skin_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
     let inputs = serde_json::json!({
         "size": size,
         "skinTone": recipe.param_str("style.skinTone", ""),
         "hairColor": recipe.param_str("style.hairColor", ""),
+        "muscle": (body_muscle_param(recipe) * 1000.0).round() as i32,
+        "heroicMuscle": (recipe.param_f32("body.heroicMuscle", 0.0) * 1000.0).round() as i32,
+        "fat": (body_fat_param(recipe) * 1000.0).round() as i32,
+        "age": (recipe.param_f32("body.age", 0.35).clamp(0.0, 1.0) * 1000.0).round() as i32,
         "faceLayers": recipe.face_layers,
     });
     crate::recipe::fnv1a(inputs.to_string().as_bytes())
@@ -451,8 +461,13 @@ pub fn compose_iris_texture(
 }
 
 /// Composite a canonical MPFB2 skin + modular face texture (`size x size`
-/// RGBA8) for `recipe`. `layers` holds the face layer PNGs by their index
+/// RGBA8) for `recipe`. `layers` holds the face/skin layer PNGs by their index
 /// `file`; `cache` keeps decoded layers for later characters.
+///
+/// Direct callers without a [`ParahumanBundle`] get base `style.skinTone` plus
+/// `bodySkin` and modular face layers. Use [`crate::ParahumanBundle::compose_skin`]
+/// or [`compose_skin_texture_with_body`] to also composite anatomical body
+/// shading and `packs/skin-lines.aspack`.
 pub fn compose_skin_texture(
     layers: &BTreeMap<String, Vec<u8>>,
     faces: &FacesIndex,
@@ -460,30 +475,61 @@ pub fn compose_skin_texture(
     size: u32,
     cache: Option<&FaceLayerCache>,
 ) -> Result<RgbaTexture> {
+    compose_skin_texture_with_body(layers, faces, recipe, size, cache, None, None, None)
+}
+
+/// Composite a canonical MPFB2 skin texture (`size x size` RGBA8) with
+/// optional anatomical body shading (`anatomy` + `mesh`), `packs/skin-lines.aspack`
+/// (`skin_lines`), full-body `bodySkin` detail layer, and the 6 head-region
+/// modular face layers (`complexion`, `facial_hair`, `nose`, `eyes`, `brows`, `lips`).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_skin_texture_with_body(
+    layers: &BTreeMap<String, Vec<u8>>,
+    faces: &FacesIndex,
+    recipe: &CharacterRecipe,
+    size: u32,
+    cache: Option<&FaceLayerCache>,
+    mesh: Option<&MeshPack>,
+    anatomy: Option<&SkinAnatomyCache>,
+    skin_lines: Option<&SkinLinesPack>,
+) -> Result<RgbaTexture> {
     let base_rgb = parse_hex_rgb(
         recipe.param_str("style.skinTone", "#d8a584"),
         [216, 165, 132],
     );
     let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let flat_mode = recipe.face_layers.skin_mode == "flat";
     let amiga_step = recipe.face_layers.skin_mode == "amiga-pixel";
 
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let mut r = f32::from(base_rgb[0]);
-            let mut g = f32::from(base_rgb[1]);
-            let mut b = f32::from(base_rgb[2]);
-            if amiga_step {
-                let dither =
-                    (f32::from(BAYER_4X4[((y & 3) * 4 + (x & 3)) as usize]) / 16.0 - 0.5) * 6.0;
-                r = ((r + dither) / 6.0).round() * 6.0;
-                g = ((g + dither) / 6.0).round() * 6.0;
-                b = ((b + dither) / 6.0).round() * 6.0;
+    if !flat_mode {
+        let body_params = body_shade_params(recipe);
+        if let (Some(anat), Some(m)) = (anatomy, mesh) {
+            anat.paint_body(m, skin_lines, base_rgb, body_params, size, &mut rgba);
+        } else {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [base_rgb[0], base_rgb[1], base_rgb[2], 255];
             }
-            rgba[idx] = r.clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = 255;
+            if let Some(lines) = skin_lines {
+                apply_skin_lines_only(lines, body_params, size, &mut rgba);
+            }
+        }
+    } else {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [base_rgb[0], base_rgb[1], base_rgb[2], 255];
+        }
+    }
+
+    if amiga_step {
+        for y in 0..size {
+            let by = ((y & 3) * 4) as usize;
+            for x in 0..size {
+                let idx = ((y * size + x) * 4) as usize;
+                let dither = (f32::from(BAYER_4X4[by + (x & 3) as usize]) / 16.0 - 0.5) * 6.0;
+                for ch in 0..3 {
+                    let v = ((f32::from(rgba[idx + ch]) + dither) / 6.0).round() * 6.0;
+                    rgba[idx + ch] = v.clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
 
@@ -499,7 +545,12 @@ pub fn compose_skin_texture(
         recipe.face_layers.facial_hair_color.as_str()
     };
 
-    let ordered_slots: [(&str, &str, &str); 6] = [
+    let ordered_slots: [(&str, &str, &str); 7] = [
+        (
+            "body_skin",
+            &recipe.face_layers.body_skin,
+            &recipe.face_layers.body_skin_color,
+        ),
         (
             "complexion",
             &recipe.face_layers.complexion,

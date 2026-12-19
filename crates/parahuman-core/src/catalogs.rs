@@ -33,6 +33,17 @@ pub struct FacesIndex {
     pub layers: Vec<FaceLayerEntry>,
 }
 
+/// Normalizes face/skin layer slot aliases so product overlays and recipes can
+/// spell full-body skin detail as `"bodySkin"`, `"body_skin"`, `"skinDetail"`,
+/// or `"skin_detail"` (and `"facialHair"` / `"facial_hair"`).
+pub fn canonical_face_slot(slot: &str) -> &str {
+    match slot {
+        "bodySkin" | "body_skin" | "skinDetail" | "skin_detail" => "body_skin",
+        "facialHair" | "facial_hair" => "facial_hair",
+        other => other,
+    }
+}
+
 impl FacesIndex {
     #[cfg(feature = "fs")]
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -48,11 +59,18 @@ impl FacesIndex {
     }
 
     pub fn find(&self, slot: &str, id: &str) -> Option<&FaceLayerEntry> {
-        self.layers.iter().find(|l| l.slot == slot && l.id == id)
+        let want = canonical_face_slot(slot);
+        self.layers
+            .iter()
+            .find(|l| canonical_face_slot(&l.slot) == want && l.id == id)
     }
 
     pub fn by_slot(&self, slot: &str) -> Vec<&FaceLayerEntry> {
-        self.layers.iter().filter(|l| l.slot == slot).collect()
+        let want = canonical_face_slot(slot);
+        self.layers
+            .iter()
+            .filter(|l| canonical_face_slot(&l.slot) == want)
+            .collect()
     }
 }
 
