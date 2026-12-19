@@ -5855,4 +5855,70 @@ fn body_skin_overlay_slot_supports_blend_modes_aliases_and_stays_independent_of_
         .expect("override bodySkin across slot aliases");
     let tex_ov2 = bundle.compose_skin(&r_shade, 2).unwrap();
     assert_eq!(&tex_ov2.rgba[4..7], &[12, 99, 144]);
+
+    // 6) Smooth downsampling (`nearest = false`) of mixed-alpha bodySkin PNGs
+    //    must weight RGB by alpha so transparent black pixels never darken a
+    //    light tattoo, scar, or highlight (Den #11976 finding R11976-1).
+    let mut ov_sparse: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    ov_sparse.insert(
+        "faces/index.json".to_owned(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "parahuman-faces-index/1",
+            "layers": [
+                {
+                    "id": "sparse-replace",
+                    "slot": "bodySkin",
+                    "label": "Sparse White Scar (Replace)",
+                    "file": "body_skin/sparse-white.png",
+                    "blendMode": "replace"
+                },
+                {
+                    "id": "sparse-tint",
+                    "slot": "bodySkin",
+                    "label": "Sparse Tattoo (Tint-Alpha)",
+                    "file": "body_skin/sparse-white.png",
+                    "blendMode": "tint-alpha",
+                    "defaultTint": "#ffffff"
+                },
+                {
+                    "id": "sparse-shade",
+                    "slot": "bodySkin",
+                    "label": "Sparse Highlight (Shade-Ratio)",
+                    "file": "body_skin/sparse-white.png",
+                    "blendMode": "shade-ratio"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    // 2×2 source with 1 opaque white pixel + 3 transparent black pixels -> downsampled to 1×1.
+    ov_sparse.insert(
+        "faces/body_skin/sparse-white.png".to_owned(),
+        top_left_png([255, 255, 255, 255]),
+    );
+    bundle
+        .extend_with_overlay(|rel| ov_sparse.get(rel).cloned())
+        .expect("merge sparse-alpha bodySkin layers");
+
+    for (id, color, expected) in [
+        ("sparse-replace", "", [160u8, 160, 160]),
+        ("sparse-tint", "#ffffff", [160, 160, 160]),
+        ("sparse-shade", "", [160, 160, 160]),
+    ] {
+        let mut r = CharacterRecipe::default();
+        r.params
+            .insert("style.skinTone".to_owned(), serde_json::json!("#808080"));
+        r.face_layers.skin_mode = "flat".to_owned();
+        r.face_layers.nearest = false;
+        r.face_layers.body_skin = id.to_owned();
+        r.face_layers.body_skin_color = color.to_owned();
+        let tex = bundle.compose_skin(&r, 1).unwrap();
+        assert_eq!(
+            &tex.rgba[0..3],
+            &expected,
+            "{id} smooth downsample over #808080 must brighten to {:?}, got {:?}",
+            expected,
+            &tex.rgba[0..3]
+        );
+    }
 }

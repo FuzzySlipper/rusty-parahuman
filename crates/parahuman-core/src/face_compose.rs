@@ -142,8 +142,9 @@ fn decode_layer_rgba(file: &str, png: &[u8], size: u32, nearest: bool) -> Result
     Ok(resize_rgba(&rgba, width, height, size, nearest))
 }
 
-/// Resamples to `size x size`: the nearest texel, or the mean of the texels
-/// each output texel covers.
+/// Resamples to `size x size`: the nearest texel, or an alpha-weighted
+/// (premultiplied) box average so transparent pixels never bleed dark RGB
+/// fringes into sparse scars, tattoos, or face details.
 fn resize_rgba(src: &[u8], width: u32, height: u32, size: u32, nearest: bool) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
     let (w, h, n) = (u64::from(width), u64::from(height), u64::from(size));
@@ -158,19 +159,28 @@ fn resize_rgba(src: &[u8], width: u32, height: u32, size: u32, nearest: bool) ->
                 out[o..o + 4].copy_from_slice(&src[i..i + 4]);
                 continue;
             }
-            let mut sum = [0u64; 4];
+            let mut rgb_sum = [0u64; 3];
+            let mut a_sum = 0u64;
             for sy in y0..y1 {
                 for sx in x0..x1 {
                     let i = ((sy * w + sx) * 4) as usize;
-                    for c in 0..4 {
-                        sum[c] += u64::from(src[i + c]);
+                    let a = u64::from(src[i + 3]);
+                    a_sum += a;
+                    if a > 0 {
+                        for c in 0..3 {
+                            rgb_sum[c] += u64::from(src[i + c]) * a;
+                        }
                     }
                 }
             }
             let count = (y1 - y0) * (x1 - x0);
-            for c in 0..4 {
-                out[o + c] = ((sum[c] + count / 2) / count) as u8;
+            if let Some(a_nz) = std::num::NonZeroU64::new(a_sum) {
+                let half = a_nz.get() / 2;
+                for c in 0..3 {
+                    out[o + c] = ((rgb_sum[c] + half) / a_nz) as u8;
+                }
             }
+            out[o + 3] = ((a_sum + count / 2) / count) as u8;
         }
     }
     out
