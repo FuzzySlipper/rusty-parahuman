@@ -1342,34 +1342,31 @@ fn bundle_end_to_end_when_present() {
                 .position(|id| id == name)
                 .unwrap_or_else(|| panic!("missing MPFB2 joint {name}")) as u16
         };
-        // Finger joints sit inside the fingers: skin on both the palm side and the back.
-        let palms = no_clear.first_person_anchors();
-        for (side, palm) in [("l", &palms.palm_l), ("r", &palms.palm_r)] {
-            for finger in ["index", "middle", "ring", "pinky"] {
-                for segment in [2, 3] {
-                    let name = format!("{finger}_0{segment}_{side}");
-                    let j = jidx(&name);
-                    let at = no_clear.skinning.joint_rest_positions[usize::from(j)];
-                    let depths = no_clear
-                        .skinning
-                        .joints_4
-                        .iter()
-                        .zip(&no_clear.skinning.weights_4)
-                        .zip(no_clear.body.positions.as_chunks::<3>().0)
-                        .filter(|((js, ws), p)| {
-                            let w: f32 = (0..4).filter(|&k| js[k] == j).map(|k| ws[k]).sum();
-                            let d2: f32 = (0..3).map(|a| (p[a] - at[a]).powi(2)).sum();
-                            w > 0.2 && d2 < 0.013f32.powi(2)
-                        })
-                        .map(|(_, p)| (0..3).map(|a| (p[a] - at[a]) * palm.up[a]).sum::<f32>());
-                    let (low, high) =
-                        depths.fold((0.0f32, 0.0f32), |(lo, hi), d| (lo.min(d), hi.max(d)));
-                    assert!(
-                        low < -0.003 && high > 0.003,
-                        "{name} rests outside its finger: skin {low:.4}..{high:.4} m"
-                    );
-                }
+        assert_fingers_inside(&no_clear, "wayfarer");
+        // Thin little fingers and claws are where the fit has least to measure.
+        for (label, params) in [
+            (
+                "small and thin",
+                [("body.height", 1.4), ("body.weight", 0.0)],
+            ),
+            ("claws", [("body.height", 1.74), ("body.handClaws", 1.0)]),
+        ] {
+            let mut recipe = parahuman_core::CharacterRecipe::default();
+            for (id, value) in params {
+                recipe
+                    .params
+                    .insert(id.to_owned(), serde_json::json!(value));
             }
+            let options = AssembleOptions {
+                lod: Lod::Medium,
+                build_expressions: false,
+                compose_skin_size: None,
+                headless: true,
+                bone_profile: parahuman_core::BoneProfile::FirstPerson,
+                eye_clearance_m: None,
+            };
+            let hand = bundle.assemble(&recipe, options).expect(label);
+            assert_fingers_inside(&hand, label);
         }
 
         // 1. All 30 finger joints + 4 forearm twist joints carry non-zero body skinning weights.
@@ -1713,4 +1710,69 @@ fn bundle_end_to_end_when_present() {
         let tex_old = bundle.compose_skin(&r_old, 128).unwrap();
         assert_ne!(tex_old.rgba, tex_ripped_128.rgba);
     }
+}
+
+/// Every finger joint, knuckles included, sits inside the hand: a line through it along the
+/// palm's direction meets skin on both sides, and the joint is well in from either.
+fn assert_fingers_inside(human: &parahuman_core::AssembledCharacter, label: &str) {
+    let joint = |name: &str| {
+        let mut ids = human.skinning.joint_ids.iter();
+        ids.position(|id| id == name).expect("finger joint")
+    };
+    let palms = human.first_person_anchors();
+    let body = human.body.positions.as_chunks::<3>().0;
+    for (side, palm) in [("l", &palms.palm_l), ("r", &palms.palm_r)] {
+        for finger in ["index", "middle", "ring", "pinky"] {
+            for segment in [1, 2, 3] {
+                let name = format!("{finger}_0{segment}_{side}");
+                let at = human.skinning.joint_rest_positions[joint(&name)];
+                let crossings: Vec<f32> = human
+                    .body
+                    .indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter_map(|t| line_crossing(at, palm.up, t.map(|v| body[v as usize])))
+                    .filter(|d| d.abs() < 0.04)
+                    .collect();
+                // How far in from the back of the hand (0) to the palm side (1).
+                let nearest = |sign: f32| {
+                    crossings
+                        .iter()
+                        .map(|d| d * sign)
+                        .filter(|d| *d > 0.0)
+                        .fold(f32::INFINITY, f32::min)
+                };
+                let (back, front) = (nearest(-1.0), nearest(1.0));
+                let depth = back / (back + front);
+                assert!(
+                (0.2..=0.8).contains(&depth),
+                "{label}: {name} rests outside the skin or against it: crossings {crossings:?} m"
+            );
+            }
+        }
+    }
+}
+
+/// Signed distance from `at` along `dir` to where that line crosses `triangle`.
+fn line_crossing(at: [f32; 3], dir: [f32; 3], triangle: [[f32; 3]; 3]) -> Option<f32> {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let [a, b, c] = triangle;
+    let (e1, e2, t) = (sub(b, a), sub(c, a), sub(at, a));
+    let p = cross(dir, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    let q = cross(t, e1);
+    let (u, v) = (dot(t, p) / det, dot(dir, q) / det);
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| dot(e2, q) / det)
 }

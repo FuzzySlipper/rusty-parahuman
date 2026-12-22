@@ -23,6 +23,9 @@ const KNUCKLE_SHARE: [f32; 4] = [0.506, 0.467, 0.469, 0.529];
 const JOINT_DEPTH: f32 = 0.4;
 /// The hand length the distances below were authored for, in metres.
 const REFERENCE_HAND_M: f32 = 0.19;
+/// How far from a joint its skin is looked for, at the reference hand length.
+const FINGER_REACH: f32 = 0.03;
+const KNUCKLE_REACH: f32 = 0.045;
 const SMOOTHING_ROUNDS: usize = 4;
 
 type V3 = [f32; 3];
@@ -100,7 +103,7 @@ pub(crate) fn fit_knuckles(
                 placed[0] = lerp(wrist, rest[0], want / to_knuckle);
             }
             let before = placed;
-            let mut has_flesh = false;
+            let mut sunk = 0;
             for j in 0..3 {
                 let previous = if j == 0 { wrist } else { before[j - 1] };
                 let back = unit(sub(before[j], previous));
@@ -118,14 +121,28 @@ pub(crate) fn fit_knuckles(
                 if j == 0 {
                     carry.extend(knuckle_bones.iter().filter(|&&b| b != bones[0]));
                 }
-                if let Some(shift) = skin.sink(triangles, &carry, before[j], along, palm, size) {
-                    has_flesh = true;
+                // A knuckle drawn back sits in the hand, which is thicker than a finger.
+                let reach = if j == 0 { KNUCKLE_REACH } else { FINGER_REACH } * size;
+                let sink = |at: V3| skin.sink(triangles, &carry, at, along, palm, reach, size);
+                let shift = sink(before[j]).or_else(|| {
+                    if j == 0 {
+                        return None;
+                    }
+                    // The line passed beside a thin finger: start from the finger's middle.
+                    let aside = skin.off_centre(&carry, before[j], along, palm, size)?;
+                    Some(add(aside, sink(add(before[j], aside))?))
+                });
+                if let Some(shift) = shift {
+                    sunk += 1;
                     if length(shift) >= 0.001 * size {
                         placed[j] = add(before[j], shift);
                     }
+                } else if j == 0 {
+                    // Drawn back but not sunk, a knuckle would rest on the back of the hand.
+                    placed[0] = rest[0];
                 }
             }
-            if !has_flesh || (0..3).all(|j| length(sub(placed[j], rest[j])) < 1e-9) {
+            if sunk == 0 || (0..3).all(|j| length(sub(placed[j], rest[j])) < 1e-9) {
                 continue;
             }
             for j in 0..3 {
@@ -192,7 +209,9 @@ impl Skin<'_> {
     }
 
     /// The move that puts `joint` at [`JOINT_DEPTH`] of the flesh `carry` moves,
-    /// measured across the finger (`along`) in the palm's direction.
+    /// measured across the finger (`along`) in the palm's direction, looking up
+    /// to `reach` either way.
+    #[allow(clippy::too_many_arguments)]
     fn sink(
         &self,
         triangles: &[u16],
@@ -200,11 +219,11 @@ impl Skin<'_> {
         joint: V3,
         along: V3,
         palm: V3,
+        reach: f32,
         size: f32,
     ) -> Option<V3> {
         let along = unit(along);
         let across = unit(sub(palm, scale(along, dot(palm, along))));
-        let reach = 0.03 * size;
         let carried = |v: u16| -> f32 { carry.iter().map(|&b| self.share(v.into(), b)).sum() };
         let (mut low, mut high, mut hits) = (f32::INFINITY, f32::NEG_INFINITY, 0);
         for &[a, b, c] in triangles.as_chunks::<3>().0 {
@@ -237,6 +256,24 @@ impl Skin<'_> {
         }
         (hits >= 2 && high - low > 0.004 * size)
             .then(|| scale(across, low + JOINT_DEPTH * (high - low)))
+    }
+
+    /// How far sideways the middle of a finger's cross-section lies from `joint`.
+    fn off_centre(&self, carry: &[usize], joint: V3, along: V3, palm: V3, size: f32) -> Option<V3> {
+        let along = unit(along);
+        let sideways = unit(cross(along, palm));
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in 0..self.len() {
+            let d = sub(self.point(v), joint);
+            if length(d) > 0.02 * size || dot(d, along).abs() > 0.006 * size {
+                continue;
+            }
+            if carry.iter().map(|&b| self.share(v, b)).sum::<f32>() >= 0.5 {
+                low = low.min(dot(d, sideways));
+                high = high.max(dot(d, sideways));
+            }
+        }
+        (low < high).then(|| scale(sideways, 0.5 * (low + high)))
     }
 
     /// Replaces the influences of `group` on vertex `v` with `amounts`.
@@ -433,12 +470,28 @@ mod tests {
         let joint = [0.03, 0.003, 0.001];
         let palm = [0.0, -1.0, 0.0];
         let shift = skin
-            .sink(&triangles, &[0], joint, [1.0, 0.0, 0.0], palm, 1.0)
+            .sink(
+                &triangles,
+                &[0],
+                joint,
+                [1.0, 0.0, 0.0],
+                palm,
+                FINGER_REACH,
+                1.0,
+            )
             .expect("the tube has a cross-section");
         let placed = add(joint, shift);
         assert!((placed[1] - -0.01 * JOINT_DEPTH).abs() < 1e-5, "{placed:?}");
         assert!(skin
-            .sink(&triangles, &[1], joint, [1.0, 0.0, 0.0], palm, 1.0)
+            .sink(
+                &triangles,
+                &[1],
+                joint,
+                [1.0, 0.0, 0.0],
+                palm,
+                FINGER_REACH,
+                1.0
+            )
             .is_none());
     }
 }
