@@ -14,6 +14,7 @@
 //! measure keeps the skeleton's joints.
 
 use crate::aspack::SkeletonPack;
+use crate::morph::BodyMeshData;
 
 const FINGERS: [&str; 4] = ["index", "middle", "ring", "pinky"];
 /// Wrist-to-knuckle share of the wrist-to-fingertip length, per finger
@@ -21,6 +22,8 @@ const FINGERS: [&str; 4] = ["index", "middle", "ring", "pinky"];
 const KNUCKLE_SHARE: [f32; 4] = [0.506, 0.467, 0.469, 0.529];
 /// How deep a joint sits in the finger, from its back (0) to its pad (1).
 const JOINT_DEPTH: f32 = 0.4;
+/// The least a joint may sit in from either side of a simplified finger.
+const MIN_DEPTH: f32 = 0.25;
 /// The hand length the distances below were authored for, in metres.
 const REFERENCE_HAND_M: f32 = 0.19;
 /// How far from a joint its skin is looked for, at the reference hand length.
@@ -38,12 +41,17 @@ struct Moved {
 /// Moves the finger joints of `joints` (the rest positions of `joint_ids` on
 /// the body `points`) into the fingers and returns `skeleton` with the skin
 /// weights around them re-spread. `None` when the rig has no fingers.
+///
+/// Fingers are fitted to the full skin at every level of detail, so a pose suits
+/// them all. `simplified` is the mesh drawn in the skin's place, if another: a
+/// joint its thinner fingers leave out is moved just far enough to sit inside.
 pub(crate) fn fit_knuckles(
     skeleton: &SkeletonPack,
     joint_ids: &[String],
     joints: &mut [V3],
     points: &[f32],
     triangles: &[u16],
+    simplified: Option<&BodyMeshData>,
 ) -> Option<SkeletonPack> {
     let bone = |name: &str| skeleton.bones.iter().position(|b| b.name == name);
     let joint = |name: &str| joint_ids.iter().position(|id| id == name);
@@ -53,6 +61,14 @@ pub(crate) fn fit_knuckles(
         weights: skeleton.weights.clone(),
         points,
     };
+    let simplified = simplified.and_then(|mesh| {
+        let triangles: Option<Vec<u16>> = mesh
+            .indices
+            .iter()
+            .map(|&i| u16::try_from(i).ok())
+            .collect();
+        Some((Skin::of_mesh(skeleton, mesh), triangles?))
+    });
     let mut any_moved = false;
     let mut neighbours: Option<Vec<Vec<u32>>> = None;
     for side in ["l", "r"] {
@@ -141,6 +157,9 @@ pub(crate) fn fit_knuckles(
                     // Drawn back but not sunk, a knuckle would rest on the back of the hand.
                     placed[0] = rest[0];
                 }
+                if let Some((mesh, triangles)) = &simplified {
+                    placed[j] = mesh.settle(triangles, &carry, placed[j], along, palm, reach, size);
+                }
             }
             if sunk == 0 || (0..3).all(|j| length(sub(placed[j], rest[j])) < 1e-9) {
                 continue;
@@ -179,7 +198,22 @@ struct Skin<'a> {
     points: &'a [f32],
 }
 
-impl Skin<'_> {
+impl<'a> Skin<'a> {
+    /// A simplified body mesh, weighted by the skin vertices it stands for.
+    fn of_mesh(skeleton: &SkeletonPack, mesh: &'a BodyMeshData) -> Self {
+        let slots = || {
+            mesh.uv_map
+                .iter()
+                .flat_map(|&v| usize::from(v) * skeleton.k..(usize::from(v) + 1) * skeleton.k)
+        };
+        Skin {
+            k: skeleton.k,
+            idx: slots().map(|s| skeleton.idx[s]).collect(),
+            weights: slots().map(|s| skeleton.weights[s]).collect(),
+            points: &mesh.positions,
+        }
+    }
+
     fn len(&self) -> usize {
         self.points.len() / 3
     }
@@ -222,10 +256,65 @@ impl Skin<'_> {
         reach: f32,
         size: f32,
     ) -> Option<V3> {
-        let along = unit(along);
-        let across = unit(sub(palm, scale(along, dot(palm, along))));
+        let across = square_to(palm, along);
+        let hits = self.crossings(triangles, carry, joint, across, reach);
+        let (low, high) = (hits.first()?, hits.last()?);
+        (high - low > 0.004 * size).then(|| scale(across, low + JOINT_DEPTH * (high - low)))
+    }
+
+    /// `joint` itself when it is well inside this mesh, else the nearest place
+    /// found for it that is. Unchanged when the mesh has no flesh there.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &self,
+        triangles: &[u16],
+        carry: &[usize],
+        joint: V3,
+        along: V3,
+        palm: V3,
+        reach: f32,
+        size: f32,
+    ) -> V3 {
+        let across = square_to(palm, along);
+        let nudge = |at: V3, low: f32, high: f32| {
+            let share = -low / (high - low);
+            let wanted = share.clamp(MIN_DEPTH, 1.0 - MIN_DEPTH);
+            add(at, scale(across, (wanted - share) * (high - low)))
+        };
+        // Skin close on both sides settles it, whichever bone the coarse weights give that skin to.
+        let hits = self.crossings(triangles, &[], joint, across, reach);
+        let after = hits.partition_point(|&d| d <= 0.0);
+        if let (Some(&low), Some(&high)) = (hits[..after].last(), hits.get(after)) {
+            return nudge(joint, low, high);
+        }
+        // Outside: onto the finger's own skin, from the finger's middle if the line passed beside it.
+        let aside = self.off_centre(carry, joint, along, palm, size);
+        for at in [Some(joint), aside.map(|a| add(joint, a))]
+            .into_iter()
+            .flatten()
+        {
+            let hits = self.crossings(triangles, carry, at, across, reach);
+            if let (Some(&low), Some(&high)) = (hits.first(), hits.last()) {
+                if high - low > 1e-4 * size {
+                    return nudge(at, low, high);
+                }
+            }
+        }
+        joint
+    }
+
+    /// Signed distances from `joint` along `dir` to the skin `carry` moves (all
+    /// skin when empty), in order and within `reach`.
+    fn crossings(
+        &self,
+        triangles: &[u16],
+        carry: &[usize],
+        joint: V3,
+        dir: V3,
+        reach: f32,
+    ) -> Vec<f32> {
         let carried = |v: u16| -> f32 { carry.iter().map(|&b| self.share(v.into(), b)).sum() };
-        let (mut low, mut high, mut hits) = (f32::INFINITY, f32::NEG_INFINITY, 0);
+        let mut hits = Vec::new();
         for &[a, b, c] in triangles.as_chunks::<3>().0 {
             let corner = self.point(a.into());
             // Cheap reject before the weight sums: a finger triangle is small.
@@ -234,7 +323,7 @@ impl Skin<'_> {
             }
             let e1 = sub(self.point(b.into()), corner);
             let e2 = sub(self.point(c.into()), corner);
-            let p = cross(across, e2);
+            let p = cross(dir, e2);
             let det = dot(e1, p);
             if det.abs() < 1e-14 {
                 continue;
@@ -242,20 +331,19 @@ impl Skin<'_> {
             let t = sub(joint, corner);
             let u = dot(t, p) / det;
             let q = cross(t, e1);
-            let v = dot(across, q) / det;
+            let v = dot(dir, q) / det;
             if !(0.0..=1.0).contains(&u) || v < 0.0 || u + v > 1.0 {
                 continue;
             }
             let distance = dot(e2, q) / det;
-            if distance.abs() > reach || carried(a) + carried(b) + carried(c) < 1.5 {
-                continue;
+            if distance.abs() <= reach
+                && (carry.is_empty() || carried(a) + carried(b) + carried(c) >= 1.5)
+            {
+                hits.push(distance);
             }
-            low = low.min(distance);
-            high = high.max(distance);
-            hits += 1;
         }
-        (hits >= 2 && high - low > 0.004 * size)
-            .then(|| scale(across, low + JOINT_DEPTH * (high - low)))
+        hits.sort_by(f32::total_cmp);
+        hits
     }
 
     /// How far sideways the middle of a finger's cross-section lies from `joint`.
@@ -431,6 +519,12 @@ fn unit(a: V3) -> V3 {
     } else {
         a
     }
+}
+
+/// `dir` made perpendicular to `along`, at unit length.
+fn square_to(dir: V3, along: V3) -> V3 {
+    let along = unit(along);
+    unit(sub(dir, scale(along, dot(dir, along))))
 }
 
 fn lerp(a: V3, b: V3, t: f32) -> V3 {

@@ -703,6 +703,7 @@ impl ParahumanBundle {
                     &mut joints,
                     &morph.skin_positions,
                     &self.mesh.skin_tri,
+                    (body.lod == Lod::Low).then_some(&body),
                 )
             })
             .flatten();

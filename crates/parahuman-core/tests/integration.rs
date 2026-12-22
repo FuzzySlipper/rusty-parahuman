@@ -1342,9 +1342,9 @@ fn bundle_end_to_end_when_present() {
                 .position(|id| id == name)
                 .unwrap_or_else(|| panic!("missing MPFB2 joint {name}")) as u16
         };
-        assert_fingers_inside(&no_clear, "wayfarer");
         // Thin little fingers and claws are where the fit has least to measure.
         for (label, params) in [
+            ("wayfarer", [("body.height", 1.74), ("body.weight", 0.45)]),
             (
                 "small and thin",
                 [("body.height", 1.4), ("body.weight", 0.0)],
@@ -1357,16 +1357,19 @@ fn bundle_end_to_end_when_present() {
                     .params
                     .insert(id.to_owned(), serde_json::json!(value));
             }
-            let options = AssembleOptions {
-                lod: Lod::Medium,
-                build_expressions: false,
-                compose_skin_size: None,
-                headless: true,
-                bone_profile: parahuman_core::BoneProfile::FirstPerson,
-                eye_clearance_m: None,
-            };
-            let hand = bundle.assemble(&recipe, options).expect(label);
-            assert_fingers_inside(&hand, label);
+            // The low mesh's fingers are thinner than the skin the joints are fitted to.
+            for lod in [Lod::Medium, Lod::Low] {
+                let options = AssembleOptions {
+                    lod,
+                    build_expressions: false,
+                    compose_skin_size: None,
+                    headless: true,
+                    bone_profile: parahuman_core::BoneProfile::FirstPerson,
+                    eye_clearance_m: None,
+                };
+                let hand = bundle.assemble(&recipe, options).expect(label);
+                assert_fingers_inside(&hand, &format!("{label}, {lod:?}"));
+            }
         }
 
         // 1. All 30 finger joints + 4 forearm twist joints carry non-zero body skinning weights.
@@ -1714,6 +1717,7 @@ fn bundle_end_to_end_when_present() {
 
 /// Every finger joint, knuckles included, sits inside the hand: a line through it along the
 /// palm's direction meets skin on both sides, and the joint is well in from either.
+#[cfg(feature = "fs")]
 fn assert_fingers_inside(human: &parahuman_core::AssembledCharacter, label: &str) {
     let joint = |name: &str| {
         let mut ids = human.skinning.joint_ids.iter();
@@ -1755,6 +1759,7 @@ fn assert_fingers_inside(human: &parahuman_core::AssembledCharacter, label: &str
 }
 
 /// Signed distance from `at` along `dir` to where that line crosses `triangle`.
+#[cfg(feature = "fs")]
 fn line_crossing(at: [f32; 3], dir: [f32; 3], triangle: [[f32; 3]; 3]) -> Option<f32> {
     let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
