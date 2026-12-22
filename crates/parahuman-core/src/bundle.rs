@@ -22,6 +22,7 @@ use crate::garments::{
     cut_trousers_under_boots, fit_garments_with_skin_cage, tuck_garment_sleeves,
     tuck_garment_waist_under_belt, FittedGarments,
 };
+use crate::knuckles::fit_knuckles;
 use crate::morph::{
     build_body_mesh, evaluate_morph, measure_natural_waist_y, BodyMeshData, FaceLandmarks,
 };
@@ -684,13 +685,32 @@ impl ParahumanBundle {
                 )
             }
         };
-        let joints = active_regions.refit_for_morph(
+        let mut joints = active_regions.refit_for_morph(
             &morph.skin_positions,
             &self.skeleton.points,
             morph.landmarks.eye_l.center,
             morph.landmarks.eye_r.center,
         );
-        let skinning = active_map.quantize_skin_weights(&self.skeleton, &body.uv_map, joints);
+        // The first-person hands close round what they hold, so their joints and
+        // weights follow this body's own fingers.
+        let first_person = matches!(opts.bone_profile, BoneProfile::FirstPerson);
+        let joint_ids: Vec<String> = active_map.joints.iter().map(|j| j.id.clone()).collect();
+        let hands = first_person
+            .then(|| {
+                fit_knuckles(
+                    &self.skeleton,
+                    &joint_ids,
+                    &mut joints,
+                    &morph.skin_positions,
+                    &self.mesh.skin_tri,
+                )
+            })
+            .flatten();
+        let skinning = active_map.quantize_skin_weights(
+            hands.as_ref().unwrap_or(&self.skeleton),
+            &body.uv_map,
+            joints,
+        );
 
         let build_expressions = !opts.headless && opts.build_expressions;
         let expressions =

@@ -19,6 +19,7 @@ pub mod eyes;
 pub mod face_compose;
 pub mod garments;
 pub mod glb;
+mod knuckles;
 pub mod morph;
 pub mod portrait;
 pub mod recipe;

@@ -1342,6 +1342,35 @@ fn bundle_end_to_end_when_present() {
                 .position(|id| id == name)
                 .unwrap_or_else(|| panic!("missing MPFB2 joint {name}")) as u16
         };
+        // Finger joints sit inside the fingers: skin on both the palm side and the back.
+        let palms = no_clear.first_person_anchors();
+        for (side, palm) in [("l", &palms.palm_l), ("r", &palms.palm_r)] {
+            for finger in ["index", "middle", "ring", "pinky"] {
+                for segment in [2, 3] {
+                    let name = format!("{finger}_0{segment}_{side}");
+                    let j = jidx(&name);
+                    let at = no_clear.skinning.joint_rest_positions[usize::from(j)];
+                    let depths = no_clear
+                        .skinning
+                        .joints_4
+                        .iter()
+                        .zip(&no_clear.skinning.weights_4)
+                        .zip(no_clear.body.positions.as_chunks::<3>().0)
+                        .filter(|((js, ws), p)| {
+                            let w: f32 = (0..4).filter(|&k| js[k] == j).map(|k| ws[k]).sum();
+                            let d2: f32 = (0..3).map(|a| (p[a] - at[a]).powi(2)).sum();
+                            w > 0.2 && d2 < 0.013f32.powi(2)
+                        })
+                        .map(|(_, p)| (0..3).map(|a| (p[a] - at[a]) * palm.up[a]).sum::<f32>());
+                    let (low, high) =
+                        depths.fold((0.0f32, 0.0f32), |(lo, hi), d| (lo.min(d), hi.max(d)));
+                    assert!(
+                        low < -0.003 && high > 0.003,
+                        "{name} rests outside its finger: skin {low:.4}..{high:.4} m"
+                    );
+                }
+            }
+        }
 
         // 1. All 30 finger joints + 4 forearm twist joints carry non-zero body skinning weights.
         for name in [
