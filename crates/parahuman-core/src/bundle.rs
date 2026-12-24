@@ -690,7 +690,7 @@ impl ParahumanBundle {
         let id = recipe.param_str("frame.basis", "mpfb");
         let basis = self.bases.get(id);
         let mut warnings = Vec::new();
-        if basis.is_none() && (id == "gnm" || id.starts_with("gnm-fit-")) {
+        if basis.is_none() && recipe.requests_gnm() {
             warnings.push(format!("Missing compiled GNM basis {id}, using MPFB2. Export the runtime and garment packs with Studio pack-gnm."));
         }
         let (mesh, skeleton) =

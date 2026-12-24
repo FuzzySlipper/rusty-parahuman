@@ -104,14 +104,23 @@ pub(crate) fn param_f32_any(recipe: &CharacterRecipe, keys: &[&str], default: f3
     default
 }
 
-/// Body muscle slider (`body.muscle`, accepting `body.muscular` alias, default `0.5`).
+/// Body muscle slider (`body.muscle`, accepting `body.muscular` alias, default `0.42` for GNM and `0.5` for MPFB2).
 pub(crate) fn body_muscle_param(recipe: &CharacterRecipe) -> f32 {
-    param_f32_any(recipe, &["body.muscle", "body.muscular"], 0.5)
+    param_f32_any(
+        recipe,
+        &["body.muscle", "body.muscular"],
+        if recipe.requests_gnm() { 0.42 } else { 0.5 },
+    )
 }
 
-/// Body fat / weight slider (`body.fat`, accepting `body.weight` alias, default `0.45`).
+/// Body fat / weight slider (`body.fat`, accepting `body.weight` alias, default `0.30` for GNM and `0.45` for MPFB2).
 pub(crate) fn body_fat_param(recipe: &CharacterRecipe) -> f32 {
-    param_f32_any(recipe, &["body.fat", "body.weight"], 0.45).clamp(0.0, 1.0)
+    param_f32_any(
+        recipe,
+        &["body.fat", "body.weight"],
+        if recipe.requests_gnm() { 0.30 } else { 0.45 },
+    )
+    .clamp(0.0, 1.0)
 }
 
 /// Compute Asset Studio's `muscleDefinition`, `muscleScale`, `lineRel`, and `age`

@@ -218,6 +218,11 @@ impl CharacterRecipe {
             .unwrap_or(default)
     }
 
+    pub(crate) fn requests_gnm(&self) -> bool {
+        let id = self.param_str("frame.basis", "mpfb");
+        id == "gnm" || id.starts_with("gnm-fit-")
+    }
+
     /// Resolve binary gender scalar (`0.0` female, `1.0` male) respecting explicit `gender` field.
     pub fn gender_scalar(&self) -> f32 {
         match self.gender {

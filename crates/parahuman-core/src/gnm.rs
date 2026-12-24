@@ -9,6 +9,7 @@ use crate::{
     expressions::{ExpressionRigData, MorphTargetDeltas, MouthInteriorSpec, EXPRESSION_NAMES},
     morph::{compute_smooth_normals, BodyMeshData, EyePlacement, FaceLandmarks, MorphOutput},
     recipe::{CharacterRecipe, Lod},
+    skin_anatomy::{body_fat_param, body_muscle_param},
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -315,8 +316,8 @@ impl Paint {
     }
     /// Interpolate Studio's anatomy shading and retone its reference ramp.
     pub fn body(&self, r: &CharacterRecipe, tone: [u8; 3], size: usize, out: &mut [u8]) {
-        let muscle = r.param_f32("body.muscle", 0.42) + 0.6 * r.param_f32("body.heroicMuscle", 0.);
-        let fat = r.param_f32("body.fat", r.param_f32("body.weight", 0.30));
+        let muscle = body_muscle_param(r) + 0.6 * r.param_f32("body.heroicMuscle", 0.);
+        let fat = body_fat_param(r);
         let mix = ((muscle - 0.25) * 1.6 * (1. - 0.75 * fat) / (0.3686 * 1.4)).clamp(0., 1.);
         for (i, d) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let j = 3 * self.pixel(i, size);

@@ -242,15 +242,17 @@ fn blend_layer(dst: &mut [u8], layer: &[u8], entry: &FaceLayerEntry, tint_hex: &
 /// `body.muscle`, `body.heroicMuscle`, `body.fat`/`body.weight`, `body.age`,
 /// `facialHair`, `facialHairColor`, `bodySkin`, and `bodySkinColor`).
 pub fn skin_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
+    // The painter uses f32 values directly. Rounding them here can merge
+    // distinct shading ramps even when the difference is below 0.001.
     let inputs = serde_json::json!({
         "size": size,
         "basis": recipe.param_str("frame.basis","mpfb"),
         "skinTone": recipe.param_str("style.skinTone", ""),
         "hairColor": recipe.param_str("style.hairColor", ""),
-        "muscle": (body_muscle_param(recipe) * 1000.0).round() as i32,
-        "heroicMuscle": (recipe.param_f32("body.heroicMuscle", 0.0) * 1000.0).round() as i32,
-        "fat": (body_fat_param(recipe) * 1000.0).round() as i32,
-        "age": (recipe.param_f32("body.age", 0.35).clamp(0.0, 1.0) * 1000.0).round() as i32,
+        "muscle": body_muscle_param(recipe).to_bits(),
+        "heroicMuscle": recipe.param_f32("body.heroicMuscle", 0.0).to_bits(),
+        "fat": body_fat_param(recipe).to_bits(),
+        "age": recipe.param_f32("body.age", 0.35).clamp(0.0, 1.0).to_bits(),
         "faceLayers": recipe.face_layers,
     });
     crate::recipe::fnv1a(inputs.to_string().as_bytes())

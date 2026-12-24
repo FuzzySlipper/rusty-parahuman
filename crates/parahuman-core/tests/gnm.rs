@@ -35,6 +35,24 @@ fn stock_and_fitted_gnm_in_both_rigs() {
     let mut recipe = CharacterRecipe::default();
     recipe.params.insert("frame.basis".into(), json!("gnm"));
     recipe.params.insert("body.gender".into(), json!(0.0));
+    let mut explicit = recipe.clone();
+    explicit.params.insert("body.muscle".into(), json!(0.5));
+    explicit.params.insert("body.fat".into(), json!(0.45));
+    let implicit = bundle.compose_skin(&recipe, 512).unwrap();
+    let different = bundle.compose_skin(&explicit, 512).unwrap();
+    assert!(implicit.rgba != different.rgba);
+    assert_ne!(
+        skin_texture_key(&recipe, 512),
+        skin_texture_key(&explicit, 512)
+    );
+    explicit.params.insert("body.muscle".into(), json!(0.42));
+    explicit.params.insert("body.fat".into(), json!(0.30));
+    assert!(implicit.rgba == bundle.compose_skin(&explicit, 512).unwrap().rgba);
+    assert_eq!(
+        skin_texture_key(&recipe, 512),
+        skin_texture_key(&explicit, 512)
+    );
+
     let female = bundle.assemble(&recipe, opts).unwrap();
     assert!(female.warnings.is_empty(), "{:?}", female.warnings);
     recipe.params.insert("body.gender".into(), json!(1.0));
@@ -107,4 +125,27 @@ fn stock_and_fitted_gnm_in_both_rigs() {
         tested += 1;
     }
     assert!(tested > 0);
+}
+
+#[test]
+fn skin_cache_uses_the_defaults_for_the_selected_body() {
+    for basis in ["gnm", "gnm-fit-custom", "mpfb"] {
+        let mut r = CharacterRecipe::default();
+        r.params.insert("frame.basis".into(), json!(basis));
+        let implicit = skin_texture_key(&r, 512);
+        r.params.insert("body.muscle".into(), json!(0.5));
+        r.params.insert("body.fat".into(), json!(0.45));
+        let mpfb = skin_texture_key(&r, 512);
+        r.params.insert("body.muscle".into(), json!(0.42));
+        r.params.insert("body.fat".into(), json!(0.30));
+        let gnm = skin_texture_key(&r, 512);
+        assert_ne!(gnm, mpfb);
+        assert_eq!(
+            implicit,
+            if basis == "mpfb" { mpfb } else { gnm },
+            "{basis}"
+        );
+        r.params.insert("body.muscle".into(), json!(0.4204));
+        assert_ne!(skin_texture_key(&r, 512), gnm);
+    }
 }
