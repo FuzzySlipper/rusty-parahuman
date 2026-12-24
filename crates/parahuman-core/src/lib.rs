@@ -21,6 +21,7 @@ pub mod garments;
 pub mod glb;
 mod knuckles;
 pub mod morph;
+mod outside;
 pub mod portrait;
 pub mod recipe;
 pub mod rest;

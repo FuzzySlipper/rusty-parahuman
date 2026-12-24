@@ -8,6 +8,7 @@ use crate::bone_map::QuantizedSkinning;
 use crate::eyes::Eyeballs;
 use crate::garments::FittedGarments;
 use crate::morph::BodyMeshData;
+use crate::outside::{outermost, Shell};
 use crate::rest::{Face, FittedRig};
 use crate::tint::dye_tint_png;
 use crate::wardrobe::{WardrobePiece, Worn};
@@ -193,6 +194,9 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
     let has_iris = eyes.is_some_and(|e| !e.iris.indices.is_empty());
 
     let mut bin = Binary::default();
+    let outside = garments
+        .filter(|garments| garments.rigid.iter().any(|garment| garment.held.is_some()))
+        .map(|garments| outside_of(body, worn, pieces, garments));
     let mut bounds_min = [f32::INFINITY; 3];
     let mut bounds_max = [f32::NEG_INFINITY; 3];
     let mut include_bounds = |positions: &[f32]| {
@@ -217,6 +221,9 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             &body.indices,
             0,
         );
+        if let Some(outside) = &outside {
+            bin.values(&mut body_primitive, "_OUTSIDE", &outside.body);
+        }
         if let Some(face) = face {
             let targets: Vec<Value> = face
                 .targets
@@ -242,7 +249,7 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
     let mut static_primitives = Vec::new();
     let mut morph_meshes: Vec<(&str, Value)> = Vec::new();
 
-    for part in &worn.parts {
+    for (index, part) in worn.parts.iter().enumerate() {
         if part.indices.is_empty() {
             continue;
         }
@@ -264,6 +271,9 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
             &part.indices,
             slot,
         );
+        if let Some(outside) = &outside {
+            bin.values(&mut prim, "_OUTSIDE", &outside.worn[index]);
+        }
         if !part.morph_targets.is_empty() {
             let targets: Vec<Value> = part
                 .morph_targets
@@ -333,12 +343,12 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
         }
     }
     if let Some(garments) = garments {
-        for g in &garments.rigid {
+        for (index, g) in garments.rigid.iter().enumerate() {
             if g.indices.is_empty() {
                 continue;
             }
             include_bounds(&g.positions);
-            static_primitives.push(bin.primitive(
+            let mut prim = bin.primitive(
                 &g.positions,
                 &g.normals,
                 &g.uvs,
@@ -346,7 +356,14 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
                 &g.weights_4,
                 &g.indices,
                 next_slot,
-            ));
+            );
+            if let Some(outside) = &outside {
+                bin.values(&mut prim, "_OUTSIDE", &outside.garments[index]);
+            }
+            if let Some(held) = &g.held {
+                bin.values(&mut prim, "_HELD", held);
+            }
+            static_primitives.push(prim);
             next_slot += 1;
         }
     }
@@ -768,6 +785,19 @@ impl Binary {
         })
     }
 
+    /// Gives `primitive` the attribute `name`, a float a vertex.
+    fn values(&mut self, primitive: &mut Value, name: &str, values: &[f32]) {
+        let accessor = self.accessor(
+            f32_bytes(values),
+            ARRAY_BUFFER,
+            FLOAT,
+            values.len(),
+            "SCALAR",
+            None,
+        );
+        primitive["attributes"][name] = json!(accessor);
+    }
+
     /// Writes a float VEC3 accessor of `values` (three per vertex) holding
     /// only its nonzero vertices, as a sparse accessor over zeros.
     fn sparse_vec3(&mut self, values: &[f32]) -> usize {
@@ -843,6 +873,47 @@ impl Binary {
         }
         self.accessors.push(accessor);
         self.accessors.len() - 1
+    }
+}
+
+/// 1 for each vertex cloth may rest on, by the mesh it is of.
+struct Outside {
+    body: Vec<f32>,
+    worn: Vec<Vec<f32>>,
+    garments: Vec<Vec<f32>>,
+}
+
+fn outside_of(
+    body: &BodyMeshData,
+    worn: &Worn,
+    pieces: &[WardrobePiece],
+    garments: &FittedGarments,
+) -> Outside {
+    let mut shells = vec![Shell {
+        positions: &body.positions,
+        indices: &body.indices,
+        lined: false,
+        held: None,
+    }];
+    shells.extend(worn.parts.iter().map(|part| Shell {
+        positions: &part.positions,
+        indices: &part.indices,
+        lined: pieces[part.piece].slot == "boots",
+        held: None,
+    }));
+    shells.extend(garments.rigid.iter().map(|garment| Shell {
+        positions: &garment.positions,
+        indices: &garment.indices,
+        lined: false,
+        held: garment.held.as_deref(),
+    }));
+    let mut outside = outermost(&shells);
+    let garments = outside.split_off(1 + worn.parts.len());
+    let worn = outside.split_off(1);
+    Outside {
+        body: outside.remove(0),
+        worn,
+        garments,
     }
 }
 

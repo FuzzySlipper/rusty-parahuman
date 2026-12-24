@@ -945,6 +945,66 @@ fn garments_bake_rigidly_by_default_and_extract_soft_slots_when_opted_in() {
         .all(|v| v.is_finite()));
 }
 
+/// A `solvedSlots` garment stays in the body, which says what holds it and
+/// what it may rest on; without one, nothing is written.
+#[test]
+fn a_solved_slot_stays_in_the_body_and_says_what_holds_it() {
+    let bundle = load();
+    let built = |solved: &[&str]| {
+        let mut recipe = CharacterRecipe::default();
+        for (slot, texture) in [("top", "synth-tunic"), ("cloak", "synth-cloak")] {
+            recipe
+                .garment_textures
+                .insert(slot.to_owned(), texture.to_owned());
+        }
+        recipe.solved_slots = solved.iter().map(|&slot| slot.to_owned()).collect();
+        let options = AssembleOptions {
+            lod: Lod::Medium,
+            build_expressions: false,
+            compose_skin_size: None,
+            ..AssembleOptions::default()
+        };
+        let mut made = bundle.assemble(&recipe, options).unwrap();
+        assert_eq!(made.garments.rigid.len(), 2);
+        let rig = fit_rest(&mut made.body, &made.skinning, &t_pose()).unwrap();
+        rig.repose_garments(&mut made.garments);
+        let glb = parahuman_core::build_character_glb(parahuman_core::CharacterGlbOptions {
+            body: &made.body,
+            skinning: &made.skinning,
+            rig: &rig,
+            surface: BodySurface::Color([0.8, 0.6, 0.5, 1.0]),
+            worn: &made.wardrobe,
+            pieces: &bundle.wardrobe_pieces,
+            piece_textures: false,
+            face: None,
+            eyes: Some(&made.eyes),
+            iris_png: None,
+            iris_nearest: true,
+            garments: Some(&made.garments),
+            garment_textures: Some(bundle.garment_textures()),
+        })
+        .bytes;
+        let json = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let document: serde_json::Value = serde_json::from_slice(&glb[20..20 + json]).unwrap();
+        let mut attributes = std::collections::BTreeMap::new();
+        for mesh in document["meshes"].as_array().unwrap() {
+            for primitive in mesh["primitives"].as_array().unwrap() {
+                let material = primitive["material"].as_u64().unwrap() as usize;
+                let name = document["materials"][material]["name"].as_str().unwrap();
+                let has = |name: &str| primitive["attributes"].get(name).is_some();
+                attributes.insert(name.to_owned(), (has("_HELD"), has("_OUTSIDE")));
+            }
+        }
+        attributes
+    };
+    let marked = built(&["cloak"]);
+    assert_eq!(marked["garment/cloak"], (true, true));
+    assert_eq!(marked["garment/tunic"], (false, true));
+    assert_eq!(marked["skin"], (false, true));
+    assert_eq!(marked["eye/iris"], (false, false));
+    assert!(built(&[]).values().all(|marks| *marks == (false, false)));
+}
+
 #[test]
 fn unexpected_schemas_and_missing_optional_files_warn_instead_of_refusing() {
     let mut files = bundle_files();
@@ -1112,6 +1172,7 @@ fn belt_waist_cinch_keeps_bottom_inside_top_and_both_outside_skin() {
             weights_4: vec![[1.0, 0.0, 0.0, 0.0]; nv],
             flags: vec![0; nv],
             soft_capable: false,
+            held: None,
         }
     };
     let mut garments = FittedGarments {
@@ -2669,6 +2730,7 @@ fn skirt_long_and_tintable_hair_and_phase1_shells_resolve_cleanly() {
             weights_4: vec![[1.0, 0.0, 0.0, 0.0]; 3],
             flags: vec![FLAG_SLEEVE_L, 0, FLAG_SLEEVE_L],
             soft_capable: false,
+            held: None,
         }],
         soft: Vec::new(),
         waist_surface: Vec::new(),
@@ -2863,6 +2925,7 @@ fn amiga_pixel_iris_quantization_sclera_and_waist_skin_clearance() {
             weights_4: vec![[1.0, 0.0, 0.0, 0.0]; 3],
             flags: vec![0; 3],
             soft_capable: false,
+            held: None,
         }],
         soft: Vec::new(),
         waist_surface: Vec::new(),

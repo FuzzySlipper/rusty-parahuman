@@ -57,6 +57,9 @@ pub struct FittedGarment {
     pub weights_4: Vec<[f32; 4]>,
     pub flags: Vec<u8>,
     pub soft_capable: bool,
+    /// How far each vertex is held to the pose (1 held, 0 loose), when the
+    /// recipe names the garment in `solved_slots`.
+    pub held: Option<Vec<f32>>,
 }
 
 /// One pinned vertex attachment on an opted-in soft-body garment, ready for
@@ -307,12 +310,15 @@ pub(crate) fn fit_garments_with_skin_cage(
                 .filter(|e| e.tintable)
                 .and_then(|entry| resolve_garment_tint(recipe, slot, entry));
 
-            let wants_soft = template.soft_capable
-                && soft_slots.iter().any(|s| {
-                    s.eq_ignore_ascii_case(slot)
-                        || s.eq_ignore_ascii_case(&template.garment)
-                        || s.eq_ignore_ascii_case(&template.id)
-                });
+            let named = |slots: &[String]| {
+                template.soft_capable
+                    && slots.iter().any(|s| {
+                        s.eq_ignore_ascii_case(slot)
+                            || s.eq_ignore_ascii_case(&template.garment)
+                            || s.eq_ignore_ascii_case(&template.id)
+                    })
+            };
+            let wants_soft = named(soft_slots);
 
             if wants_soft {
                 let pin_weights = lod_mesh
@@ -474,6 +480,10 @@ pub(crate) fn fit_garments_with_skin_cage(
                     weights_4,
                     flags: lod_mesh.flags.clone(),
                     soft_capable: template.soft_capable,
+                    held: lod_mesh
+                        .pin_weights
+                        .clone()
+                        .filter(|_| named(&recipe.solved_slots)),
                 });
             }
         }

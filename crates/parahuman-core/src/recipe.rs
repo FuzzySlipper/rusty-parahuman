@@ -147,6 +147,11 @@ pub struct CharacterRecipe {
     /// Empty by default (every slot bakes rigidly with full Mixamo-22 skinning).
     #[serde(rename = "softSlots", default)]
     pub soft_slots: Vec<String>,
+    /// Cloth-capable slots, garments or garment ids whose shells stay in the
+    /// body, skinned, and say how far each vertex is held to the pose, so the
+    /// renderer can move the loose ones as cloth. Empty by default.
+    #[serde(rename = "solvedSlots", default)]
+    pub solved_slots: Vec<String>,
 }
 
 fn default_schema() -> String {
@@ -179,6 +184,7 @@ impl Default for CharacterRecipe {
             wardrobe: BTreeMap::new(),
             wardrobe_tints: BTreeMap::new(),
             soft_slots: Vec::new(),
+            solved_slots: Vec::new(),
         }
     }
 }
@@ -460,5 +466,6 @@ pub fn generate_npc(
         wardrobe: eq_wardrobe,
         wardrobe_tints: BTreeMap::new(),
         soft_slots: Vec::new(),
+        solved_slots: Vec::new(),
     }
 }
