@@ -146,6 +146,7 @@ pub fn fit_garments(
         lod,
         soft_slots,
         None,
+        false,
     )
 }
 
@@ -168,6 +169,7 @@ pub(crate) fn fit_garments_with_skin_cage(
     lod: Lod,
     soft_slots: &[String],
     skin_cage_weights: Option<SkinCageWeights<'_>>,
+    fitted_cut: bool,
 ) -> FittedGarments {
     let mut out = FittedGarments::default();
     if pack.garments.is_empty() || pack.bind_k == 0 {
@@ -211,7 +213,7 @@ pub(crate) fn fit_garments_with_skin_cage(
             let (mut positions, mut normals) = refit_shell_positions(
                 lod_mesh,
                 pack.bind_k,
-                template.skin_clearance,
+                template.skin_clearance && !fitted_cut,
                 template.solidified,
                 slot,
                 skin_positions,
@@ -227,7 +229,7 @@ pub(crate) fn fit_garments_with_skin_cage(
             {
                 normals = compute_smooth_normals(&positions, &indices);
             }
-            if slot == "top" {
+            if !fitted_cut && slot == "top" {
                 let has_skirt = out
                     .rigid
                     .iter()
@@ -263,7 +265,8 @@ pub(crate) fn fit_garments_with_skin_cage(
             {
                 normals = compute_smooth_normals(&positions, &indices);
             }
-            if slot == "cloak"
+            if (!fitted_cut || template.garment == "apron")
+                && slot == "cloak"
                 && clear_cloak_over_inner_garments(
                     &template.garment,
                     &mut positions,
@@ -280,7 +283,10 @@ pub(crate) fn fit_garments_with_skin_cage(
             // Collect waist-band vertices from non-cloak torso/armor garments for
             // belt fitting, covering the full natural-waist range (0.46..0.72*H)
             // in addition to FLAG_WAIST_BAND while excluding forearm sleeves.
-            if template.slot != "cloak" && template.garment != "greaves" {
+            if (template.slot != "cloak"
+                || (fitted_cut && matches!(template.garment.as_str(), "apron" | "waistcoat")))
+                && template.garment != "greaves"
+            {
                 for (v, &flag) in lod_mesh.flags.iter().enumerate() {
                     if (flag & (FLAG_SLEEVE_L | FLAG_SLEEVE_R)) != 0 {
                         continue;
@@ -463,6 +469,15 @@ pub(crate) fn fit_garments_with_skin_cage(
                         skinning.joint_ids.len(),
                     );
                 }
+                if fitted_cut && template.garment == "coat" {
+                    crate::gnm::blend_coat_back(
+                        &positions,
+                        &mut joints_4,
+                        &mut weights_4,
+                        &skinning.joint_ids,
+                        body_h,
+                    );
+                }
                 out.rigid.push(FittedGarment {
                     id: template.id.clone(),
                     garment: template.garment.clone(),
@@ -487,6 +502,12 @@ pub(crate) fn fit_garments_with_skin_cage(
                 });
             }
         }
+    }
+
+    // Studio already settled the full stack together. Refitting the generic
+    // sleeve and shoulder clearance here adds a second layer of ease.
+    if fitted_cut {
+        return out;
     }
 
     // Sleeved coats (`cloak:coat`) cover inner `top` sleeves: tuck covered

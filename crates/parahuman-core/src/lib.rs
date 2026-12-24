@@ -19,6 +19,7 @@ pub mod eyes;
 pub mod face_compose;
 pub mod garments;
 pub mod glb;
+mod gnm;
 mod knuckles;
 pub mod morph;
 mod outside;

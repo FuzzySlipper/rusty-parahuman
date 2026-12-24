@@ -5985,3 +5985,15 @@ fn body_skin_overlay_slot_supports_blend_modes_aliases_and_stays_independent_of_
         );
     }
 }
+
+#[test]
+fn unavailable_gnm_identity_is_reported_on_an_mpfb_only_bundle() {
+    let bundle = load();
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("frame.basis".into(), serde_json::json!("gnm-fit-absent"));
+    let c = bundle.assemble(&recipe, options()).unwrap();
+    assert!(c.warnings.iter().any(|w| w.contains("gnm-fit-absent")));
+    assert!(!c.body.positions.is_empty());
+}

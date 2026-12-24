@@ -86,7 +86,29 @@ impl FittedRig {
     /// attachment's `joint_offset` into its anchor joint's rotated local frame.
     pub fn repose_garments(&self, garments: &mut crate::garments::FittedGarments) {
         for g in &mut garments.rigid {
+            // Splayed thighs folding inward into a clip rest can pinch the
+            // hem of a continuous skirt into two trouser legs. Keep the
+            // lateral spread below the waist while following the knees in
+            // depth. Playback still has both leg weights.
+            let spread = (g.garment == "skirt" && g.held.is_some()).then(|| g.positions.clone());
             self.repose(&mut g.positions, &mut g.normals, &g.joints_4, &g.weights_4);
+            if let (Some(original), Some(held)) = (spread, &g.held) {
+                for ((p, q), w) in g
+                    .positions
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(original.as_chunks::<3>().0)
+                    .zip(held)
+                {
+                    p[0] += (q[0] - p[0]) * (1. - w);
+                }
+                g.normals = crate::garments::compute_welded_smooth_normals(
+                    &g.positions,
+                    &g.indices,
+                    0.0025,
+                );
+            }
             if g.slot == "cloak" && g.garment == "coat" && !g.indices.is_empty() {
                 g.normals = crate::garments::compute_welded_smooth_normals(
                     &g.positions,

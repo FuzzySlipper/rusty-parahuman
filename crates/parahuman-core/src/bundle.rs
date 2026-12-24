@@ -191,7 +191,7 @@ impl Default for AssembleOptions {
 
 /// Lazily initialized 57-joint MPFB2 first-person bone map, joint regions, and
 /// skin-cage weight tables for [`BoneProfile::FirstPerson`].
-struct FirstPersonRigCache {
+pub(crate) struct FirstPersonRigCache {
     bone_map: BoneMap,
     joint_regions: JointRegions,
     skin_cage_joints: Vec<[u16; 4]>,
@@ -202,6 +202,7 @@ struct FirstPersonRigCache {
 /// from it.
 pub struct ParahumanBundle {
     pub manifest: BundleManifest,
+    bases: BTreeMap<String, crate::gnm::Basis>,
     pub bone_map: BoneMap,
     pub mesh: MeshPack,
     pub low_proxy: Option<LowProxyPack>,
@@ -232,6 +233,20 @@ pub struct ParahumanBundle {
     /// Non-fatal warnings recorded while loading this bundle (unexpected
     /// schema strings, missing optional files listed by the manifest/indexes).
     pub warnings: Vec<String>,
+}
+
+impl FirstPersonRigCache {
+    fn new(map: &BoneMap, skeleton: &SkeletonPack) -> Self {
+        let bone_map = map.first_person();
+        let joint_regions = JointRegions::new(&bone_map, skeleton);
+        let (skin_cage_joints, skin_cage_weights) = bone_map.quantize_skin_cage_weights(skeleton);
+        FirstPersonRigCache {
+            bone_map,
+            joint_regions,
+            skin_cage_joints,
+            skin_cage_weights,
+        }
+    }
 }
 
 impl ParahumanBundle {
@@ -280,6 +295,12 @@ impl ParahumanBundle {
         let (wardrobe_index, garments_index, faces_index) = match read("manifest.json") {
             Some(raw) => {
                 let manifest: BundleManifest = serde_json::from_slice(raw.as_ref())?;
+                self.bases.extend(crate::gnm::Basis::load(
+                    &manifest,
+                    &mut read,
+                    &self.bone_map,
+                    &mut self.warnings,
+                )?);
                 if manifest.schema != "parahuman-overlay/1" && manifest.schema != "parahuman-data/1"
                 {
                     self.warnings.push(format!(
@@ -529,7 +550,9 @@ impl ParahumanBundle {
         };
         let joint_regions = JointRegions::new(&bone_map, &skeleton);
 
+        let bases = crate::gnm::Basis::load(&manifest, &mut read, &bone_map, &mut warnings)?;
         Ok(Self {
+            bases,
             manifest,
             bone_map,
             mesh,
@@ -595,6 +618,16 @@ impl ParahumanBundle {
 
     /// The composited skin and face texture of `recipe` at `size`.
     pub fn compose_skin(&self, recipe: &CharacterRecipe, size: u32) -> Result<RgbaTexture> {
+        if let Some(basis) = self.bases.get(recipe.param_str("frame.basis", "mpfb")) {
+            return crate::face_compose::compose_gnm(
+                &self.face_layers,
+                &self.faces,
+                recipe,
+                size,
+                &self.face_layer_cache,
+                &basis.paint,
+            );
+        }
         let anatomy = if recipe.face_layers.skin_mode == "flat" {
             None
         } else {
@@ -644,18 +677,8 @@ impl ParahumanBundle {
     }
 
     fn first_person_data(&self) -> &FirstPersonRigCache {
-        self.first_person_cache.get_or_init(|| {
-            let bone_map = self.bone_map.first_person();
-            let joint_regions = JointRegions::new(&bone_map, &self.skeleton);
-            let (skin_cage_joints, skin_cage_weights) =
-                bone_map.quantize_skin_cage_weights(&self.skeleton);
-            FirstPersonRigCache {
-                bone_map,
-                joint_regions,
-                skin_cage_joints,
-                skin_cage_weights,
-            }
-        })
+        self.first_person_cache
+            .get_or_init(|| FirstPersonRigCache::new(&self.bone_map, &self.skeleton))
     }
 
     /// Assemble a complete runtime character from a ~1 KB `CharacterRecipe`.
@@ -664,17 +687,43 @@ impl ParahumanBundle {
         recipe: &CharacterRecipe,
         opts: AssembleOptions,
     ) -> Result<AssembledCharacter> {
-        let morph = evaluate_morph(
-            &self.mesh,
-            &self.targets_macro,
-            &self.targets_detail,
-            recipe,
-        );
-        let mut body = build_body_mesh(&self.mesh, self.low_proxy.as_ref(), &morph, opts.lod);
+        let id = recipe.param_str("frame.basis", "mpfb");
+        let basis = self.bases.get(id);
+        let mut warnings = Vec::new();
+        if basis.is_none() && (id == "gnm" || id.starts_with("gnm-fit-")) {
+            warnings.push(format!("Missing compiled GNM basis {id}, using MPFB2. Export the runtime and garment packs with Studio pack-gnm."));
+        }
+        let (mesh, skeleton) =
+            basis.map_or((&self.mesh, &self.skeleton), |b| (&b.mesh, &b.skeleton));
+        let morph = if let Some(b) = basis {
+            b.evaluate(recipe)
+        } else {
+            evaluate_morph(
+                &self.mesh,
+                &self.targets_macro,
+                &self.targets_detail,
+                recipe,
+            )
+        };
+        let mut body = if let Some(b) = basis {
+            b.body(&morph, opts.lod)
+        } else {
+            build_body_mesh(mesh, self.low_proxy.as_ref(), &morph, opts.lod)
+        };
+
         let (active_map, active_regions, skin_cage_weights) = match opts.bone_profile {
-            BoneProfile::Standard => (&self.bone_map, &self.joint_regions, None),
+            BoneProfile::Standard => (
+                &self.bone_map,
+                basis.map_or(&self.joint_regions, |b| &b.joints),
+                None,
+            ),
             BoneProfile::FirstPerson => {
-                let fp = self.first_person_data();
+                let fp = if let Some(b) = basis {
+                    b.first_person
+                        .get_or_init(|| FirstPersonRigCache::new(&self.bone_map, skeleton))
+                } else {
+                    self.first_person_data()
+                };
                 (
                     &fp.bone_map,
                     &fp.joint_regions,
@@ -687,7 +736,7 @@ impl ParahumanBundle {
         };
         let mut joints = active_regions.refit_for_morph(
             &morph.skin_positions,
-            &self.skeleton.points,
+            &skeleton.points,
             morph.landmarks.eye_l.center,
             morph.landmarks.eye_r.center,
         );
@@ -698,24 +747,29 @@ impl ParahumanBundle {
         let hands = first_person
             .then(|| {
                 fit_knuckles(
-                    &self.skeleton,
+                    skeleton,
                     &joint_ids,
                     &mut joints,
                     &morph.skin_positions,
-                    &self.mesh.skin_tri,
+                    &mesh.skin_tri,
                     (body.lod == Lod::Low).then_some(&body),
                 )
             })
             .flatten();
         let skinning = active_map.quantize_skin_weights(
-            hands.as_ref().unwrap_or(&self.skeleton),
+            hands.as_ref().unwrap_or(skeleton),
             &body.uv_map,
             joints,
         );
 
         let build_expressions = !opts.headless && opts.build_expressions;
-        let expressions =
-            build_expressions.then(|| build_expression_rig(&body.positions, &morph.landmarks));
+        let expressions = build_expressions.then(|| {
+            if let Some(b) = basis {
+                b.expressions(&morph, opts.lod)
+            } else {
+                build_expression_rig(&body.positions, &morph.landmarks)
+            }
+        });
         let skin_texture = match opts.compose_skin_size {
             Some(size) if size > 0 => Some(self.compose_skin(recipe, size)?),
             _ => None,
@@ -734,22 +788,36 @@ impl ParahumanBundle {
                 _ => None,
             }
         };
-        let mut garments = match &self.garments_pack {
+        let fitted_cut = basis.is_some() && id != "gnm";
+        if basis.is_some() && !recipe.face_layers.body_skin.is_empty() {
+            warnings.push("bodySkin uses the MPFB2 atlas. Skipped this overlay on GNM.".into());
+        }
+        let mut garments = match basis.map_or(self.garments_pack.as_ref(), |b| Some(&b.garments)) {
             Some(pack) => fit_garments_with_skin_cage(
                 pack,
                 &self.garments,
-                &self.mesh,
+                mesh,
                 &morph.skin_positions,
                 &skinning,
                 recipe,
                 opts.lod,
                 &recipe.soft_slots,
                 skin_cage_weights,
+                fitted_cut,
             ),
             None => FittedGarments::default(),
         };
+        if basis.is_some() {
+            for slot in ["bottom", "top", "cloak", "armor"] {
+                if recipe.param_str(&format!("outfit.{slot}"), "none") != "none"
+                    && !garments.rigid.iter().any(|g| g.slot == slot)
+                    && !garments.soft.iter().any(|g| g.slot == slot)
+                {
+                    warnings.push(format!("No matching {slot} shell in GNM garment pack {id}"));
+                }
+            }
+        }
         let suppress_neck = opts.headless && opts.eye_clearance_m.is_some_and(|r| r > 0.0);
-        let mut warnings = Vec::new();
         let equipped: Vec<usize> = recipe
             .wardrobe
             .iter()
@@ -780,8 +848,8 @@ impl ParahumanBundle {
         let height = morph.landmarks.bounds_max[1] - morph.landmarks.bounds_min[1];
         let waist_center_y = measure_natural_waist_y(
             &morph.skin_positions,
-            &self.mesh.regions,
-            &self.mesh.landmarks,
+            &mesh.regions,
+            &mesh.landmarks,
             height,
         );
         let mut wardrobe = fit_wardrobe(
@@ -806,13 +874,29 @@ impl ParahumanBundle {
         if let Some(bracer) = &wardrobe.bracer_fit {
             tuck_garment_sleeves(&mut garments, bracer, height);
         }
-        if let Some(belt) = &wardrobe.belt_fit {
+        if fitted_cut {
+            crate::gnm::follow_smock(&mut garments);
+            crate::gnm::wrap_belt(
+                &mut wardrobe,
+                &self.wardrobe_pieces,
+                &garments,
+                &skinning.joint_ids,
+            );
+            if garments.rigid.iter().any(|g| g.garment == "coat") {
+                crate::garments::clear_cloak_over_belt(
+                    &mut garments,
+                    &wardrobe,
+                    &self.wardrobe_pieces,
+                    opts.lod,
+                );
+            }
+        } else if let Some(belt) = &wardrobe.belt_fit {
             tuck_garment_waist_under_belt(&mut garments, belt, height);
             crate::garments::ensure_garment_waist_clears_skin(
                 &mut garments,
                 belt,
                 &morph.skin_positions,
-                &self.mesh.regions,
+                &mesh.regions,
                 height,
             );
             crate::garments::clear_cloak_over_belt(

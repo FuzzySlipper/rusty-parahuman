@@ -27,6 +27,16 @@ This repository (`FuzzySlipper/rusty-parahuman`, crate `parahuman-core`) is the 
 - `wardrobe/index.json` + GLB/JSONs: fitted equipment, sculpted hair wigs, 3D beards, and open-slot product accessories (`boots`, `pauldrons`, `bracers`, `belt`, `helmet`, `hair`, `beard`, `hat`, `neck`, `pack`, `satchel`, `bandolier`, `eyewear`, `horns`, `wings`, `tail`, or any custom lowercase slug carrying declarative `attach` metadata).
 - **Product overlays (`manifest.json` with `schema: "parahuman-overlay/1"`):** Optional self-contained product overlay packs that omit `bone-map.json` and base `.aspack` packs and include only whichever of `wardrobe/`, `garments/`, and `faces/` the product ships. Merging is deterministic with later-overlay-wins replacement on matching `(slot, id)`.
 
+## Optional GNM bases
+
+Studio's `pack-gnm` prepares the external body for Rust. The bundle or an overlay lists `packs/gnm/<id>.runtime.aspack` and `packs/gnm/<id>.garments.aspack`. A recipe selects the stock body with `params["frame.basis"] = "gnm"`, or a fitted identity with its exact `gnm-fit-…` id. Omitting the basis keeps MPFB2. A missing GNM pack produces an assembly warning and the existing MPFB2 body. Raw editor fits require compilation before delivery.
+
+The runtime pack contains the prepared bind surface, eight source weights, bone rest frames, sparse control offsets, face anchors, UV-split Medium and Low selections, eight expression fields, mouth backing, two skin shading samples and a feathered face transfer map. Offsets interpolate between the authored centre and each endpoint, then stature scales the result. Combined slider extremes can differ from Studio's nonlinear evaluator. Expression fields and the 512px paint lookup are sampled on the reference identity. HM08 body tattoos and glove overlays have no GNM mapping and are skipped with a warning. Head layers use the donor lookup. Include the basis in the skin cache key.
+
+Garment bindings reference this basis's logical vertices. Stock templates support procedural variation. A fitted pack carries the outfit selected when compiling, including any saved compatible NeDO settlement. Recompile to change the cut. The builder retains the standard Mixamo and first-person profiles and rolls the source weights onto the active rig. `solvedSlots` preserves skinning with `_HELD` and `_OUTSIDE` for Engine cloth. A solved skirt keeps its width during the rest conversion. `softSlots` still extracts separate geometry.
+
+For local coverage supply `PARAHUMAN_GNM_DATA` (base bundle), `PARAHUMAN_GNM_OVERLAY` (optional project overlay) and `PARAHUMAN_GNM_RECIPES` (directory of dressed fitted recipes with face layers) to `cargo test -p parahuman-core --test gnm`. Keep the prepared assets outside Git.
+
 ## Skin & Face Compositor (`face_compose`, `skin_anatomy`)
 
 Base body shading (active whenever `faceLayers.skinMode != "flat"`, i.e. both `"styled"`/`"procedural"` and `"amiga-pixel"`, with Bayer-4×4 ordered dithering applied in `"amiga-pixel"` mode):

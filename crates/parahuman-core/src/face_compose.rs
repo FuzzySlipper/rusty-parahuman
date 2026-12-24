@@ -244,6 +244,7 @@ fn blend_layer(dst: &mut [u8], layer: &[u8], entry: &FaceLayerEntry, tint_hex: &
 pub fn skin_texture_key(recipe: &CharacterRecipe, size: u32) -> u64 {
     let inputs = serde_json::json!({
         "size": size,
+        "basis": recipe.param_str("frame.basis","mpfb"),
         "skinTone": recipe.param_str("style.skinTone", ""),
         "hairColor": recipe.param_str("style.hairColor", ""),
         "muscle": (body_muscle_param(recipe) * 1000.0).round() as i32,
@@ -503,6 +504,44 @@ pub fn compose_skin_texture_with_body(
     anatomy: Option<&SkinAnatomyCache>,
     skin_lines: Option<&SkinLinesPack>,
 ) -> Result<RgbaTexture> {
+    compose(
+        layers, faces, recipe, size, cache, mesh, anatomy, skin_lines, None,
+    )
+}
+
+pub(crate) fn compose_gnm(
+    layers: &BTreeMap<String, Vec<u8>>,
+    faces: &FacesIndex,
+    recipe: &CharacterRecipe,
+    size: u32,
+    cache: &FaceLayerCache,
+    paint: &crate::gnm::Paint,
+) -> Result<RgbaTexture> {
+    compose(
+        layers,
+        faces,
+        recipe,
+        size,
+        Some(cache),
+        None,
+        None,
+        None,
+        Some(paint),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    layers: &BTreeMap<String, Vec<u8>>,
+    faces: &FacesIndex,
+    recipe: &CharacterRecipe,
+    size: u32,
+    cache: Option<&FaceLayerCache>,
+    mesh: Option<&MeshPack>,
+    anatomy: Option<&SkinAnatomyCache>,
+    skin_lines: Option<&SkinLinesPack>,
+    gnm: Option<&crate::gnm::Paint>,
+) -> Result<RgbaTexture> {
     let base_rgb = parse_hex_rgb(
         recipe.param_str("style.skinTone", "#d8a584"),
         [216, 165, 132],
@@ -513,7 +552,9 @@ pub fn compose_skin_texture_with_body(
 
     if !flat_mode {
         let body_params = body_shade_params(recipe);
-        if let (Some(anat), Some(m)) = (anatomy, mesh) {
+        if let Some(paint) = gnm {
+            paint.body(recipe, base_rgb, size as usize, &mut rgba);
+        } else if let (Some(anat), Some(m)) = (anatomy, mesh) {
             anat.paint_body(m, skin_lines, base_rgb, body_params, size, &mut rgba);
         } else {
             for px in rgba.as_chunks_mut::<4>().0 {
@@ -592,11 +633,21 @@ pub fn compose_skin_texture_with_body(
             continue;
         };
         let nearest = recipe.face_layers.nearest;
+        // A body overlay painted for HM08 would draw into unrelated GNM islands.
+        if gnm.is_some() && slot == "body_skin" {
+            continue;
+        }
+        let source_size = gnm.map_or(size, |p| p.size as u32);
         let layer_px = match cache {
-            Some(cache) => cache.get_or_decode(&entry.file, png, size, nearest)?,
-            None => Arc::new(decode_layer_rgba(&entry.file, png, size, nearest)?),
+            Some(cache) => cache.get_or_decode(&entry.file, png, source_size, nearest)?,
+            None => Arc::new(decode_layer_rgba(&entry.file, png, source_size, nearest)?),
         };
-        blend_layer(&mut rgba, &layer_px, entry, tint);
+        if let Some(paint) = gnm {
+            let mapped = paint.face_layer(size as usize, &layer_px, slot, &entry.blend_mode);
+            blend_layer(&mut rgba, &mapped, entry, tint);
+        } else {
+            blend_layer(&mut rgba, &layer_px, entry, tint);
+        }
     }
 
     Ok(RgbaTexture {
