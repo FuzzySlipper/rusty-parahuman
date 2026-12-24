@@ -361,7 +361,22 @@ pub fn build_character_glb(opts: CharacterGlbOptions<'_>) -> BuiltGlb {
                 bin.values(&mut prim, "_OUTSIDE", &outside.garments[index]);
             }
             if let Some(held) = &g.held {
-                bin.values(&mut prim, "_HELD", held);
+                // Adjust the loose panel only after computing the collision
+                // surface. The shared pins and rest fitting stay unchanged.
+                let paired = if g.garment == "skirt" {
+                    garments
+                        .rigid
+                        .iter()
+                        .find(|outer| outer.garment == "coat")
+                        .and_then(|coat| {
+                            coat.held
+                                .as_ref()
+                                .map(|pins| match_hold(&g.positions, held, &coat.positions, pins))
+                        })
+                } else {
+                    None
+                };
+                bin.values(&mut prim, "_HELD", paired.as_deref().unwrap_or(held));
             }
             static_primitives.push(prim);
             next_slot += 1;
@@ -919,4 +934,49 @@ fn outside_of(
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Match Studio's holdSkirtUnderCoat after both shells have been moved
+/// into the clip rest. A coat held to the waist cannot give way to a skirt
+/// that starts swinging higher up. Never change the shared template pins.
+fn match_hold(inner: &[f32], original: &[f32], outer: &[f32], pins: &[f32]) -> Vec<f32> {
+    let mut hold = original.to_vec();
+    const REACH: f32 = 0.060;
+    let band = |y: f32| (y / REACH).floor() as i32;
+    let mut rows = std::collections::HashMap::<i32, Vec<([f32; 3], f32)>>::new();
+    // Loose vertices count in the nearest search too. A closer flexible
+    // panel must win over a pinned point farther up the same coat.
+    for (&p, &w) in outer.as_chunks::<3>().0.iter().zip(pins) {
+        rows.entry(band(p[1])).or_default().push((p, w));
+    }
+    for (p, w) in inner.as_chunks::<3>().0.iter().zip(&mut hold) {
+        if *w >= 1. {
+            continue;
+        }
+        let mut nearest = REACH * REACH;
+        let mut pin = 0.;
+        let row = band(p[1]);
+        for k in row - 1..=row + 1 {
+            for (q, weight) in rows.get(&k).into_iter().flatten() {
+                let d = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                if d < nearest {
+                    nearest = d;
+                    pin = *weight;
+                }
+            }
+        }
+        *w = w.max(pin);
+    }
+    hold
+}
+
+#[test]
+fn skirt_respects_nearest_coat_panel_only_within_reach() {
+    let skirt = [0., 0.95, 0., 0.1, 0.95, 0., 0.2, 0.95, 0., 0.3, 0.95, 0.];
+    let coat = [
+        0., 0.97, 0., 0.1, 0.96, 0., 0.1, 0.99, 0., 0.2, 0.95, 0.061, 0.3, 0.95, 0.01,
+    ];
+    let hold = [0.1, 0., 0., 0.9];
+    let hold = match_hold(&skirt, &hold, &coat, &[1., 0.3, 1., 1., 0.4]);
+    assert_eq!(hold, [1., 0.3, 0., 0.9]);
 }
