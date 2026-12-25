@@ -136,7 +136,7 @@ impl WardrobePiece {
                     }
                 }
                 if material.is_none() {
-                    material = Some(read_material(&doc, bin, &primitive["material"]));
+                    material = Some(read_material(&doc, bin, material_index(&doc, primitive)));
                 }
             }
         }
@@ -1902,10 +1902,27 @@ fn read_accessor_u32(doc: &Value, bin: &[u8], accessor: &Value) -> Option<Vec<u3
     Some(out)
 }
 
-fn read_material(doc: &Value, bin: &[u8], material: &Value) -> PieceMaterial {
-    let material = material
-        .as_u64()
-        .map_or(&Value::Null, |m| &doc["materials"][m as usize]);
+/// Match Studio's loadWardrobePiece. Several curly hair pieces have UVs and
+/// a single painted material but omit the binding on every primitive.
+fn material_index(doc: &Value, primitive: &Value) -> Option<u64> {
+    primitive["material"].as_u64().or_else(|| {
+        let [material] = doc["materials"].as_array()?.as_slice() else {
+            return None;
+        };
+        let unbound = doc["meshes"].as_array()?.iter().all(|mesh| {
+            mesh["primitives"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().all(|p| p.get("material").is_none()))
+        });
+        (unbound
+            && primitive["attributes"]["TEXCOORD_0"].is_u64()
+            && material["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_u64())
+        .then_some(0)
+    })
+}
+
+fn read_material(doc: &Value, bin: &[u8], index: Option<u64>) -> PieceMaterial {
+    let material = index.map_or(&Value::Null, |m| &doc["materials"][m as usize]);
     let pbr = &material["pbrMetallicRoughness"];
     let factor = |value: &Value, default: f32| value.as_f64().map_or(default, |v| v as f32);
     let base_color = pbr["baseColorFactor"]
@@ -1937,4 +1954,23 @@ fn read_material(doc: &Value, bin: &[u8], material: &Value) -> PieceMaterial {
         double_sided: material["doubleSided"].as_bool().unwrap_or(false),
         texture,
     }
+}
+
+#[test]
+fn only_infer_unambiguous_textured_wardrobe_materials() {
+    let p = serde_json::json!({"attributes":{"TEXCOORD_0":2}});
+    let textured = serde_json::json!({"pbrMetallicRoughness":{"baseColorTexture":{"index":1}}});
+    let mut doc = serde_json::json!({"materials":[textured],"meshes":[{"primitives":[p]}]});
+    assert_eq!(material_index(&doc, &p), Some(0));
+    assert_eq!(
+        material_index(&doc, &serde_json::json!({"attributes":{}})),
+        None
+    );
+    doc["meshes"][0]["primitives"][0]["material"] = 0.into();
+    assert_eq!(material_index(&doc, &p), None);
+    doc["materials"] = serde_json::json!([textured, textured]);
+    assert_eq!(
+        material_index(&doc, &serde_json::json!({"material":1})),
+        Some(1)
+    );
 }

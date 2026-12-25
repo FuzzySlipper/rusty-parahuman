@@ -13,6 +13,7 @@ pub mod aspack;
 pub mod bone_map;
 pub mod bundle;
 pub mod catalogs;
+pub mod crunch;
 pub mod error;
 pub mod expressions;
 pub mod eyes;

@@ -5,6 +5,7 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use parahuman_core::crunch::{self, Snapshot};
 use parahuman_core::face_compose::encode_png_rgba;
 use parahuman_core::synthetic::t_pose;
 use parahuman_core::{
@@ -20,7 +21,8 @@ fn usage() {
          Commands:\n  \
            parahuman verify <bundle-dir>                                         Verify manifest SHA-256s and load all packs\n  \
            parahuman inspect <bundle-dir> [recipe.json] [--headless] [--profile standard|first-person] [--eye-clearance <m>] [--json]\n  \
-           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--profile standard|first-person] [--eye-clearance <m>] [--expressions] [--clip-pack <glb>] [--overlay <dir>]\n  \
+           parahuman export <bundle-dir> <recipe.json> <out.glb> [--lod low|medium] [--headless] [--profile standard|first-person] [--eye-clearance <m>] [--expressions] [--crunch] [--clip-pack <glb>] [--overlay <dir>]\n  \
+           parahuman pack-crunch <studio-field.json> <out.json>                   Pack a matching Studio snapshot for WGSL\n  \
            parahuman gen-npc <bundle-dir> <seed> [role]                          Generate a deterministic 1 KB parahuman/1 NPC JSON\n  \
            parahuman bench <bundle-dir> [count]                                  Benchmark Low & Medium runtime character assembly\n  \
            parahuman visual-cast <bundle-dir> <out-dir> [--cast <json>] [--only id1,id2] [--clip-pack <glb>] [--headless]"
@@ -47,6 +49,33 @@ fn parse_archetype(s: &str) -> NpcArchetype {
     }
 }
 
+fn write_crunch(
+    path: &std::path::Path,
+    snapshot: &Snapshot,
+    regions: Vec<u32>,
+) -> std::io::Result<()> {
+    let atlas = snapshot.field.pack();
+    let uniforms = atlas.uniforms(&snapshot.field.face, snapshot.settings);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    #[derive(serde::Serialize)]
+    struct Upload {
+        atlas: crunch::Atlas,
+        regions: Vec<u32>,
+        uniforms: [[f32; 4]; 10],
+        wgsl: &'static str,
+    }
+    serde_json::to_writer(
+        &mut out,
+        &Upload {
+            atlas,
+            regions,
+            uniforms,
+            wgsl: crunch::WGSL,
+        },
+    )?;
+    std::io::Write::flush(&mut out)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -56,6 +85,16 @@ fn main() {
 
     let cmd = args[0].as_str();
     match cmd {
+        "pack-crunch" if args.len() == 3 => {
+            let result = std::fs::read(&args[1]).and_then(|bytes| {
+                let data = serde_json::from_slice(&bytes)?;
+                write_crunch(std::path::Path::new(&args[2]), &data, vec![])
+            });
+            if let Err(e) = result {
+                eprintln!("pack-crunch: {e}");
+                std::process::exit(1);
+            }
+        }
         "verify" => {
             let dir = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("data"));
             let t0 = Instant::now();
@@ -267,6 +306,7 @@ fn main() {
             let mut bone_profile = BoneProfile::Standard;
             let mut eye_clearance_m: Option<f32> = None;
             let mut build_expressions = false;
+            let mut crunch_export = false;
             let mut clip_pack: Option<PathBuf> = None;
             let mut overlays: Vec<PathBuf> = Vec::new();
             let mut i = 4usize;
@@ -274,6 +314,7 @@ fn main() {
                 match args[i].as_str() {
                     "--headless" => headless = true,
                     "--expressions" => build_expressions = true,
+                    "--crunch" => crunch_export = true,
                     "--profile" => {
                         i += 1;
                         let val = args.get(i).unwrap_or_else(|| {
@@ -429,6 +470,26 @@ fn main() {
                 eprintln!("write {}: {e}", out_path.display());
                 std::process::exit(1);
             });
+            if crunch_export {
+                let path = out_path.with_extension("crunch.json");
+                let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+                    let settings = crunch::Settings::from_recipe(&std::fs::read(&recipe_path)?)?
+                        .unwrap_or_default();
+                    let field = crunch::bake(&bundle, &ch, anchors)?;
+                    let regions = built
+                        .materials
+                        .iter()
+                        .map(|slot| crunch::region(&slot.kind, &bundle))
+                        .collect();
+                    write_crunch(&path, &Snapshot { settings, field }, regions)?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    eprintln!("GLB written, crunch export failed: {e}");
+                    std::process::exit(1);
+                }
+                eprintln!("Wrote {}", path.display());
+            }
             let summary = json!({
                 "out": out_path.display().to_string(),
                 "bytes": built.bytes.len(),

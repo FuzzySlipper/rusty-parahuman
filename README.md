@@ -35,3 +35,5 @@ Add `parahuman-core` as a workspace/git dependency in `rusty-engine`:
 4. Bind `assembled.skinning.joint_ids` (`mixamorig:Hips` … `mixamorig:RightToeBase`) to your existing Mixamo animation clips by joint name, upload `assembled.expressions.targets` as 8 morph targets, and tick `PortraitAnimController` in dialogue portraits.
 
 See [`docs/CONTRACT.md`](docs/CONTRACT.md) for the locked binary `.aspack` v1, `parahuman-bone-map/1`, and `parahuman/1` recipe specifications.
+
+See [Optional microvoxel relief](docs/CONTRACT.md#optional-microvoxel-relief) for the portable bake, GPU data, WGSL material and `export --crunch`.

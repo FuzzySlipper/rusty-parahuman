@@ -137,3 +137,22 @@ Non-fatal issues encountered during `ParahumanBundle::load` or `ParahumanBundle:
 8. `brow_furrow`
 
 `MouthInteriorSpec::ellipsoid()` generates the closed throat-sealing ellipsoid skinned to `mixamorig:Head`. Eye gaze rotates `mixamorig:LeftEye` / `mixamorig:RightEye` (formerly `eye.L` / `eye.R`) locally within `yaw ∈ [-26°, +26°]`, `pitch ∈ [-16°, +16°]`.
+
+## Optional microvoxel relief
+
+`crunch` owns the CPU bake, the GPU table layout and the WGSL material functions. Rendering, pipeline creation and resource lifetime belong to the consumer. Ordinary assembly and GLB export do no relief work. A wardrobe GLB with UVs and one textured material left unbound on every primitive receives that material, as in Studio. Explicit bindings always win.
+
+```sh
+parahuman export ./data courier.json /tmp/courier.glb --crunch
+parahuman pack-crunch /tmp/parahuman-crunch.json /tmp/studio-tables.json
+```
+
+The first command writes a matching `courier.crunch.json` containing `atlas`, `uniforms`, `regions` in GLB material order, and `wgsl`. The second repacks a Studio field with its saved settings. A Studio pose requires its own matching carrier and region IDs. It has no GLB material table. Use the first command for a character built in Rust. Both commands are tool paths. Embedded callers can keep everything in memory.
+
+1. Read `crunch::Settings::from_recipe(bytes)` alongside the normal recipe. An absent `crunch` leaves the effect opt-in. `Settings::default()` selects Balanced. Facets, planes, banding, tint and protection use percentages. Lift is in local cells.
+2. Fit the body, wardrobe and rigid garments into the final rig rest pose. Pass `rig.repose_first_person_anchors(&ch.first_person_anchors())` and the fitted character to `crunch::bake`. Bake once per geometry, rest pose and set of pigments. Keep ordinary drawing for separate soft garments, eyes and mouth surfaces. The native bake samples the character's skin and wardrobe PNGs. Detail zones use eye height and the reposed wrists, with estimated neck, lip and waist heights.
+3. Call `field.pack()`. At group 2 bind `atlas.uniforms(&field.face, settings)` as ten float4s at binding 0. Bind `pages` as uint2 pairs, `samples` and `palette` as unsigned 32-bit words in read-only storage at 1–3. Each palette entry has three little-endian RGBA8 words for accented sRGB and occlusion, encoded normal and region, then raw sRGB. Changing settings only changes the uniform block.
+4. Include `crunch::WGSL` in the consumer shader. Use `crunch::region` on each built material. With rest positions in metres and the form normal, compute `env = crunch_envelope(p, part)`. Displace by `normal * env.y * crunch.grid.w` in rest space before skinning. Use a common displacement direction at coincident UV seams. Carry the lifted rest position, deformed position, rest normal, rotation, envelope and flat region through the rasterizer.
+5. Pass the normalized rest normal and the view direction rotated back into rest space to `crunch_trace`. Discard zero IDs. The hit shift is in metres along the world view direction. Project the shifted world point for lifted regions and the original point elsewhere. `crunch_depth` assumes normal WebGPU depth (0 near, 1 far). `crunch_light` accepts the rest-to-world rotation, morph normal delta, face ink coverage and unit direction to the sun. Pass zero for unused morph and ink inputs. `crunch_shade` supplies Studio's sRGB reference lighting. For a linear lighting pass use the hit's pigment, occlusion and light response directly.
+
+The field follows its rest coordinates through a pose. The optional live 64×64 facial marks and Redgate costume decoration are separate authoring treatments. The static WebGPU proof in Asset Studio's voxel-villager study exercises the native export.

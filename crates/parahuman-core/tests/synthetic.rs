@@ -5997,3 +5997,29 @@ fn unavailable_gnm_identity_is_reported_on_an_mpfb_only_bundle() {
     assert!(c.warnings.iter().any(|w| w.contains("gnm-fit-absent")));
     assert!(!c.body.positions.is_empty());
 }
+
+#[test]
+fn crunch_is_an_optional_material_on_the_same_carrier() {
+    use parahuman_core::crunch::{bake, Settings};
+    let bundle = load();
+    let ch = bundle
+        .assemble(&CharacterRecipe::default(), options())
+        .unwrap();
+    let field = bake(&bundle, &ch, ch.first_person_anchors()).unwrap();
+    assert!(!field.rows.is_empty());
+    let atlas = field.pack();
+    assert_eq!(atlas.palette.len(), field.rows.len() * 3);
+    for (i, row) in field.rows.iter().enumerate() {
+        let [x, y, z] = [0, 1, 2].map(|k| row[k].floor() as i32);
+        let [a, b, c] =
+            [0, 1, 2].map(|k| ((row[k] / 4.).floor() as i32 + atlas.offset[k]) as usize);
+        let page = atlas.pages[a + atlas.size[0] as usize * (b + atlas.size[1] as usize * c)][0];
+        let address = 64 * (page - 1) as usize + ((x & 3) + 4 * (y & 3) + 16 * (z & 3)) as usize;
+        assert_eq!(atlas.samples[address], (i + 1) as u32);
+    }
+    let cfg = Settings::default();
+    let params = atlas.uniforms(&field.face, cfg);
+    assert_eq!(params[8], [0.07, 0.48, 0.48, 0.]);
+    assert_eq!(params[7], [0.24, 0.68, 0., 0.]);
+    assert_eq!(params[3], [5., 5., 0.75, 0.78]);
+}
