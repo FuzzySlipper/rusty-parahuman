@@ -511,6 +511,27 @@ pub fn compose_skin_texture_with_body(
     )
 }
 
+/// Sample the fitted color tiles from Studio's metahuman-faces/atlas.ts.
+/// The requested resolution is per tile. Keep the authored 2:1 aspect.
+pub(crate) fn sample_atlas(tile: usize, rgb: &[u8], size: u32) -> RgbaTexture {
+    let n = size as usize;
+    let mut rgba = Vec::with_capacity(8 * n * n);
+    for y in 0..n {
+        for x in 0..2 * n {
+            let sample = |v: usize| (2 * v + 1) * tile / (2 * n);
+            let offset = 3 * (sample(y) * tile * 2 + sample(x));
+            rgba.extend_from_slice(&rgb[offset..offset + 3]);
+            rgba.push(255);
+        }
+    }
+    RgbaTexture {
+        width: size * 2,
+        height: size,
+        rgba,
+        nearest: false,
+    }
+}
+
 pub(crate) fn compose_gnm(
     layers: &BTreeMap<String, Vec<u8>>,
     faces: &FacesIndex,

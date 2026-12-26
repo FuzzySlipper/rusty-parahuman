@@ -1,4 +1,4 @@
-//! Native evaluation of Studio's compiled GNM packs (scripts/pack-gnm.ts).
+//! Native evaluation of Studio's compiled GNM and fixed MetaHuman bases.
 //! Logical indices stay stable across a fitted identity, both UV-split LODs,
 //! clothing bindings and both runtime bone profiles.
 use crate::{
@@ -27,8 +27,9 @@ struct Meta {
     bones: Vec<RawBoneSpec>,
     axes: Vec<Axis>,
     size: usize,
+    #[serde(default)]
     tone: [f32; 3],
-    mouth: MouthInteriorSpec,
+    mouth: Option<MouthInteriorSpec>,
 }
 struct Target {
     axis: Axis,
@@ -51,17 +52,25 @@ pub(crate) struct Paint {
     pub donor: Vec<u16>,
     pub fade: Vec<u8>,
 }
+pub(crate) enum Surface {
+    Gnm(Paint),
+    /// Side-by-side face and body color tiles from the Character Study.
+    Atlas {
+        size: usize,
+        rgb: Vec<u8>,
+    },
+}
 pub(crate) struct Basis {
     pub first_person: std::sync::OnceLock<crate::bundle::FirstPersonRigCache>,
     pub mesh: MeshPack,
     pub skeleton: SkeletonPack,
     pub joints: JointRegions,
     pub garments: GarmentsPack,
-    pub paint: Paint,
+    pub surface: Surface,
     height: f32,
     face: Vec<f32>,
     axes: Vec<Target>,
-    mouth: MouthInteriorSpec,
+    mouth: Option<MouthInteriorSpec>,
     medium: Level,
     low: Level,
 }
@@ -78,7 +87,8 @@ impl Basis {
             let Some(prefix) = entry.path.strip_suffix(".runtime.aspack") else {
                 continue;
             };
-            if !prefix.contains("/gnm/") {
+            let fixed = prefix.contains("/metahuman/");
+            if !fixed && !prefix.contains("/gnm/") {
                 continue;
             }
             let bytes = read(&entry.path).ok_or_else(|| Error::MissingFile(entry.path.clone()))?;
@@ -87,7 +97,7 @@ impl Basis {
             let garments = if let Some(bytes) = read(&format!("{prefix}.garments.aspack")) {
                 GarmentsPack::from_bytes_with_warnings(bytes.as_ref(), warnings)?
             } else {
-                warnings.push(format!("{} has no GNM garment bindings", m.id));
+                warnings.push(format!("{} has no fitted garment bindings", m.id));
                 GarmentsPack::default()
             };
             let base = pack.read_f32("base")?;
@@ -117,6 +127,7 @@ impl Basis {
                     uv: pack.read_f32(&format!("{key}.uv"))?,
                     expressions: EXPRESSION_NAMES
                         .iter()
+                        .take(if fixed { 4 } else { EXPRESSION_NAMES.len() })
                         .map(|name| pack.read_i16(&format!("{key}.{name}")))
                         .collect::<Result<_>>()?,
                 })
@@ -146,13 +157,25 @@ impl Basis {
                     face: pack.read_f32(&format!("axis{i}.face"))?,
                 });
             }
-            let paint = Paint {
-                size: m.size,
-                tone: m.tone,
-                soft: pack.read_u8("paint0")?,
-                defined: pack.read_u8("paint1")?,
-                donor: pack.read_u16("donor")?,
-                fade: pack.read_u8("fade")?,
+            let surface = if fixed {
+                let rgb = pack.read_u8("color")?;
+                // Each row must contain the face tile followed by the body tile.
+                // A shorter buffer would index past the final pixel when sampling.
+                if rgb.len() < 6 * m.size * m.size || m.size == 0 {
+                    return Err(Error::InvalidAspack(format!(
+                        "incomplete {prefix} color atlas"
+                    )));
+                }
+                Surface::Atlas { size: m.size, rgb }
+            } else {
+                Surface::Gnm(Paint {
+                    size: m.size,
+                    tone: m.tone,
+                    soft: pack.read_u8("paint0")?,
+                    defined: pack.read_u8("paint1")?,
+                    donor: pack.read_u16("donor")?,
+                    fade: pack.read_u8("fade")?,
+                })
             };
             bases.insert(
                 m.id,
@@ -162,7 +185,7 @@ impl Basis {
                     skeleton,
                     joints,
                     garments,
-                    paint,
+                    surface,
                     height: m.height,
                     face,
                     axes,
@@ -281,11 +304,11 @@ impl Basis {
                 .collect(),
         }
     }
-    pub fn expressions(&self, m: &MorphOutput, lod: Lod) -> ExpressionRigData {
+    pub fn expressions(&self, m: &MorphOutput, body: &BodyMeshData) -> ExpressionRigData {
         let scale = m.scale_xyz[1];
-        let targets = EXPRESSION_NAMES
+        let targets: Vec<_> = EXPRESSION_NAMES
             .into_iter()
-            .zip(&self.level(lod).expressions)
+            .zip(&self.level(body.lod).expressions)
             .map(|(name, delta)| MorphTargetDeltas {
                 name,
                 deltas: delta
@@ -294,12 +317,20 @@ impl Basis {
                     .collect(),
             })
             .collect();
+        let Some(mut mouth_interior) = self.mouth else {
+            // Studio game-export.ts::expressions supplies the paired blinks and
+            // jaw shapes. Use Parahuman's usual backing, smiles and brow poses.
+            let mut face = crate::expressions::build_expression_rig(&body.positions, &m.landmarks);
+            for (slot, target) in face.targets.iter_mut().zip(targets) {
+                *slot = target;
+            }
+            return face;
+        };
         // Keep the shallow mouth backing at its authored offset from the lip.
-        let mut mouth_interior = self.mouth;
         for c in 0..3 {
             let i = 26027 * 3 + c;
             mouth_interior.center_world[c] =
-                (self.mouth.center_world[c] - self.mesh.base[i]) * scale + m.skin_positions[i];
+                (mouth_interior.center_world[c] - self.mesh.base[i]) * scale + m.skin_positions[i];
             mouth_interior.radius[c] *= scale;
         }
         ExpressionRigData {

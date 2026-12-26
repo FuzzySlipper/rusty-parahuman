@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 struct VisualCastFile {
+    /// Project data directories relative to the cast, like recipe_file.
+    #[serde(default)]
+    overlays: Vec<String>,
+    #[serde(default)]
+    expressions: bool,
     characters: Vec<CastEntry>,
 }
 
@@ -628,6 +633,15 @@ pub fn run(
     });
 
     let cast_dir = cast_path.parent().unwrap_or_else(|| Path::new("."));
+    for relative in &cast.overlays {
+        let dir = cast_dir.join(relative);
+        // As with export --overlay, continuing after a missing project pack
+        // would write the base character in place of each requested identity.
+        bundle.extend_from_dir(&dir).unwrap_or_else(|e| {
+            eprintln!("overlay {}: {e}", dir.display());
+            std::process::exit(1);
+        });
+    }
     let target = match clip_pack {
         Some(cp) => {
             let js = target_joints_from_clip_glb(cp);
@@ -658,7 +672,7 @@ pub fn run(
                 &recipe,
                 AssembleOptions {
                     lod,
-                    build_expressions: false,
+                    build_expressions: cast.expressions,
                     compose_skin_size: Some(512),
                     headless,
                     ..AssembleOptions::default()
@@ -675,6 +689,12 @@ pub fn run(
         rig.repose_worn(&mut ch.wardrobe);
         rig.repose_garments(&mut ch.garments);
         rig.repose_eyeballs(&mut ch.eyes);
+        let face = ch.expressions.take().map(|expr| {
+            rig.fit_face(expr, &ch.skinning).unwrap_or_else(|e| {
+                eprintln!("fit_face {}: {e}", entry.id);
+                std::process::exit(1);
+            })
+        });
 
         let skin_nearest = ch.skin_texture.as_ref().is_some_and(|t| t.nearest);
         let skin_png = ch
@@ -700,7 +720,7 @@ pub fn run(
             worn: &ch.wardrobe,
             pieces: &bundle.wardrobe_pieces,
             piece_textures: true,
-            face: None,
+            face: face.as_ref(),
             eyes: Some(&ch.eyes),
             iris_png: iris_png.as_deref(),
             iris_nearest: ch

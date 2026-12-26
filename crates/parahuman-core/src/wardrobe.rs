@@ -530,6 +530,52 @@ fn fit_eyewear(piece: &WardrobePiece, lm: &EyewearLandmarks) -> Geometry {
     geom
 }
 
+/// Keep the stock hair fitter's proportions on a Studio Character Study
+/// head. Its crown and pupils are measured after editing the face. A high
+/// side part can otherwise clear the box while exposing the scalp at the
+/// centre, or a deep fringe can fall over both pupils. Keep hats in charge
+/// of their own hair policy.
+pub(crate) fn seat_fitted_hair(
+    worn: &mut Worn,
+    pieces: &[WardrobePiece],
+    face: &crate::morph::FaceLandmarks,
+) {
+    if worn
+        .parts
+        .iter()
+        .any(|p| matches!(pieces[p.piece].slot.as_str(), "hat" | "helmet"))
+    {
+        return;
+    }
+    let Some(hair) = worn
+        .parts
+        .iter_mut()
+        .find(|p| pieces[p.piece].slot == "hair")
+    else {
+        return;
+    };
+    let h = face.crown[1] - face.jaw[1];
+    let mut top = f32::NEG_INFINITY;
+    let mut fringe = [f32::INFINITY; 2];
+    for p in hair.positions.as_chunks::<3>().0 {
+        if (p[0] - face.crown[0]).abs() < 0.13 * h && (p[2] - face.crown[2]).abs() < 0.14 * h {
+            top = top.max(p[1]);
+        }
+        for (i, eye) in [face.eye_l, face.eye_r].iter().enumerate() {
+            if (p[0] - eye.center[0]).abs() < eye.radius && p[2] > eye.center[2] {
+                fringe[i] = fringe[i].min(p[1] - eye.center[1]);
+            }
+        }
+    }
+    let mut lift = (0.052 * h - fringe[0].max(fringe[1])).max(0.);
+    if top.is_finite() {
+        lift = lift.max(face.crown[1] + 0.05 * h - top);
+    }
+    for p in hair.positions.as_chunks_mut::<3>().0 {
+        p[1] += lift.min(0.085 * h);
+    }
+}
+
 /// Softly tucks hair vertices above `skull_origin.y + tuck_crown_y_m * skull_scale`
 /// radially inward and slightly downward so hair remains visible around the
 /// ears, cheeks, and nape underneath hats without poking through the crown.

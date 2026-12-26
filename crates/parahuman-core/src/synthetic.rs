@@ -844,3 +844,101 @@ pub fn t_pose() -> Vec<TargetJoint> {
         })
         .collect()
 }
+
+// The synthetic body is deliberately much smaller than GNM. It exercises
+// fixed face anchors without relying on a GNM-specific lip vertex number.
+#[test]
+fn fixed_character_overlay_uses_baked_skin_and_contact_shapes() {
+    use crate::{AssembleOptions, CharacterRecipe, ParahumanBundle};
+    let files = bundle_files();
+    let mut bundle = ParahumanBundle::load(|p| files.get(p)).unwrap();
+    let skeleton = &bundle.skeleton;
+    let body = &bundle.mesh;
+    let n = body.skin_verts;
+    let bones = skeleton
+        .bones
+        .iter()
+        .map(|b| json!({"name":b.name,"parent":b.parent,"kind":b.kind,"world":b.world}))
+        .collect::<Vec<_>>();
+    let mut chunks = vec![
+        ("base".to_owned(), f32s(body.base.clone())),
+        ("regions".into(), body.regions.clone()),
+        ("skinTri".into(), u16s(body.skin_tri.clone())),
+        (
+            "face".into(),
+            f32s([
+                0., 1.75, 0., 0., 1.48, 0.06, 0., 1.55, 0.11, 0.03, 1.6, 0.08, 0.012, -0.03, 1.6,
+                0.08, 0.012,
+            ]),
+        ),
+        (
+            "skinIdx8".into(),
+            u16s((0..8 * n).map(|i| skeleton.idx[i / 8 * skeleton.k])),
+        ),
+        (
+            "skinW8".into(),
+            f32s((0..8 * n).map(|i| if i % 8 == 0 { 1. } else { 0. })),
+        ),
+        ("color".into(), vec![10, 20, 30, 40, 50, 60]),
+    ];
+    for level in ["medium", "low"] {
+        chunks.push((format!("{level}.map"), u16s(body.uv_map.clone())));
+        chunks.push((format!("{level}.uv"), f32s(body.uv.clone())));
+        chunks.push((format!("{level}.tri"), u16s(body.tri.clone())));
+        for (i, name) in crate::expressions::EXPRESSION_NAMES[..4].iter().enumerate() {
+            let mut delta = vec![0; 3 * n];
+            delta[15 + i] = 100;
+            chunks.push((format!("{level}.{name}"), u16s(delta)));
+        }
+    }
+    let pack = aspack(
+        json!({"id":"metahuman-demo","size":1,"height":1.75,"axes":[],"bones":bones}),
+        &chunks
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let file = "packs/metahuman/metahuman-demo.runtime.aspack";
+    let manifest = serde_json::to_vec(&json!({
+        "schema": "parahuman-overlay/1",
+        "files": [{"path": file, "bytes": pack.len(), "kind": "pack", "sha256": ""}]
+    }))
+    .unwrap();
+    bundle
+        .extend_with_overlay(|p| match p {
+            "manifest.json" => Some(&manifest),
+            path if path == file => Some(&pack),
+            _ => None,
+        })
+        .unwrap();
+    let mut recipe = CharacterRecipe::default();
+    recipe
+        .params
+        .insert("frame.basis".into(), json!("metahuman-demo"));
+    let out = bundle
+        .assemble(
+            &recipe,
+            AssembleOptions {
+                compose_skin_size: Some(2),
+                build_expressions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let skin = out.skin_texture.unwrap();
+    assert_eq!((skin.width, skin.height), (4, 2));
+    assert_eq!(
+        &skin.rgba[..16],
+        &[10, 20, 30, 255, 10, 20, 30, 255, 40, 50, 60, 255, 40, 50, 60, 255]
+    );
+    let face = out.expressions.unwrap();
+    assert_eq!(face.targets.len(), 8);
+    for (i, target) in face.targets[..4].iter().enumerate() {
+        assert!((target.deltas[15 + i] - 0.001).abs() < 1e-6);
+    }
+    assert!(face
+        .mouth_interior
+        .center_world
+        .iter()
+        .all(|x| x.is_finite()));
+}

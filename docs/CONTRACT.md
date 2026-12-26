@@ -37,6 +37,25 @@ Garment bindings reference this basis's logical vertices. Stock templates suppor
 
 For local coverage supply `PARAHUMAN_GNM_DATA` (base bundle), `PARAHUMAN_GNM_OVERLAY` (optional project overlay) and `PARAHUMAN_GNM_RECIPES` (directory of dressed fitted recipes with face layers) to `cargo test -p parahuman-core --test gnm`. Keep the prepared assets outside Git.
 
+## Fixed MetaHuman characters
+
+Asset Studio's Character Study `game.mjs --demo --triangles 30000 --out build/wardrobe --runtime build/actors` produces a native cast alongside the direct Studio examples. Use a fresh runtime folder for each approved set. Load the base Parahuman bundle and extend it with `actors/overlay`. Select one of the delivered `parahuman/1` recipes by its exact `params["frame.basis"]`, e.g. `metahuman-bruce`. A missing basis raises an assembly warning and falls back to MPFB2. The standard cast stays independent.
+
+The overlay lists `packs/metahuman/<id>.runtime.aspack` and `<id>.garments.aspack`. The runtime pack carries the welded rest surface, regions, joints and weights, edited eye and face anchors, Medium and Low UV corners and a two-tile RGB atlas. The identity is baked with no slider axes. `frame.height` scales the figure. The requested skin resolution is the tile height. A call with 512 returns a 1024×512 RGBA texture. Use the returned width and height. The skin and face are already painted. MPFB detail layers do not repaint these tiles. Blinks and two mouth targets come from Studio's reduced surfaces. The other four targets and mouth backing use the normal Parahuman expression builder.
+
+The garment pack binds the selected cut to those same logical points. At assembly, change catalog `wardrobe` pieces, `wardrobeTints`, compatible `garmentTextures` or `garmentTints`. Hair is seated against the edited crown and eyes after stock fitting. Headwear keeps its usual policy. Changing the body, face or pattern requires another Studio bake under its own basis ID. The standard 24-joint and first-person 57-joint contracts, material order and GLB layout are unchanged. Studio's separate Balanced GLB uses a 125-joint Motion Builder rig and its own motion pack. Native Medium and Low choose body detail before coverage cuts and equipment.
+
+With `actors` set to the runtime directory and the local data bundle installed, run these commands from rusty-parahuman. Add `--clip-pack file.glb` for a specific compatible rest pose.
+
+```sh
+cargo run --release -p parahuman-cli -- visual-cast data target/actors --cast "$actors/cast.json"
+cargo run --release -p parahuman-cli -- export data "$actors/recipes/metahuman-bruce.json" \
+  target/bruce.glb --overlay "$actors/overlay" --lod low --expressions
+PARAHUMAN_METAHUMAN_CAST="$actors" cargo test -p parahuman-core --test metahuman
+```
+
+The optional `overlays` array on a `parahuman-visual-cast/1` file resolves relative to the file, like `recipe_file`. Set `expressions` to true to include the face targets on full characters. Both options default off. The integration test expects the four Studio demos. Use `PARAHUMAN_DATA` to point it at a different base bundle.
+
 ## Skin & Face Compositor (`face_compose`, `skin_anatomy`)
 
 Base body shading (active whenever `faceLayers.skinMode != "flat"`, i.e. both `"styled"`/`"procedural"` and `"amiga-pixel"`, with Bayer-4×4 ordered dithering applied in `"amiga-pixel"` mode):

@@ -619,14 +619,19 @@ impl ParahumanBundle {
     /// The composited skin and face texture of `recipe` at `size`.
     pub fn compose_skin(&self, recipe: &CharacterRecipe, size: u32) -> Result<RgbaTexture> {
         if let Some(basis) = self.bases.get(recipe.param_str("frame.basis", "mpfb")) {
-            return crate::face_compose::compose_gnm(
-                &self.face_layers,
-                &self.faces,
-                recipe,
-                size,
-                &self.face_layer_cache,
-                &basis.paint,
-            );
+            return match &basis.surface {
+                crate::gnm::Surface::Atlas { size: tile, rgb } => {
+                    Ok(crate::face_compose::sample_atlas(*tile, rgb, size))
+                }
+                crate::gnm::Surface::Gnm(paint) => crate::face_compose::compose_gnm(
+                    &self.face_layers,
+                    &self.faces,
+                    recipe,
+                    size,
+                    &self.face_layer_cache,
+                    paint,
+                ),
+            };
         }
         let anatomy = if recipe.face_layers.skin_mode == "flat" {
             None
@@ -692,6 +697,9 @@ impl ParahumanBundle {
         let mut warnings = Vec::new();
         if basis.is_none() && recipe.requests_gnm() {
             warnings.push(format!("Missing compiled GNM basis {id}, using MPFB2. Export the runtime and garment packs with Studio pack-gnm."));
+        }
+        if basis.is_none() && id.starts_with("metahuman-") {
+            warnings.push(format!("Missing fitted MetaHuman basis {id}, using MPFB2. Load the matching character overlay."));
         }
         let (mesh, skeleton) =
             basis.map_or((&self.mesh, &self.skeleton), |b| (&b.mesh, &b.skeleton));
@@ -765,7 +773,7 @@ impl ParahumanBundle {
         let build_expressions = !opts.headless && opts.build_expressions;
         let expressions = build_expressions.then(|| {
             if let Some(b) = basis {
-                b.expressions(&morph, opts.lod)
+                b.expressions(&morph, &body)
             } else {
                 build_expression_rig(&body.positions, &morph.landmarks)
             }
@@ -790,7 +798,9 @@ impl ParahumanBundle {
         };
         let fitted_cut = basis.is_some() && id != "gnm";
         if basis.is_some() && !recipe.face_layers.body_skin.is_empty() {
-            warnings.push("bodySkin uses the MPFB2 atlas. Skipped this overlay on GNM.".into());
+            warnings.push(format!(
+                "bodySkin uses the MPFB2 atlas. Skipped this overlay on {id}."
+            ));
         }
         let mut garments = match basis.map_or(self.garments_pack.as_ref(), |b| Some(&b.garments)) {
             Some(pack) => fit_garments_with_skin_cage(
@@ -813,7 +823,7 @@ impl ParahumanBundle {
                     && !garments.rigid.iter().any(|g| g.slot == slot)
                     && !garments.soft.iter().any(|g| g.slot == slot)
                 {
-                    warnings.push(format!("No matching {slot} shell in GNM garment pack {id}"));
+                    warnings.push(format!("No matching {slot} shell in garment pack {id}"));
                 }
             }
         }
@@ -871,6 +881,13 @@ impl ParahumanBundle {
             &self.wardrobe_pieces,
             &equipped,
         );
+        if let Some(crate::gnm::Surface::Atlas { .. }) = basis.map(|b| &b.surface) {
+            crate::wardrobe::seat_fitted_hair(
+                &mut wardrobe,
+                &self.wardrobe_pieces,
+                &morph.landmarks,
+            );
+        }
         if let Some(bracer) = &wardrobe.bracer_fit {
             tuck_garment_sleeves(&mut garments, bracer, height);
         }
